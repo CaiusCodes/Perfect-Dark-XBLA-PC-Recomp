@@ -8737,9 +8737,12 @@ class PerfectDarkApp : public rex::ReXApp {
     // gamescope: its own Wayland socket, or the desktop name Game Mode sets (a game started outside
     // Steam's launch, e.g. from a user unit, has only the latter).
     const bool gamescope = std::getenv("GAMESCOPE_WAYLAND_DISPLAY") || env("XDG_CURRENT_DESKTOP") == "gamescope";
-    return fmt::format("session {}, desktop {}, gamescope {}, SDL video driver {}, Steam Deck {}",
+    // The driver SDL is using (x11 / wayland), and what SDL_VIDEO_DRIVER asked for.
+    const char* driver = SDL_GetCurrentVideoDriver();
+    return fmt::format("session {}, desktop {}, gamescope {}, SDL video driver {} (SDL_VIDEO_DRIVER {}), "
+                       "Steam Deck {}",
                        env("XDG_SESSION_TYPE"), env("XDG_CURRENT_DESKTOP"), gamescope ? "yes" : "no",
-                       env("SDL_VIDEO_DRIVER"), deck);
+                       driver ? driver : "-", env("SDL_VIDEO_DRIVER"), deck);
   }
 
   static std::string CommandLineArgsText() {

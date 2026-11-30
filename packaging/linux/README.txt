@@ -75,6 +75,12 @@ controls and the game's own options are in Help & Options > Settings. On
 Linux the game always draws with Vulkan (Settings > Graphics > Graphics API is
 Windows only).
 
+On a Wayland desktop (KDE Plasma, GNOME, the Steam Deck's desktop mode) the
+game draws through Wayland; elsewhere, and in Steam's Game Mode, through X11.
+To choose yourself, start it with --video_driver=x11 (or wayland) after
+./"Perfect Dark.sh"; in Steam, put --video_driver=x11 in the game's launch
+options.
+
 Texture packs (Settings > Graphics > Texture Packs > Import Texture Pack...)
 use your desktop's file picker (kdialog on KDE and the Steam Deck's desktop,
 zenity elsewhere). You can also put a pack's folder into

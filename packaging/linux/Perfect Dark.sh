@@ -139,11 +139,11 @@ if [ ! -f "$RES/userdata/perfect_dark.toml" ] && [ -f "$RUNTIME/perfect_dark.tom
   cp "$RUNTIME/perfect_dark.toml" "$RES/userdata/perfect_dark.toml"
 fi
 
-# On a Wayland desktop (KDE Plasma, GNOME...) draw through Wayland directly. SDL otherwise picks
-# its X11 driver there, and through that layer (Xwayland) the picture froze every few seconds on
-# a Steam Deck in desktop mode while the game itself ran evenly (seen in GoldenEye's port).
-# Steam's Game Mode (gamescope) keeps X11, which runs smoothly. Set SDL_VIDEO_DRIVER yourself
-# (for example to x11) to choose otherwise.
+# On a Wayland desktop (KDE Plasma, GNOME...) draw through Wayland directly. Through X11 there
+# (Xwayland) the picture froze every few seconds on a Steam Deck in desktop mode while the game
+# itself ran evenly. Steam's Game Mode (gamescope) stays on X11, which runs smoothly. Without
+# SDL_VIDEO_DRIVER the game uses X11; --video_driver=x11 (or wayland) on the command line wins
+# over both.
 if [ -z "${SDL_VIDEO_DRIVER:-}" ] && [ -n "${WAYLAND_DISPLAY:-}" ] &&
    [ -z "${GAMESCOPE_WAYLAND_DISPLAY:-}" ] && [ "${XDG_CURRENT_DESKTOP:-}" != gamescope ]; then
   export SDL_VIDEO_DRIVER=wayland,x11

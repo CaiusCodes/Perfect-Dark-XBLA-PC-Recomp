@@ -1422,6 +1422,18 @@ index 30b207d..8c6f0a2 100644
  enum class SleepResult {
    kSuccess,
    kAlerted,
+diff --git a/include/rex/ui/flags.h b/include/rex/ui/flags.h
+index de2befc..fa2ef60 100644
+--- a/include/rex/ui/flags.h
++++ b/include/rex/ui/flags.h
+@@ -30,6 +30,7 @@ REXCVAR_DECLARE(int32_t, window_width);
+ REXCVAR_DECLARE(int32_t, window_height);
+ REXCVAR_DECLARE(bool, fullscreen);
+ REXCVAR_DECLARE(int32_t, monitor);
++REXCVAR_DECLARE(std::string, video_driver);
+ 
+ // Display (guest video mode; defined in src/ui/window.cpp)
+ REXCVAR_DECLARE(int32_t, video_mode_width);
 diff --git a/include/rex/ui/imgui_dialog.h b/include/rex/ui/imgui_dialog.h
 index a7ab6b3..0e2a21d 100644
 --- a/include/rex/ui/imgui_dialog.h
@@ -1627,6 +1639,66 @@ index afb4a30..5316b1b 100644
  };
  
  }  // namespace ui
+diff --git a/include/rex/ui/surface.h b/include/rex/ui/surface.h
+index 34e1d65..567b649 100644
+--- a/include/rex/ui/surface.h
++++ b/include/rex/ui/surface.h
+@@ -29,7 +29,8 @@ class Surface {
+     // window.
+     // Android.
+     kTypeIndex_AndroidNativeWindow,
+-    // GNU/Linux.
++    // GNU/Linux. Wayland first: xcb is only reachable through XWayland there.
++    kTypeIndex_WaylandSurface,
+     kTypeIndex_XcbWindow,
+     // Windows.
+     kTypeIndex_Win32Hwnd,
+@@ -37,6 +38,7 @@ class Surface {
+   using TypeFlags = uint32_t;
+   enum : TypeFlags {
+     kTypeFlag_AndroidNativeWindow = TypeFlags(1) << kTypeIndex_AndroidNativeWindow,
++    kTypeFlag_WaylandSurface = TypeFlags(1) << kTypeIndex_WaylandSurface,
+     kTypeFlag_XcbWindow = TypeFlags(1) << kTypeIndex_XcbWindow,
+     kTypeFlag_Win32Hwnd = TypeFlags(1) << kTypeIndex_Win32Hwnd,
+   };
+diff --git a/include/rex/ui/surface_gnulinux.h b/include/rex/ui/surface_gnulinux.h
+index 668993c..4379d60 100644
+--- a/include/rex/ui/surface_gnulinux.h
++++ b/include/rex/ui/surface_gnulinux.h
+@@ -14,6 +14,10 @@
+ 
+ #include <xcb/xcb.h>
+ 
++struct SDL_Window;
++struct wl_display;
++struct wl_surface;
++
+ namespace rex {
+ namespace ui {
+ 
+@@ -33,5 +37,22 @@ class XcbWindowSurface final : public Surface {
+   xcb_window_t window_;
+ };
+ 
++class WaylandSurface final : public Surface {
++ public:
++  explicit WaylandSurface(::wl_display* display, ::wl_surface* surface, SDL_Window* sdl_window)
++      : display_(display), surface_(surface), sdl_window_(sdl_window) {}
++  TypeIndex GetType() const override { return kTypeIndex_WaylandSurface; }
++  ::wl_display* display() const { return display_; }
++  ::wl_surface* surface() const { return surface_; }
++
++ protected:
++  bool GetSizeImpl(uint32_t& width_out, uint32_t& height_out) const override;
++
++ private:
++  ::wl_display* display_;
++  ::wl_surface* surface_;
++  SDL_Window* sdl_window_;
++};
++
+ }  // namespace ui
+ }  // namespace rex
 diff --git a/include/rex/ui/ui_event.h b/include/rex/ui/ui_event.h
 index 99dea21..91c7e77 100644
 --- a/include/rex/ui/ui_event.h
@@ -1669,6 +1741,23 @@ index 99dea21..91c7e77 100644
  };
  
  class TouchEvent : public UIEvent {
+diff --git a/include/rex/ui/vulkan/api.h b/include/rex/ui/vulkan/api.h
+index 278e955..4d0dd49 100644
+--- a/include/rex/ui/vulkan/api.h
++++ b/include/rex/ui/vulkan/api.h
+@@ -36,6 +36,12 @@
+ #ifndef VK_USE_PLATFORM_XCB_KHR
+ #define VK_USE_PLATFORM_XCB_KHR
+ #endif
++// From the platform, never the build system: it gates members of
++// VulkanInstance::Functions, so every includer has to agree, plugins included.
++#ifndef VK_USE_PLATFORM_WAYLAND_KHR
++#define VK_USE_PLATFORM_WAYLAND_KHR
++#endif
++#include <wayland-client.h>
+ #endif
+ 
+ #if REX_PLATFORM_WIN32
 diff --git a/include/rex/ui/vulkan/device.h b/include/rex/ui/vulkan/device.h
 index 947817f..b20cfc8 100644
 --- a/include/rex/ui/vulkan/device.h
@@ -1685,6 +1774,39 @@ index 947817f..b20cfc8 100644
    };
  
    const Extensions& extensions() const { return extensions_; }
+diff --git a/include/rex/ui/vulkan/functions/instance_khr_wayland_surface.inc b/include/rex/ui/vulkan/functions/instance_khr_wayland_surface.inc
+new file mode 100644
+index 0000000..c1715f5
+--- /dev/null
++++ b/include/rex/ui/vulkan/functions/instance_khr_wayland_surface.inc
+@@ -0,0 +1,2 @@
++// VK_KHR_wayland_surface functions used in ReXGlue.
++XE_UI_VULKAN_FUNCTION(vkCreateWaylandSurfaceKHR)
+diff --git a/include/rex/ui/vulkan/instance.h b/include/rex/ui/vulkan/instance.h
+index e672629..51db210 100644
+--- a/include/rex/ui/vulkan/instance.h
++++ b/include/rex/ui/vulkan/instance.h
+@@ -58,6 +58,10 @@ class VulkanInstance {
+     // VK_KHR_xcb_surface (#6)
+ #ifdef VK_USE_PLATFORM_XCB_KHR
+ #include <rex/ui/vulkan/functions/instance_khr_xcb_surface.inc>
++#endif
++    // VK_KHR_wayland_surface (#7)
++#ifdef VK_USE_PLATFORM_WAYLAND_KHR
++#include <rex/ui/vulkan/functions/instance_khr_wayland_surface.inc>
+ #endif
+     // VK_KHR_android_surface (#9)
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+@@ -86,6 +90,9 @@ class VulkanInstance {
+ #ifdef VK_USE_PLATFORM_XCB_KHR
+     bool ext_KHR_xcb_surface = false;  // #6
+ #endif
++#ifdef VK_USE_PLATFORM_WAYLAND_KHR
++    bool ext_KHR_wayland_surface = false;  // #7
++#endif
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+     bool ext_KHR_android_surface = false;  // #9
+ #endif
 diff --git a/include/rex/ui/window.h b/include/rex/ui/window.h
 index 00634da..6f60f26 100644
 --- a/include/rex/ui/window.h
@@ -13115,6 +13237,29 @@ index e6766c8..ab974c4 100644
    }
  }
  
+diff --git a/src/ui/CMakeLists.txt b/src/ui/CMakeLists.txt
+index 2ab0631..a644dd5 100644
+--- a/src/ui/CMakeLists.txt
++++ b/src/ui/CMakeLists.txt
+@@ -141,12 +141,17 @@ endif()
+ if(NOT WIN32)
+     find_package(PkgConfig REQUIRED)
+     pkg_check_modules(X11_XCB REQUIRED x11-xcb)
++    # Required, not optional: vulkan/api.h pulls in <wayland-client.h> on every
++    # Linux build.
++    pkg_check_modules(WAYLAND REQUIRED wayland-client)
+ 
+-    target_include_directories(rexui PRIVATE
++    target_include_directories(rexui PUBLIC
+         ${X11_XCB_INCLUDE_DIRS}
++        ${WAYLAND_INCLUDE_DIRS}
+     )
+     target_link_libraries(rexui PUBLIC
+         ${X11_XCB_LIBRARIES}
++        ${WAYLAND_LIBRARIES}
+     )
+ endif()
+ 
 diff --git a/src/ui/d3d12/d3d12_presenter.cpp b/src/ui/d3d12/d3d12_presenter.cpp
 index 306118e..7b4672a 100644
 --- a/src/ui/d3d12/d3d12_presenter.cpp
@@ -14176,6 +14321,35 @@ index 25976b4..caba3e6 100644
  }
  
  }  // namespace rex
+diff --git a/src/ui/surface_gnulinux.cpp b/src/ui/surface_gnulinux.cpp
+index a6ea800..c6f5730 100644
+--- a/src/ui/surface_gnulinux.cpp
++++ b/src/ui/surface_gnulinux.cpp
+@@ -11,6 +11,8 @@
+ 
+ #include <cstdlib>
+ 
++#include <SDL3/SDL.h>
++
+ #include <rex/ui/surface_gnulinux.h>
+ 
+ namespace rex {
+@@ -28,5 +30,15 @@ bool XcbWindowSurface::GetSizeImpl(uint32_t& width_out, uint32_t& height_out) co
+   return true;
+ }
+ 
++bool WaylandSurface::GetSizeImpl(uint32_t& width_out, uint32_t& height_out) const {
++  int w = 0, h = 0;
++  if (!SDL_GetWindowSizeInPixels(sdl_window_, &w, &h) || w <= 0 || h <= 0) {
++    return false;
++  }
++  width_out = uint32_t(w);
++  height_out = uint32_t(h);
++  return true;
++}
++
+ }  // namespace ui
+ }  // namespace rex
 diff --git a/src/ui/vulkan/vulkan_device.cpp b/src/ui/vulkan/vulkan_device.cpp
 index fc31478..794e59b 100644
 --- a/src/ui/vulkan/vulkan_device.cpp
@@ -14197,11 +14371,67 @@ index fc31478..794e59b 100644
  
    bool ext_1_2_KHR_sampler_mirror_clamp_to_edge = false;
    bool ext_1_1_KHR_maintenance1 = false;
+diff --git a/src/ui/vulkan/vulkan_instance.cpp b/src/ui/vulkan/vulkan_instance.cpp
+index 0d2ded3..d87e13f 100644
+--- a/src/ui/vulkan/vulkan_instance.cpp
++++ b/src/ui/vulkan/vulkan_instance.cpp
+@@ -107,6 +107,11 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+     requested_extensions.emplace("VK_KHR_xcb_surface",
+                                  &vulkan_instance->extensions_.ext_KHR_xcb_surface);
+ #endif
++#ifdef VK_USE_PLATFORM_WAYLAND_KHR
++    // #7.
++    requested_extensions.emplace("VK_KHR_wayland_surface",
++                                 &vulkan_instance->extensions_.ext_KHR_wayland_surface);
++#endif
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+     // #9.
+     requested_extensions.emplace("VK_KHR_android_surface",
+@@ -370,6 +375,11 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+ #include <rex/ui/vulkan/functions/instance_khr_xcb_surface.inc>
+   }
+ #endif
++#ifdef VK_USE_PLATFORM_WAYLAND_KHR
++  if (vulkan_instance->extensions_.ext_KHR_wayland_surface) {
++#include <rex/ui/vulkan/functions/instance_khr_wayland_surface.inc>
++  }
++#endif
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+   if (vulkan_instance->extensions_.ext_KHR_android_surface) {
+ #include <rex/ui/vulkan/functions/instance_khr_android_surface.inc>
 diff --git a/src/ui/vulkan/vulkan_presenter.cpp b/src/ui/vulkan/vulkan_presenter.cpp
-index 30bafba..dc24ac6 100644
+index 30bafba..8d88a67 100644
 --- a/src/ui/vulkan/vulkan_presenter.cpp
 +++ b/src/ui/vulkan/vulkan_presenter.cpp
-@@ -1347,9 +1347,20 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+@@ -426,6 +426,9 @@ Surface::TypeFlags VulkanPresenter::GetSurfaceTypesSupportedByInstance(
+   }
+ #endif
+ #if REX_PLATFORM_GNU_LINUX
++  if (instance_extensions.ext_KHR_wayland_surface) {
++    type_flags |= Surface::kTypeFlag_WaylandSurface;
++  }
+   if (instance_extensions.ext_KHR_xcb_surface) {
+     type_flags |= Surface::kTypeFlag_XcbWindow;
+   }
+@@ -810,6 +813,17 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
+         vulkan_surface_create_result = ifn.vkCreateXcbSurfaceKHR(
+             instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
+       } break;
++      case Surface::kTypeIndex_WaylandSurface: {
++        auto& wayland_surface = static_cast<const WaylandSurface&>(new_surface);
++        VkWaylandSurfaceCreateInfoKHR surface_create_info;
++        surface_create_info.sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR;
++        surface_create_info.pNext = nullptr;
++        surface_create_info.flags = 0;
++        surface_create_info.display = wayland_surface.display();
++        surface_create_info.surface = wayland_surface.surface();
++        vulkan_surface_create_result = ifn.vkCreateWaylandSurfaceKHR(
++            instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
++      } break;
+ #endif
+ #if REX_PLATFORM_WIN32
+       case Surface::kTypeIndex_Win32Hwnd: {
+@@ -1347,9 +1361,20 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
    // interfering with GPU command processing, and also to allow tearing so
    // variable refresh rate may be used where it's available.
    // Note: If the priorities here are changes, update the cvar descriptions.
@@ -14226,10 +14456,41 @@ index 30bafba..dc24ac6 100644
      // (though on Windows with borderless fullscreen, GDI copying is used
      // instead of independent flip, so it's not supported there).
 diff --git a/src/ui/window.cpp b/src/ui/window.cpp
-index 6b75fae..a3ce667 100644
+index 6b75fae..6ee5859 100644
 --- a/src/ui/window.cpp
 +++ b/src/ui/window.cpp
-@@ -581,6 +581,11 @@ void Window::OnMinimized(WindowDestructionReceiver& destruction_receiver) {
+@@ -40,6 +40,12 @@ REXCVAR_DEFINE_INT32(monitor, 0, "UI/Window",
+     .range(0, 16)
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+ 
++REXCVAR_DEFINE_STRING(video_driver, "", "UI/Window",
++                      "SDL video driver to use, such as \"wayland\" or \"x11\"; set, it wins over "
++                      "SDL_VIDEO_DRIVER. Empty: x11 on Linux unless SDL_VIDEO_DRIVER says otherwise. Command "
++                      "line only: SDL starts before the config file is read")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++
+ REXCVAR_DEFINE_INT32(video_mode_width, 1280, "Display", "Guest video mode width in pixels")
+     .range(640, 0x0FFF)
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+@@ -446,9 +452,16 @@ void Window::OnSurfaceChanged(bool new_surface_potentially_exists) {
+     return;
+   }
+ 
+-  presenter_surface_ = CreateSurface(presenter_->GetSupportedSurfaceTypes());
++  Surface::TypeFlags supported_types = presenter_->GetSupportedSurfaceTypes();
++  presenter_surface_ = CreateSurface(supported_types);
+   if (presenter_surface_) {
+     presenter_->SetWindowSurfaceFromUIThread(this, presenter_surface_.get());
++  } else if (phase_ == Phase::kOpen) {
++    // Usually a session whose native surface extension the driver lacks.
++    REXLOG_ERROR(
++        "No presentable surface for this window. The graphics provider supports surface types "
++        "{:#x}. Set the video_driver cvar to force a different session type.",
++        supported_types);
+   }
+ }
+ 
+@@ -581,6 +594,11 @@ void Window::OnMinimized(WindowDestructionReceiver& destruction_receiver) {
  }
  
  void Window::OnRestored(WindowDestructionReceiver& destruction_receiver) {
@@ -14242,7 +14503,7 @@ index 6b75fae..a3ce667 100644
      return;
    }
 diff --git a/src/ui/window_sdl.cpp b/src/ui/window_sdl.cpp
-index c37e550..9b80bf3 100644
+index c37e550..4dd336e 100644
 --- a/src/ui/window_sdl.cpp
 +++ b/src/ui/window_sdl.cpp
 @@ -165,6 +165,14 @@ bool WindowSDL::OpenImpl() {
@@ -14360,7 +14621,23 @@ index c37e550..9b80bf3 100644
  }
  
  void WindowSDL::ApplyNewTitle() {
-@@ -458,7 +551,8 @@ void WindowSDL::HandleMouseEvent(SDL_Event& event) {
+@@ -312,6 +405,15 @@ std::unique_ptr<Surface> WindowSDL::CreateSurfaceImpl(Surface::TypeFlags allowed
+     }
+   }
+ #else
++  if (allowed_types & Surface::kTypeFlag_WaylandSurface) {
++    auto* wl_display_ptr = static_cast<struct wl_display*>(
++        SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr));
++    auto* wl_surface_ptr = static_cast<struct wl_surface*>(
++        SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr));
++    if (wl_display_ptr && wl_surface_ptr) {
++      return std::make_unique<WaylandSurface>(wl_display_ptr, wl_surface_ptr, sdl_window_);
++    }
++  }
+   if (allowed_types & Surface::kTypeFlag_XcbWindow) {
+     auto* display = static_cast<Display*>(
+         SDL_GetPointerProperty(props, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr));
+@@ -458,7 +560,8 @@ void WindowSDL::HandleMouseEvent(SDL_Event& event) {
          RearmCursorAutoHideTimer();
        }
        MouseEvent e(this, MouseEvent::Button::kNone, int32_t(event.motion.x * density),
@@ -14370,3 +14647,72 @@ index c37e550..9b80bf3 100644
        OnMouseMove(e, destruction_receiver);
        break;
      }
+diff --git a/src/ui/windowed_app_context_sdl.cpp b/src/ui/windowed_app_context_sdl.cpp
+index 0fa0974..54671e0 100644
+--- a/src/ui/windowed_app_context_sdl.cpp
++++ b/src/ui/windowed_app_context_sdl.cpp
+@@ -12,11 +12,15 @@
+ #include <rex/ui/windowed_app_context_sdl.h>
+ 
+ #include <cstdlib>
++#include <string>
++#include <vector>
+ 
+ #include <SDL3/SDL.h>
+ 
++#include <rex/cvar.h>
+ #include <rex/logging.h>
+ #include <rex/platform.h>
++#include <rex/ui/flags.h>
+ #include <rex/ui/window_sdl.h>
+ 
+ namespace rex::ui {
+@@ -31,16 +35,27 @@ SDLWindowedAppContext::~SDLWindowedAppContext() {
+ }
+ 
+ bool SDLWindowedAppContext::Initialize() {
++  // Picked before SDL_InitSubSystem, long before a graphics instance can say
++  // which surface extensions it has, so the cvar is the escape hatch: when set
++  // it wins over everything, SDL_VIDEO_DRIVER in the environment included.
++  std::string requested_driver = REXCVAR_GET(video_driver);
++  if (!requested_driver.empty()) {
++    SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, requested_driver.c_str(), SDL_HINT_OVERRIDE);
++  }
+ #if !REX_PLATFORM_WIN32
+-  // The Surface types the presenters consume are Win32Hwnd and XcbWindow;
+-  // force X11 so an xcb connection is retrievable (there is no Wayland
+-  // surface type).
+-  SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11");
++  else {
++    // Default X11 (Xwayland on a Wayland desktop; gamescope is X11), as before
++    // the Wayland surface type; a normal-priority hint, so SDL_VIDEO_DRIVER in
++    // the environment (a title's launcher picking wayland,x11) still decides.
++    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11");
++  }
+ #endif
+   if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+     REXLOG_ERROR("SDL_InitSubSystem(SDL_INIT_VIDEO) failed: {}", SDL_GetError());
+     return false;
+   }
++  const char* video_driver_in_use = SDL_GetCurrentVideoDriver();
++  REXLOG_INFO("SDL video driver: {}", video_driver_in_use ? video_driver_in_use : "unknown");
+   uint32_t first = SDL_RegisterEvents(2);
+   if (first == 0) {
+     REXLOG_ERROR("SDL_RegisterEvents failed: {}", SDL_GetError());
+diff --git a/thirdparty/CMakeLists.txt b/thirdparty/CMakeLists.txt
+index 3cc4e22..4307d5c 100644
+--- a/thirdparty/CMakeLists.txt
++++ b/thirdparty/CMakeLists.txt
+@@ -268,8 +268,11 @@ set(SDL_DISKAUDIO OFF CACHE BOOL "" FORCE)
+ set(SDL_DUMMYAUDIO OFF CACHE BOOL "" FORCE)
+ set(SDL_DUMMYVIDEO OFF CACHE BOOL "" FORCE)
+ 
+-# Linux audio backends
++# Linux video and audio backends. Both video drivers are always built so the
++# one in use stays a runtime choice.
+ if(UNIX AND NOT APPLE)
++    set(SDL_X11               ON  CACHE BOOL "" FORCE)
++    set(SDL_WAYLAND           ON  CACHE BOOL "" FORCE)
+     set(SDL_ALSA              ON  CACHE BOOL "" FORCE)
+     set(SDL_ALSA_SHARED       ON  CACHE BOOL "" FORCE)
+     set(SDL_PULSEAUDIO        ON  CACHE BOOL "" FORCE)
