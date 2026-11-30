@@ -172,6 +172,11 @@ $readme = $readme -replace "`r?`n", "`r`n"  # Notepad-friendly line endings
 [System.IO.File]::WriteAllText((Join-Path $stageRoot "README.txt"), $readme, (New-Object System.Text.UTF8Encoding($false)))
 Get-ChildItem -LiteralPath (Join-Path $packagingRoot "licenses") -File |
     ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $licensesStage }
+# RecompLauncher's manifest (HANDOVER 4dy): beside the launcher, at the top of
+# the release folder, as its guide asks. Checked as JSON here.
+$rlManifest = Join-Path $packagingRoot "recomplauncher.json"
+$null = [System.IO.File]::ReadAllText($rlManifest) | ConvertFrom-Json
+Copy-Item -LiteralPath $rlManifest -Destination $stageRoot
 
 # resources\runtime: the game and its DLLs. The game reads its data from
 # resources\assets and resources\userdata, beside this folder.
@@ -186,7 +191,7 @@ foreach ($file in $vcRuntimeFiles) { Copy-Item -LiteralPath (Join-Path $VcRedist
 # --- 4. Audit: nothing from the game package, no debug output, no user state -
 $staged = @(Get-ChildItem -LiteralPath $stageRoot -Recurse -Force)
 $rootNames = @(Get-ChildItem -LiteralPath $stageRoot -Force | ForEach-Object { $_.Name } | Sort-Object)
-$expectedRoot = @($exeName, "README.txt", "licenses", "resources" | Sort-Object)
+$expectedRoot = @($exeName, "README.txt", "licenses", "recomplauncher.json", "resources" | Sort-Object)
 if (($rootNames -join "|") -ne ($expectedRoot -join "|")) {
     throw "The release folder must hold only $($expectedRoot -join ', '); found: $($rootNames -join ', ')"
 }
@@ -265,9 +270,26 @@ foreach ($file in $stagedFiles) {
 }
 
 # --- 5. The release ZIP ---------------------------------------------------------
+# Entries are written one by one with '/' separators (the ZIP standard), as GoldenEye's
+# Make-Release does: ZipFile.CreateFromDirectory on Windows PowerShell 5.1 (.NET Framework)
+# writes '\', which Linux and SteamOS unzip tools turn into files named
+# "Perfect Dark\resources\..." instead of folders.
+Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-[System.IO.Compression.ZipFile]::CreateFromDirectory($stageRoot, $zipPath,
-    [System.IO.Compression.CompressionLevel]::Optimal, $true)
+$baseName = Split-Path -Leaf $stageRoot
+$stageFull = (Resolve-Path -LiteralPath $stageRoot).Path.TrimEnd('\')
+$zipStream = [System.IO.File]::Open($zipPath, [System.IO.FileMode]::CreateNew)
+$archive = New-Object System.IO.Compression.ZipArchive($zipStream, [System.IO.Compression.ZipArchiveMode]::Create)
+try {
+    foreach ($file in (Get-ChildItem -LiteralPath $stageFull -Recurse -File -Force | Sort-Object FullName)) {
+        $relative = $file.FullName.Substring($stageFull.Length + 1).Replace('\', '/')
+        [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName,
+            "$baseName/$relative", [System.IO.Compression.CompressionLevel]::Optimal)
+    }
+} finally {
+    $archive.Dispose()
+    $zipStream.Dispose()
+}
 
 $releaseSize = ($stagedFiles | Measure-Object -Property Length -Sum).Sum
 $zip = Get-Item -LiteralPath $zipPath
@@ -278,6 +300,6 @@ Write-Host "Root:     $(@(Get-ChildItem -LiteralPath $stageRoot | ForEach-Object
 Write-Host "Runtime:  $(@(Get-ChildItem -LiteralPath $runtimeStage -File -Recurse).Count) files in resources\runtime"
 Write-Host "GPU ABI:  $gpuPluginAbi"
 Write-Host "VC++ CRT: $VcRedistDir"
-Write-Host "Audit:    root holds only the 4 expected items; no forbidden items; $assetComparisons same-size game files compared, none identical; no personal data in $($stagedFiles.Count) files"
+Write-Host "Audit:    root holds only the $($expectedRoot.Count) expected items; no forbidden items; $assetComparisons same-size game files compared, none identical; no personal data in $($stagedFiles.Count) files"
 Write-Host ("Size:     {0:N2} MB uncompressed; {1:N2} MB ZIP" -f ($releaseSize / 1MB), ($zip.Length / 1MB))
 Write-Host "SHA256:   $((Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash)"

@@ -24,6 +24,8 @@ uint64_t PdTimerMicroseconds(uint64_t ticks);
 void PdGpuWaitBackoff();
 bool PdIdleSleep();
 void PdNetFrameWaitBackoff();
+int PdHighFpsRate();
+uint32_t PdAudioUpdatePool(uint32_t count);
 bool PdMenuSkipScanWanted(uint32_t dialog);
 void PdMenuSkipNote(uint32_t item, uint32_t skipped);
 bool PdExtraAllCheats();
@@ -110,6 +112,10 @@ void PdHookTimerR3FromR10(PPCRegister& r3, PPCRegister& r10) {
   r3.u64 = PdTimerMicroseconds(r10.u64);
 }
 
+void PdHookAudioUpdatePool(PPCRegister& r11) {
+  r11.u64 = PdAudioUpdatePool(r11.u32);
+}
+
 void PdHookGpuWaitBackoff() {
   PdGpuWaitBackoff();
 }
@@ -123,9 +129,17 @@ bool PdHookIdleSleep(PPCRegister& r3) {
 
 // After the frame wait's `cmplw cr6,r9,r6` (sub_8214D6C8): it goes round again while
 // the frames counted (r9) are short of the step the game wants (r6). Only the network
-// clock's path waits for real time (g_Vars+0x731 set); the local one never turns.
-void PdHookNetFrameWait(PPCRegister& r9, PPCRegister& r6) {
-  if (r9.u32 < r6.u32 && HookBase()[0x82648BF8 + 0x731]) PdNetFrameWaitBackoff();
+// clock's path waits for real time (g_Vars+0x731 set); the local one never turns -
+// except with pd_high_fps, where a frame can be shorter than half a 60 Hz frame
+// (r9 = diffframe60 = 0). The local path would then spin for ever on a count that
+// no longer changes, so it goes on with 0 sixtieths (the 240 Hz step, r10, is >= 1).
+void PdHookNetFrameWait(PPCRegister& r9, PPCRegister& r6, PPCCRRegister& cr6, PPCXERRegister& xer) {
+  if (r9.u32 >= r6.u32) return;
+  if (HookBase()[0x82648BF8 + 0x731]) {
+    PdNetFrameWaitBackoff();
+  } else if (PdHighFpsRate()) {
+    cr6.compare<uint32_t>(1, 0, xer);  // not below: no second round
+  }
 }
 
 // ---- Controls ---------------------------------------------------------------------

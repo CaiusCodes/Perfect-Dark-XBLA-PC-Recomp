@@ -12,9 +12,17 @@
 // environment variable, for testing) points both at another releases URL.
 #pragma once
 
+#if defined(_WIN32)
 #include <windows.h>
 #include <bcrypt.h>
 #include <winhttp.h>
+#else
+// Linux (the game only; the launcher is Windows-only): curl for HTTPS, run as a program
+// (pd_linux_shell.h), UTF-8 <-> wchar_t by hand.
+#include "pd_linux_shell.h"
+#include "pd_platform_posix.h"
+using HANDLE = void*;
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -31,6 +39,7 @@ inline const wchar_t* const kReleasesApi =
     L"https://api.github.com/repos/CaiusCodes/Perfect-Dark-XBLA-PC-Recomp/releases/latest";
 inline const char* const kZipPrefix = "Perfect-Dark-XBLA-PC-Recomp-v";
 
+#if defined(_WIN32)
 inline std::wstring Widen(const std::string& s) {
   if (s.empty()) return {};
   const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
@@ -51,26 +60,44 @@ inline std::wstring ApiUrl() {
   const DWORD n = GetEnvironmentVariableW(L"PD_UPDATE_API", buffer, 2048);
   return n > 0 && n < 2048 ? std::wstring(buffer, n) : std::wstring(kReleasesApi);
 }
+#else
+inline std::wstring Widen(const std::string& s) { return pd_posix::Wide(s); }
+inline std::string Narrow(const std::wstring& w) { return pd_posix::Utf8(w); }
+
+inline std::wstring ApiUrl() {
+  const char* test = std::getenv("PD_UPDATE_API");
+  return test && *test ? Widen(test) : std::wstring(kReleasesApi);
+}
+#endif
 
 // ---------------------------------------------------------------- JSON --
-// Just enough JSON for GitHub's release object.
+// Just enough JSON for GitHub's release object. (An object's fields are their own struct, not
+// std::pair<std::string, Json>: libstdc++ refuses a pair holding the still incomplete Json.)
+struct JsonField;
 struct Json {
   enum Type { kNull, kBool, kNumber, kString, kArray, kObject } type = kNull;
   bool boolean = false;
   double number = 0;
   std::string text;
   std::vector<Json> items;
-  std::vector<std::pair<std::string, Json>> fields;
-  const Json* Get(const char* key) const {
-    for (const auto& f : fields)
-      if (f.first == key) return &f.second;
-    return nullptr;
-  }
-  std::string Str(const char* key) const {
-    const Json* j = Get(key);
-    return j && j->type == kString ? j->text : std::string();
-  }
+  std::vector<JsonField> fields;
+  const Json* Get(const char* key) const;
+  std::string Str(const char* key) const;
 };
+struct JsonField {
+  std::string first;
+  Json second;
+  JsonField(std::string key, Json value) : first(std::move(key)), second(std::move(value)) {}
+};
+inline const Json* Json::Get(const char* key) const {
+  for (const auto& f : fields)
+    if (f.first == key) return &f.second;
+  return nullptr;
+}
+inline std::string Json::Str(const char* key) const {
+  const Json* j = Get(key);
+  return j && j->type == kString ? j->text : std::string();
+}
 
 class JsonParser {
  public:
@@ -250,6 +277,32 @@ inline int CompareVersions(std::string a, std::string b) {
 // ---------------------------------------------------------------- HTTP --
 // GET `url` (following redirects) into `body` or, with `file`, into that
 // file. `progress(done, total)` (total 0 if unknown) may return false to stop.
+#if !defined(_WIN32)
+// Linux: curl (every desktop distribution and SteamOS have it), into `body` only.
+inline bool HttpGet(const std::wstring& url, const std::wstring& agent, std::string* body, HANDLE file,
+                    const std::function<bool(uint64_t, uint64_t)>&, std::string& error) {
+  if (file || !body) {
+    error = "downloads to a file are not supported here";
+    return false;
+  }
+  std::string out;
+  int code = -1;
+  if (!pd_linux::Run({"curl", "--silent", "--show-error", "--fail", "--location", "--max-time", "30",
+                      "--proto", "=https", "--user-agent", Narrow(agent), "--header",
+                      "Accept: application/vnd.github+json", Narrow(url)},
+                     &out, &code)) {
+    error = "curl is not installed";
+    return false;
+  }
+  if (code != 0) {
+    error = code == 6 || code == 7 ? "no connection to GitHub" : code == 22 ? "GitHub refused the request"
+            : code == 28 ? "GitHub did not answer in time" : "the download failed (curl " + std::to_string(code) + ")";
+    return false;
+  }
+  *body = std::move(out);
+  return true;
+}
+#else
 inline bool HttpGet(const std::wstring& url, const std::wstring& agent, std::string* body, HANDLE file,
                     const std::function<bool(uint64_t, uint64_t)>& progress, std::string& error) {
   URL_COMPONENTS parts = {sizeof(parts)};
@@ -355,6 +408,7 @@ inline bool HttpGet(const std::wstring& url, const std::wstring& agent, std::str
   WinHttpCloseHandle(session);
   return ok;
 }
+#endif
 
 // ------------------------------------------------------------- release --
 struct Release {
@@ -426,7 +480,8 @@ inline bool LatestRelease(Release& out, const std::wstring& agent, std::string& 
   return true;
 }
 
-// SHA-256 of a file, as 64 lowercase hex digits ("" on failure).
+#if defined(_WIN32)
+// SHA-256 of a file, as 64 lowercase hex digits ("" on failure). (The launcher's; Windows only.)
 inline std::string FileSha256(const std::wstring& path) {
   HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                             FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
@@ -453,5 +508,6 @@ inline std::string FileSha256(const std::wstring& path) {
   CloseHandle(file);
   return hex;
 }
+#endif
 
 }  // namespace pd::update

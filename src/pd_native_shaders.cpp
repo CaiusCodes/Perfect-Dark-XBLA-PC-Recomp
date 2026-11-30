@@ -4,6 +4,7 @@
 
 #include "pd_native_shaders.h"
 
+#if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -12,8 +13,17 @@
 #endif
 #include <windows.h>
 #include <objidl.h>  // IStream and friends, left out by WIN32_LEAN_AND_MEAN, for dxcapi.h
+#else
+#include <dlfcn.h>
+#include <sys/resource.h>
+#include <unistd.h>
 
-#include <dxcapi.h>
+#include <chrono>
+#include <cwctype>
+#include <filesystem>
+#endif
+
+#include <dxcapi.h>  // outside Windows it brings DXC's own WinAdapter.h (COM types)
 
 #include <algorithm>
 #include <atomic>
@@ -68,6 +78,9 @@ constexpr char kShaderCommon[] =
 // earlier run): recorded as failed without translating.
 constexpr uint64_t kSkip[] = {0x0C3F44DB1C250822ull};
 
+// Paths are kept as on Windows (wide, '\' separators); outside Windows they reach the system
+// with '/' (as GoldenEye's port).
+#if defined(_WIN32)
 std::wstring exe_folder() {
   wchar_t path[MAX_PATH];
   const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
@@ -75,12 +88,65 @@ std::wstring exe_folder() {
   const size_t slash = s.find_last_of(L"\\/");
   return slash == std::wstring::npos ? L"." : s.substr(0, slash);
 }
+FILE* open_file(const std::wstring& path, const wchar_t* mode) { return _wfopen(path.c_str(), mode); }
+bool move_file(const std::wstring& from, const std::wstring& to) {
+  return MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+}
+void delete_file(const std::wstring& path) { DeleteFileW(path.c_str()); }
+void make_dir(const std::wstring& path) { CreateDirectoryW(path.c_str(), nullptr); }
+bool file_exists(const std::wstring& path) { return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
+void lower_priority() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
+#else
+std::filesystem::path host_path(std::wstring path) {
+  for (wchar_t& c : path)
+    if (c == L'\\') c = L'/';
+  return std::filesystem::path(path);
+}
+std::wstring exe_folder() {
+  std::error_code ec;
+  const std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+  return ec ? std::wstring(L".") : exe.parent_path().wstring();
+}
+FILE* open_file(const std::wstring& path, const wchar_t* mode) {
+  std::string m;
+  for (const wchar_t* c = mode; *c; ++c) m += char(*c);
+  return std::fopen(host_path(path).c_str(), m.c_str());
+}
+bool move_file(const std::wstring& from, const std::wstring& to) {
+  std::error_code ec;
+  std::filesystem::rename(host_path(from), host_path(to), ec);
+  return !ec;
+}
+void delete_file(const std::wstring& path) {
+  std::error_code ec;
+  std::filesystem::remove(host_path(path), ec);
+}
+void make_dir(const std::wstring& path) {
+  std::error_code ec;
+  std::filesystem::create_directory(host_path(path), ec);
+}
+bool file_exists(const std::wstring& path) {
+  std::error_code ec;
+  return std::filesystem::exists(host_path(path), ec);
+}
+void lower_priority() { setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 5); }  // a per-thread nice on Linux
+// The translation time in the log (DXC's WinAdapter.h has LARGE_INTEGER).
+BOOL QueryPerformanceCounter(LARGE_INTEGER* t) {
+  t->QuadPart = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+  return true;
+}
+BOOL QueryPerformanceFrequency(LARGE_INTEGER* f) {
+  f->QuadPart = 1000000000LL;
+  return true;
+}
+#endif
 
 std::atomic<bool> g_spirv{false};
 
 std::wstring file_name(uint64_t hash, bool vertex, const wchar_t* ext) {
   wchar_t name[64];
-  swprintf(name, 64, L"\\%016llX.%s.%s", static_cast<unsigned long long>(hash), vertex ? L"vs" : L"ps", ext);
+  swprintf(name, 64, L"\\%016llX.%ls.%ls", static_cast<unsigned long long>(hash), vertex ? L"vs" : L"ps", ext);
   return CacheDir() + name;
 }
 
@@ -88,12 +154,12 @@ bool write_file(const std::wstring& path, const void* data, size_t size) {
   // Written under a temporary name and renamed, so a cut-off write never
   // leaves a broken shader in the cache.
   const std::wstring tmp = path + L".tmp";
-  FILE* f = _wfopen(tmp.c_str(), L"wb");
+  FILE* f = open_file(tmp, L"wb");
   if (!f) return false;
   const bool ok = std::fwrite(data, 1, size, f) == size;
   std::fclose(f);
-  if (!ok || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-    DeleteFileW(tmp.c_str());
+  if (!ok || !move_file(tmp, path)) {
+    delete_file(tmp);
     return false;
   }
   return true;
@@ -204,8 +270,16 @@ struct Dxc {
   // shader is translated: the exe must still start without it (Xenos mode).
   Dxc() {
     static const auto create = [] {
+#if defined(_WIN32)
       HMODULE dll = LoadLibraryW(L"dxcompiler.dll");
       return dll ? reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(dll, "DxcCreateInstance")) : nullptr;
+#else
+      // libdxcompiler.so beside the game (SPIR-V needs no dxil).
+      const std::string path = host_path(exe_folder() + L"/libdxcompiler.so").string();
+      void* so = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+      if (!so) so = dlopen("libdxcompiler.so", RTLD_NOW | RTLD_LOCAL);
+      return so ? reinterpret_cast<DxcCreateInstanceProc>(dlsym(so, "DxcCreateInstance")) : nullptr;
+#endif
     }();
     if (!create) return;
     create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler));
@@ -283,7 +357,7 @@ struct Pool {
   }
 
   void run() {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    lower_priority();
     Dxc dxc;
     for (;;) {
       std::shared_ptr<Job> job;
@@ -357,12 +431,12 @@ const std::wstring& CacheDir() {
     // In a release: the saves folder (resources\userdata, or the one chosen in setup).
     const std::wstring userdata = pd_paths::UserDataRoot().wstring();
     std::wstring d = leaf == L"runtime" ? userdata + L"\\native_shaders" : exe + L"\\native_shaders";
-    if (leaf == L"runtime") CreateDirectoryW(userdata.c_str(), nullptr);
-    CreateDirectoryW(d.c_str(), nullptr);
+    if (leaf == L"runtime") make_dir(userdata);
+    make_dir(d);
     // One folder per translation version: shaders from an older translator or
     // patch_hlsl are never picked up.
     d += L"\\v" + std::to_wstring(kTranslationVersion);
-    CreateDirectoryW(d.c_str(), nullptr);
+    make_dir(d);
     return d;
   }();
   return dir;
@@ -376,7 +450,7 @@ void Request(uint64_t hash, std::vector<uint8_t> container) {
     std::lock_guard lock(p.mutex);
     const uint64_t key = hash ^ (g_spirv.load() ? 0x5350495256ull : 0);
     if (p.jobs.count(key)) return;
-    if (GetFileAttributesW(file_name(hash, vertex, FinalExtension()).c_str()) != INVALID_FILE_ATTRIBUTES) return;
+    if (file_exists(file_name(hash, vertex, FinalExtension()))) return;
     auto job = std::make_shared<Job>();
     job->hash = hash;
     job->spirv = g_spirv.load();

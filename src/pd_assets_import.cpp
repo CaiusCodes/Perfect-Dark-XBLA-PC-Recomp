@@ -1,8 +1,13 @@
 // Experimental extras: see pd_assets_import.h.
 #include "pd_assets_import.h"
 
+#if defined(_WIN32)
 #include <windows.h>
 #include <bcrypt.h>
+#else
+#include "pd_md5_posix.h"
+#include "pd_platform_posix.h"
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -21,6 +26,10 @@ namespace fs = std::filesystem;
 
 namespace {
 
+#if !defined(_WIN32)
+std::string Utf8(const std::wstring& w) { return pd_posix::Utf8(w); }
+std::wstring Wide(const std::string& s) { return pd_posix::Wide(s); }
+#else
 std::string Utf8(const std::wstring& w) {
   if (w.empty()) return {};
   const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr);
@@ -36,6 +45,7 @@ std::wstring Wide(const std::string& s) {
   if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), &w[0], n);
   return w;
 }
+#endif
 
 std::wstring Lower(std::wstring s) {
   for (wchar_t& c : s) c = wchar_t(towlower(c));
@@ -377,6 +387,9 @@ bool ParseHiresName(const fs::path& file, HiresName* out) {
 
 bool IsPackFile(const fs::path& file) { return PackFileId(file) >= 0 || ParseHiresName(file, nullptr); }
 
+#if !defined(_WIN32)
+std::string Md5Hex(const uint8_t* data, size_t size) { return pd_posix::Md5Hex(data, size); }
+#else
 std::string Md5Hex(const uint8_t* data, size_t size) {
   BCRYPT_ALG_HANDLE alg = nullptr;
   BCRYPT_HASH_HANDLE hash = nullptr;
@@ -398,6 +411,7 @@ std::string Md5Hex(const uint8_t* data, size_t size) {
   }
   return out;
 }
+#endif
 
 bool ImportN64Rom(const fs::path& src, const fs::path& dest_folder, std::string* version, std::string* message) {
   std::vector<uint8_t> rom;

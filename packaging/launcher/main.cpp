@@ -14,6 +14,14 @@
 //   ROM for N64 textures, a texture pack; both switched on. On an installed copy
 //   without --package only these are done.)
 //   Exit code 0 imported, 1 failed, 2 several packages found (pass --package), 3 none found.
+//   --package=<path> and --game=<path> (or --game <path>) are the same as --package <path>.
+//   Unattended, the launcher also writes to its standard output when it has one
+//   (RecompLauncher's setup step, HANDOVER 4dy): "progress <0..1> <text>" lines
+//   as the import goes, then one plain line saying how it ended. Without a
+//   package, a copy whose import is already complete counts as set up (exit 0).
+//
+// Started by RecompLauncher (RECOMPLAUNCHER=1), --update refuses: the
+// launcher installs every release itself.
 //
 // Any other arguments are passed on to the game.
 //
@@ -38,25 +46,77 @@ namespace {
 
 using namespace pd;
 
+bool StartedByRecompLauncher() {
+  wchar_t value[8] = {};
+  const DWORD n = GetEnvironmentVariableW(L"RECOMPLAUNCHER", value, 8);
+  return n > 0 && n < 8 && value[0] != L'\0' && wcscmp(value, L"0") != 0;
+}
+
+// One UTF-8 line to standard output, when the program that started us gave us
+// one (a GUI-subsystem program has none otherwise, and then this does nothing).
+void Say(const std::wstring& line) {
+  HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+  if (out == nullptr || out == INVALID_HANDLE_VALUE) return;
+  const std::string text = Narrow(line) + "\n";
+  DWORD written = 0;
+  WriteFile(out, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+}
+
+// "CHECKING YOUR PACKAGE" -> "Checking your package".
+std::wstring Sentence(const std::wstring& phase) {
+  std::wstring s = phase;
+  for (size_t i = 1; i < s.size(); ++i) s[i] = static_cast<wchar_t>(towlower(s[i]));
+  return s;
+}
+
 int RunUnattended(Paths& p, const SetupOptions& options, const std::wstring& extras,
                   const std::wstring& language, const fs::path& saves_folder) {
   Log(L"Unattended setup");
   std::vector<Source> found;
   std::wstring why;
+  Say(L"progress 0 Looking for your Perfect Dark package");
   if (!options.package.empty()) {
     found = SourcesIn(options.package, &why);
   } else {
     found = DetectSources(p);
     why = L"no package found";
   }
+  if (found.empty() && options.package.empty()) {
+    // Nothing given and nothing found: a copy that is already imported is set
+    // up (RecompLauncher runs this step again without the package once the
+    // player's copy is gone, HANDOVER 4dy).
+    std::wstring missing;
+    if (IsInstalled(p, &missing)) {
+      Log(L"Unattended: no package, the game data is already imported");
+      Say(L"progress 1 Ready to play");
+      Say(L"Perfect Dark is already set up.");
+      return 0;
+    }
+  }
   if (found.size() != 1) {
     Log(L"Unattended: " + (found.empty() ? why : std::to_wstring(found.size()) + L" candidates, pass --package"));
+    if (!why.empty() && why.back() != L'.') why += L".";
+    Say(found.empty() ? L"No Perfect Dark package found: " + why
+                      : std::to_wstring(found.size()) + L" Perfect Dark packages found; choose one.");
     return found.empty() ? 3 : 2;
   }
   std::atomic<bool> cancel{false};
   const fs::path saves_from = found[0].kind == SourceKind::PreviousInstall ? found[0].path : FindPreviousInstall(p);
-  ImportResult result = Import(p, found[0], saves_from, cancel, nullptr);
-  if (!result.ok) return 1;
+  int last_percent = -1;
+  std::wstring last_phase;
+  const Report report = [&](int percent, const std::wstring& phase, const std::wstring&) {
+    if (percent == last_percent && phase == last_phase) return;
+    last_percent = percent;
+    last_phase = phase;
+    wchar_t fraction[16];
+    swprintf(fraction, 16, L"%.2f", percent / 100.0);
+    Say(std::wstring(L"progress ") + fraction + L" " + Sentence(phase));
+  };
+  ImportResult result = Import(p, found[0], saves_from, cancel, report);
+  if (!result.ok) {
+    Say(result.message.empty() ? L"The import failed (see resources\\runtime\\logs\\setup.log)." : result.message);
+    return 1;
+  }
   Extras want;
   want.fullscreen = extras.find(L"fullscreen") != std::wstring::npos;
   want.shortcut = extras.find(L"shortcut") != std::wstring::npos;
@@ -75,9 +135,11 @@ int RunUnattended(Paths& p, const SetupOptions& options, const std::wstring& ext
     // On success SetUserDataLocation logs the folder itself.
     if (!SetUserDataLocation(p, saves_folder, &message)) {
       Log(L"Unattended: " + message);
+      Say(message);
       return 1;
     }
   }
+  Say(L"Perfect Dark is set up: the game data is imported from " + Describe(found[0]) + L".");
   return 0;
 }
 
@@ -130,8 +192,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
       update = true;
     } else if (arg == L"--unattended") {
       unattended = true;
-    } else if (arg == L"--package" && i + 1 < argc) {
+    } else if ((arg == L"--package" || arg == L"--game") && i + 1 < argc) {
       options.package = argv[++i];
+    } else if (arg.rfind(L"--package=", 0) == 0 || arg.rfind(L"--game=", 0) == 0) {
+      options.package = arg.substr(arg.find(L'=') + 1);
     } else if (arg == L"--extras" && i + 1 < argc) {
       extras = argv[++i];
     } else if (arg == L"--language" && i + 1 < argc) {
@@ -164,6 +228,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   RecoverInterruptedUpdate(p);
   // --update (Help & Options > Check for Updates in the game, once the player
   // chose Update): the latest release replaces the program files.
+  if (update && StartedByRecompLauncher()) {
+    // RecompLauncher installs every release itself; two updaters on one
+    // folder would fight (HANDOVER 4dy).
+    LogTo(p.logs);
+    Log(L"--update refused: started by RecompLauncher, which installs new releases itself");
+    MessageBoxW(nullptr, L"This copy of Perfect Dark is managed by RecompLauncher, which installs new releases itself.\n\n"
+                         L"Update the game from RecompLauncher.",
+                L"Perfect Dark", MB_OK | MB_ICONINFORMATION);
+    CoUninitialize();
+    return 1;
+  }
   if (update) {
     HANDLE update_mutex = CreateMutexW(nullptr, TRUE, L"Local\\PerfectDarkUpdate");
     if (update_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -221,6 +296,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   if (mutex_name.size() > 250) mutex_name.resize(250);
   HANDLE mutex = CreateMutexW(nullptr, TRUE, mutex_name.c_str());
   if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+    if (unattended) {
+      // Never report success for an import that did not run.
+      LogTo(p.logs);
+      Log(L"Unattended: setup is already open for this folder");
+      Say(L"Perfect Dark's setup is already open for this folder. Close it and try again.");
+      CloseHandle(mutex);
+      CoUninitialize();
+      return 1;
+    }
     if (HWND other = FindWindowW(L"PerfectDarkSetup", nullptr)) {
       ShowWindow(other, SW_RESTORE);
       SetForegroundWindow(other);

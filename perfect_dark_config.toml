@@ -90,10 +90,21 @@ jump_address_on_true = 0x8226D58C
 # A network match's frame wait (sub_8214D6C8, the loop at 0x8214D8A8 reads the match
 # clock until the next frame is due): after its `cmplw cr6,r9,r6`, yield or sleep
 # 0.5 ms before going round again (pd_sleep_in_waits). It spun with gpu_native.
+# With pd_high_fps the local path goes on with diffframe60 = 0 (cr6 rewritten).
 [[midasm_hook]]
 address = 0x8214D900
 name = "PdHookNetFrameWait"
-registers = ["r9", "r6"]
+registers = ["r9", "r6", "cr6", "xer"]
+after_instruction = true
+
+# The sound system's update pool (sub_82240CA8 builds the audio init record {voices, 512,
+# 20}; sub_822722D0 makes 512 32-byte update entries, popped by sub_8226D130, which traps
+# at 0x8226D1A0 when none is free). With pd_high_fps more updates are in flight at once:
+# at 240 fps the pool ran dry and the game hung in the trap (FPS-NOTES.md). After `li r11,512`.
+[[midasm_hook]]
+address = 0x82240EC4
+name = "PdHookAudioUpdatePool"
+registers = ["r11"]
 after_instruction = true
 
 # ---- Controls -----------------------------------------------------------------------

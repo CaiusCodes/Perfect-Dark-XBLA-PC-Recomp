@@ -10,7 +10,9 @@
 // are replaced).
 #pragma once
 
+#if defined(_WIN32)
 #include <windows.h>
+#endif
 
 #include <cwctype>
 #include <filesystem>
@@ -20,9 +22,17 @@
 namespace pd_paths {
 
 inline std::filesystem::path ExeFolder() {
+#if defined(_WIN32)
   static wchar_t exe_path[32768];
   const DWORD length = GetModuleFileNameW(nullptr, exe_path, 32768);
   return std::filesystem::path(std::wstring(exe_path, length)).parent_path();
+#else
+  // (Not through pd_platform_posix.h: the shader translator includes this file beside DXC's own
+  // stand-ins for the Windows types.)
+  std::error_code ec;
+  const std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+  return ec ? std::filesystem::path(".") : exe.parent_path();
+#endif
 }
 
 // True in a release (the exe in resources\runtime).

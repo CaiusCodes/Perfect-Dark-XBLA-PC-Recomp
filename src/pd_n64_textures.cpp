@@ -1,8 +1,12 @@
 // N64 textures: see pd_n64_textures.h.
 #include "pd_n64_textures.h"
 
+#if defined(_WIN32)
 #include <windows.h>
 #include <bcrypt.h>
+#else
+#include "pd_md5_posix.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -67,6 +71,9 @@ void set_status(Status s, std::string detail) {
   g_status.store(s, std::memory_order_release);
 }
 
+#if !defined(_WIN32)
+std::string md5_hex(const std::vector<uint8_t>& data) { return pd_posix::Md5Hex(data.data(), data.size()); }
+#else
 std::string md5_hex(const std::vector<uint8_t>& data) {
   BCRYPT_ALG_HANDLE alg = nullptr;
   BCRYPT_HASH_HANDLE hash = nullptr;
@@ -88,6 +95,7 @@ std::string md5_hex(const std::vector<uint8_t>& data) {
   }
   return out;
 }
+#endif
 
 // The ROM in RomFolder(): the first .z64 / .n64 / .v64 file by name. The test
 // version of 2026-11-14 kept it in resources\assets\n64, which a new setup

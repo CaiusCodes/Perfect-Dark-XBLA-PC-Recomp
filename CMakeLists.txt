@@ -46,7 +46,18 @@ set(PERFECTDARK_SOURCES
     src/pd_assets_import.cpp
     src/pd_texture_packs.cpp
     src/pd_texture_dump.cpp
+    src/pd_guarded_read.cpp  # (empty on Windows: __try there)
 )
+if(NOT WIN32)
+    # Pictures (JPEG in packs, PNG screenshots and dumps), which Windows does with WIC.
+    list(APPEND PERFECTDARK_SOURCES src/pd_image_posix.cpp)
+endif()
+if(NOT WIN32)
+    # Microsoft's intrinsics and C library extras the PC layer uses (_byteswap_*, _wcsicmp...),
+    # in the game's own sources only (not the recompiled code).
+    set_property(SOURCE ${PERFECTDARK_SOURCES} APPEND PROPERTY COMPILE_OPTIONS
+        -include "${CMAKE_CURRENT_SOURCE_DIR}/src/pd_msvc_compat.h")
+endif()
 
 # The release version: VERSION is the single source of truth. The game shows
 # and logs it (PD_VERSION), the exe's version resource carries it, and
@@ -198,4 +209,68 @@ if(WIN32)
     add_custom_command(TARGET perfect_dark POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/packaging/native_pipelines.bin" "$<TARGET_FILE_DIR:perfect_dark>")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # The same renderer on Linux (as GoldenEye's port): Plume's Vulkan backend only (with SDL
+    # windows), XenosRecomp, and DXC's libdxcompiler.so (HLSL -> SPIR-V; no dxil needed),
+    # staged beside the game. Frames go to the SDK's Vulkan presenter (pd_native_vk_out.cpp).
+    add_library(pd_plume STATIC "${PD_PLUME_DIR}/plume_vulkan.cpp")
+    target_include_directories(pd_plume PUBLIC "${PD_PLUME_DIR}")
+    set(_pd_plume_vk_includes
+        "${PD_PLUME_DIR}/contrib/volk"
+        "${PD_PLUME_DIR}/contrib/Vulkan-Headers/include"
+        "${PD_PLUME_DIR}/contrib/VulkanMemoryAllocator/include")
+    target_include_directories(pd_plume PRIVATE ${_pd_plume_vk_includes})
+    set_property(SOURCE src/pd_native_gpu.cpp APPEND PROPERTY INCLUDE_DIRECTORIES ${_pd_plume_vk_includes})
+    target_compile_definitions(pd_plume PUBLIC PLUME_SDL_VULKAN_ENABLED)
+    target_compile_options(pd_plume PRIVATE -w)
+    target_link_libraries(pd_plume PUBLIC SDL3::SDL3 ${CMAKE_DL_LIBS})
+    target_link_libraries(perfect_dark PRIVATE pd_plume)
+
+    set(_pd_xr "${PD_XENOSRECOMP_DIR}/XenosRecomp")
+    set(_pd_dxc "${PD_XENOSRECOMP_DIR}/thirdparty/dxc-bin")
+    add_library(pd_xenosrecomp STATIC "${_pd_xr}/shader_recompiler.cpp")
+    target_include_directories(pd_xenosrecomp PUBLIC
+        "${_pd_xr}"
+        "${_pd_dxc}/inc"
+        "${PD_XENOSRECOMP_DIR}/thirdparty/smol-v/source"
+        "${PD_XENOSRECOMP_DIR}/thirdparty/zstd/lib"
+        "${PD_XENOSRECOMP_DIR}/thirdparty/xxHash")
+    target_precompile_headers(pd_xenosrecomp PRIVATE "${_pd_xr}/pch.h")
+    target_compile_options(pd_xenosrecomp PRIVATE -w -fms-extensions)
+    target_link_libraries(pd_xenosrecomp PUBLIC fmt::fmt)
+    target_link_libraries(perfect_dark PRIVATE pd_xenosrecomp)
+    # DXC's WinAdapter.h declares its COM interfaces with __declspec(uuid(...)).
+    set_property(SOURCE src/pd_native_shaders.cpp APPEND PROPERTY COMPILE_OPTIONS -fms-extensions)
+    file(READ "${_pd_xr}/shader_common.h" _pd_shader_common)
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated_include/pd_shader_common.inc"
+        CONTENT "// Generated from XenosRecomp/shader_common.h by CMakeLists.txt.\nR\"PDSC(@_pd_shader_common@)PDSC\"\n"
+        @ONLY)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_pd_xr}/shader_common.h")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+        set(_pd_dxc_so "${_pd_dxc}/lib/arm64/libdxcompiler.so")
+    else()
+        set(_pd_dxc_so "${_pd_dxc}/lib/x64/libdxcompiler.so")
+    endif()
+    add_custom_command(TARGET perfect_dark POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_pd_dxc_so}" "$<TARGET_FILE_DIR:perfect_dark>")
+
+    add_library(pd_vk_out OBJECT src/pd_native_vk_out.cpp)
+    target_compile_features(pd_vk_out PRIVATE cxx_std_23)
+    target_link_libraries(pd_vk_out PRIVATE rex::runtime)
+    if(rexglue_DIR AND EXISTS "${rexglue_DIR}/../../../include/renderdoc/renderdoc_app.h")
+        target_include_directories(pd_vk_out SYSTEM PRIVATE "${rexglue_DIR}/../../../include/renderdoc")
+        target_include_directories(perfect_dark SYSTEM PRIVATE "${rexglue_DIR}/../../../include/renderdoc")
+    elseif(REXSDK_DIR AND EXISTS "${REXSDK_DIR}/thirdparty/renderdoc/renderdoc_app.h")
+        target_include_directories(pd_vk_out SYSTEM PRIVATE "${REXSDK_DIR}/thirdparty/renderdoc")
+        target_include_directories(perfect_dark SYSTEM PRIVATE "${REXSDK_DIR}/thirdparty/renderdoc")
+    endif()
+    target_link_libraries(perfect_dark PRIVATE pd_vk_out)
+    add_custom_command(TARGET perfect_dark POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/packaging/native_pipelines.bin" "$<TARGET_FILE_DIR:perfect_dark>")
+    # The game finds its .so files (the SDK's, libdxcompiler.so) beside itself.
+    set_target_properties(perfect_dark PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
+    add_custom_command(TARGET perfect_dark POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:rex::runtime>" "$<TARGET_FILE_DIR:perfect_dark>")
+    target_link_libraries(perfect_dark PRIVATE ${CMAKE_DL_LIBS})
 endif()

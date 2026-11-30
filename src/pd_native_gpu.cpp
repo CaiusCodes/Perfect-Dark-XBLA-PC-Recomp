@@ -21,6 +21,10 @@
 // Device offsets and function addresses differ from GoldenEye's (August 2007
 // XDK): see native\checkpoint1\offset_map.txt and d3d_functions_pd.toml.
 
+// Direct3D 12 is Windows only: on Linux Plume draws with Vulkan alone and hands its frames to
+// the SDK's Vulkan presenter (pd_native_vk_out.cpp).
+#if defined(_WIN32)
+#define PD_NATIVE_D3D12 1
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -28,6 +32,13 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#define PD_NATIVE_D3D12 0
+#include "pd_platform_posix.h"
+#include <pthread.h>
+#include <sched.h>
+#include <SDL3/SDL_video.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -49,6 +60,7 @@
 #include <vector>
 
 #include "generated/default/perfect_dark_init.h"  // PPCContext, generated function declarations
+#include "pd_guarded_read.h"  // PD_GUARD_*: __try / __except on Windows, sigsetjmp elsewhere
 #include "pd_n64_textures.h"
 #include "pd_native_shaders.h"
 #include "pd_texture_packs.h"
@@ -59,20 +71,27 @@
 #include <rex/runtime.h>
 #include <rex/system/interfaces/graphics.h>
 #include <rex/system/kernel_state.h>
+#if PD_NATIVE_D3D12
 #include <rex/ui/d3d12/d3d12_presenter.h>
 #include <rex/ui/d3d12/d3d12_provider.h>
+#endif
 #include <rex/ui/image_decode.h>
+#include <rex/memory/utils.h>
 #include <rex/filesystem.h>
 #include <rex/system/xmemory.h>
 #include <rex/system/xvideo.h>
 #include <rex/kernel/xboxkrnl/video.h>
 
 #include "plume_render_interface.h"
+#if PD_NATIVE_D3D12
 #include "plume_d3d12.h"
+#endif
 #include "plume_vulkan.h"
 
+#if PD_NATIVE_D3D12
 #include <d3dcompiler.h>
 #include <dxgi1_4.h>
+#endif
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -80,7 +99,7 @@
 #define XXH_INLINE_ALL
 #include <xxhash.h>
 
-#if __has_include("renderdoc_app.h")  // test frame captures (renderdoc_tick)
+#if __has_include("renderdoc_app.h") && defined(_WIN32)  // test frame captures (renderdoc_tick)
 #include "renderdoc_app.h"
 #define PD_HAS_RENDERDOC 1
 #else
@@ -209,6 +228,27 @@ REXCVAR_DEFINE_BOOL(pd_n64_trace, false, "PerfectDark",
                     "N64 textures test: log each new texture's Textures.raw id and the guest object it came from");
 REXCVAR_DEFINE_STRING(pd_n64_ids, "", "PerfectDark",
                       "N64 textures test: only these Textures.raw ids get the N64 picture, \"a-b\" (empty = all)");
+// Frame interpolation (pd-fps-wt FPS-NOTES.md, approach B): see "Frame interpolation" below.
+// Settings > Graphics > Frame Smoothing (perfect_dark_app.h).
+REXCVAR_DEFINE_INT32(pd_frame_smoothing, 0, "PerfectDark",
+                     "Frame Smoothing: between the game's 60 frames a second show blended ones, so movement "
+                     "looks smoother on a fast screen (a little later): 0 Off, 1 Auto (from the screen's "
+                     "refresh rate), 2 = 120 pictures a second, 3 = 180, 4 = 240; never more than the screen "
+                     "shows (1.2 a refresh), 2 at most on Vulkan, off in split-screen. Plume (Direct3D 12 or Vulkan)")
+    .range(0, 4);
+REXCVAR_DEFINE_DOUBLE(gpu_native_interp_alpha, 0.0, "GPU",
+                      "Frame interpolation test: if above 0, every in-between frame is this far towards the "
+                      "newer frame (1 = the newer's matrices: a replay that should match it); 0 = evenly spaced");
+REXCVAR_DEFINE_INT32(gpu_native_interp_debug, 0, "GPU",
+                     "Frame interpolation test: 1 = show only the in-between frames (screenshots see them), "
+                     "2 = log every pairing decision of the next frame, 3 = a line per frame (pairs, cuts)");
+REXCVAR_DEFINE_BOOL(gpu_native_interp_uncapped, false, "GPU",
+                    "Frame interpolation test: 2x-4x make that many pictures even if the screen can't show "
+                    "them (normally at most 1.2 pictures a screen refresh)");
+REXCVAR_DEFINE_DOUBLE(gpu_native_interp_show_gap, 0.0, "GPU",
+                      "Frame interpolation test: if above 0, the present thread skips a picture that comes "
+                      "less than this many ms after the last one shown while a newer one is queued (with "
+                      "gpu_native_interp_uncapped, a fast screen's present rate on a slower one)");
 
 namespace pd {
 // Texture Filtering: sampler_slot applies this anisotropy (GoldenEye's
@@ -228,11 +268,17 @@ int ActiveRenderScale() {
 }  // namespace pd
 
 namespace plume {
+#if PD_NATIVE_D3D12
 std::unique_ptr<RenderInterface> CreateD3D12Interface();
+#endif
 std::unique_ptr<RenderInterface> CreateVulkanInterface();
 }
 
 using namespace plume;
+
+// main.cpp: the time the game thread slept in a network match's frame wait since the last call
+// (spare time, not work: Frame Smoothing's budget, interp_hold).
+double PdNetFrameWaitTakeMs();
 
 namespace {
 
@@ -251,7 +297,13 @@ inline uint16_t g16(uint32_t a) {
 }
 // Physical memory at 0xE0000000+ is seen 4 KB further on than the raw guest
 // address reads (see ge_native_probe.cpp); shader microcode pointers need it.
-inline uint32_t gpu_view(uint32_t a) { return a >= 0xE0000000u ? a + 0x1000 : a; }
+// Guest pointers into the 0xE0000000 view: +0x1000 in the host mapping on Windows (its 64 KB
+// allocation granularity), +0 on Linux (PhysicalHeap::Initialize's host_address_offset).
+inline uint32_t E0HostOffset() {
+  static const uint32_t offset = rex::memory::allocation_granularity() > 0x1000 ? 0x1000u : 0u;
+  return offset;
+}
+inline uint32_t gpu_view(uint32_t a) { return a >= 0xE0000000u ? a + E0HostOffset() : a; }
 
 uint64_t fnv1a(const uint8_t* p, size_t n) {
   uint64_t h = 0xCBF29CE484222325ull;
@@ -375,6 +427,9 @@ struct ResolvedTexture {
   // frame a draw sampled this depth texture (0: never).
   bool depth_pending = false;
   uint64_t depth_used_frame = 0;
+  // The frame that last resolved into it (frame smoothing: a draw sampling an earlier frame's resolve
+  // reads the last frame's picture, which the in-between frames' replays rewrote).
+  uint64_t written_frame = 0;
 };
 
 // A piece of a pooled GPU buffer (vertex or index cache entries). Each committed
@@ -438,29 +493,45 @@ struct Native {
   // written again only after that.
   struct Out {
     rex::ui::Presenter* presenter = nullptr;
+#if PD_NATIVE_D3D12
     ID3D12Device* pdev = nullptr;  // the presenter's device and direct queue
     ID3D12CommandQueue* pqueue = nullptr;
-    ID3D12Resource* tex[3] = {};   // shared frames, opened by our device ...
-    ID3D12Resource* ptex[3] = {};  // ... and by the presenter's
+#endif
+    // Shared frames: 3, or kOutMax with frame interpolation (a frame's pictures each need one).
+    static constexpr uint32_t kOutMax = 6;
+    uint32_t count = 3;
+#if PD_NATIVE_D3D12
+    ID3D12Resource* tex[kOutMax] = {};   // shared frames, opened by our device ...
+    ID3D12Resource* ptex[kOutMax] = {};  // ... and by the presenter's
     ID3D12Fence* ready = nullptr;  // created by ours
     ID3D12Fence* ready_p = nullptr;
     ID3D12Fence* done_p = nullptr;  // created by the presenter's
     ID3D12Fence* done = nullptr;
+#endif
     uint64_t ready_value = 0, done_value = 0;
-    uint64_t tex_ready[3] = {}, tex_done[3] = {}, list_done[3] = {};
-    ID3D12CommandAllocator* alloc[3] = {};
+    uint64_t tex_ready[kOutMax] = {}, tex_done[kOutMax] = {}, list_done[kOutMax] = {};
+#if PD_NATIVE_D3D12
+    ID3D12CommandAllocator* alloc[kOutMax] = {};  // the presenter's lists (a ring; 4 pictures a frame need more than 3)
     ID3D12GraphicsCommandList* list = nullptr;
     ID3D12RootSignature* root = nullptr;
     ID3D12PipelineState* pso = nullptr;
     ID3D12DescriptorHeap* heap = nullptr;
     UINT heap_step = 0;
+#endif
     uint32_t next = 0, next_list = 0;
+    // Frames and lists in turn: 3 as before frame smoothing; kOutMax while pictures go through the
+    // present thread (present_via_thread).
+    uint32_t ring = 3;
     // The game's gamma ramp as a 256 x 1 texture (one upload buffer per list).
+#if PD_NATIVE_D3D12
     ID3D12Resource* ramp = nullptr;
-    ID3D12Resource* ramp_upload[3] = {};
+    ID3D12Resource* ramp_upload[kOutMax] = {};
+#endif
     uint32_t ramp_version = 0;
     bool ramp_ready = false;
+#if PD_NATIVE_D3D12
     HANDLE event = nullptr;
+#endif
     // Vulkan: frames go through pd_native_vk_out.cpp instead of the above.
     bool vk = false;
     uint64_t vk_handoff[kFrames] = {};  // per frame slot: its hand-off's number (pd::native_vk::WaitPresent)
@@ -667,16 +738,429 @@ struct Native {
 
 Native g;
 
+// --- Frame interpolation (pd_frame_smoothing; pd-fps-wt FPS-NOTES.md, approach B) ----------
+//
+// The game keeps stepping 60 times a second. Every command of a frame's list is recorded as it
+// is made (RecList forwards it to the real list and keeps a copy), and with it, per draw, the
+// vertex shader constants it was given: the projection (c2-c5; for the rooms the camera is in
+// it too) and the model matrices (3x4, c6 up), as Perfect Dark's shaders take them. Once the
+// next frame is done, its recording is replayed into a second list with each draw's constants
+// blended towards the same draw of the frame before (paired by shaders, primitive, count and
+// first texture, in order), and that picture is shown half a frame before the real one. Draws
+// with no partner (new objects, the HUD's per-frame vertices) are drawn as the newer frame has
+// them; a draw whose matrices jumped (a cut, a respawn) is not blended; a frame where most did
+// is shown as it is. Pixels only: gameplay, input and network play don't change.
+struct RecList final : RenderCommandList {
+  RenderCommandList* real = nullptr;
+  bool rec = false;   // keep copies of the commands (frame smoothing on)
+  bool bad = false;   // this frame can't be replayed (submitted part-way: flush_mid_frame)
+  std::vector<std::function<void(RenderCommandList*)>> ops;
+
+  template <class F> void keep(F&& f) { if (rec) ops.emplace_back(std::forward<F>(f)); }
+
+  void begin() override { real->begin(); ops.clear(); bad = false; }
+  void end() override { real->end(); }
+  void barriers(RenderBarrierStages s, const RenderBufferBarrier* b, uint32_t nb, const RenderTextureBarrier* t,
+                uint32_t nt) override {
+    real->barriers(s, b, nb, t, nt);
+    if (!rec) return;
+    std::vector<RenderBufferBarrier> bb(b, b + nb);
+    std::vector<RenderTextureBarrier> tb(t, t + nt);
+    ops.emplace_back([s, bb = std::move(bb), tb = std::move(tb)](RenderCommandList* l) {
+      l->barriers(s, bb.data(), uint32_t(bb.size()), tb.data(), uint32_t(tb.size()));
+    });
+  }
+  void dispatch(uint32_t x, uint32_t y, uint32_t z) override {
+    real->dispatch(x, y, z);
+    keep([=](RenderCommandList* l) { l->dispatch(x, y, z); });
+  }
+  void traceRays(uint32_t w, uint32_t h, uint32_t d, RenderBufferReference t, const RenderShaderBindingGroupsInfo& i) override {
+    real->traceRays(w, h, d, t, i);
+    bad = true;
+  }
+  void drawInstanced(uint32_t a, uint32_t b, uint32_t c, uint32_t d) override {
+    real->drawInstanced(a, b, c, d);
+    keep([=](RenderCommandList* l) { l->drawInstanced(a, b, c, d); });
+  }
+  void drawIndexedInstanced(uint32_t a, uint32_t b, uint32_t c, int32_t d, uint32_t e) override {
+    real->drawIndexedInstanced(a, b, c, d, e);
+    keep([=](RenderCommandList* l) { l->drawIndexedInstanced(a, b, c, d, e); });
+  }
+  void setPipeline(const RenderPipeline* p) override {
+    real->setPipeline(p);
+    keep([=](RenderCommandList* l) { l->setPipeline(p); });
+  }
+  void setComputePipelineLayout(const RenderPipelineLayout* p) override {
+    real->setComputePipelineLayout(p);
+    keep([=](RenderCommandList* l) { l->setComputePipelineLayout(p); });
+  }
+  void setComputePushConstants(uint32_t r, const void* data, uint32_t off, uint32_t size) override {
+    real->setComputePushConstants(r, data, off, size);
+    if (!rec) return;
+    std::vector<uint8_t> v(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + size);
+    ops.emplace_back([=, v = std::move(v)](RenderCommandList* l) { l->setComputePushConstants(r, v.data(), off, size); });
+  }
+  void setComputeDescriptorSet(RenderDescriptorSet* s, uint32_t i) override {
+    real->setComputeDescriptorSet(s, i);
+    keep([=](RenderCommandList* l) { l->setComputeDescriptorSet(s, i); });
+  }
+  void setGraphicsPipelineLayout(const RenderPipelineLayout* p) override {
+    real->setGraphicsPipelineLayout(p);
+    keep([=](RenderCommandList* l) { l->setGraphicsPipelineLayout(p); });
+  }
+  void setGraphicsPushConstants(uint32_t r, const void* data, uint32_t off, uint32_t size) override;  // below (Vulkan: a draw's constants)
+  void setGraphicsPushConstantsKept(uint32_t r, const void* data, uint32_t off, uint32_t size) {
+    if (!rec) return;
+    std::vector<uint8_t> v(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + size);
+    ops.emplace_back([=, v = std::move(v)](RenderCommandList* l) { l->setGraphicsPushConstants(r, v.data(), off, size); });
+  }
+  void setGraphicsDescriptorSet(RenderDescriptorSet* s, uint32_t i) override {
+    real->setGraphicsDescriptorSet(s, i);
+    keep([=](RenderCommandList* l) { l->setGraphicsDescriptorSet(s, i); });
+  }
+  void setGraphicsRootDescriptor(RenderBufferReference ref, uint32_t i) override;  // below (a draw's constants)
+  void setRaytracingPipelineLayout(const RenderPipelineLayout* p) override { real->setRaytracingPipelineLayout(p); bad = true; }
+  void setRaytracingPushConstants(uint32_t r, const void* d, uint32_t o, uint32_t s) override {
+    real->setRaytracingPushConstants(r, d, o, s);
+    bad = true;
+  }
+  void setRaytracingDescriptorSet(RenderDescriptorSet* s, uint32_t i) override { real->setRaytracingDescriptorSet(s, i); bad = true; }
+  void setIndexBuffer(const RenderIndexBufferView* v) override {
+    real->setIndexBuffer(v);
+    if (!rec) return;
+    const bool has = v != nullptr;
+    const RenderIndexBufferView copy = has ? *v : RenderIndexBufferView();
+    ops.emplace_back([=](RenderCommandList* l) { l->setIndexBuffer(has ? &copy : nullptr); });
+  }
+  void setVertexBuffers(uint32_t start, const RenderVertexBufferView* v, uint32_t n, const RenderInputSlot* s) override {
+    real->setVertexBuffers(start, v, n, s);
+    if (!rec) return;
+    std::vector<RenderVertexBufferView> vv(v, v + n);
+    std::vector<RenderInputSlot> ss;
+    if (s) ss.assign(s, s + n);
+    ops.emplace_back([=, vv = std::move(vv), ss = std::move(ss)](RenderCommandList* l) {
+      l->setVertexBuffers(start, vv.data(), n, ss.empty() ? nullptr : ss.data());
+    });
+  }
+  void setViewports(const RenderViewport* v, uint32_t n) override {
+    real->setViewports(v, n);
+    if (!rec) return;
+    std::vector<RenderViewport> vv(v, v + n);
+    ops.emplace_back([vv = std::move(vv)](RenderCommandList* l) { l->setViewports(vv.data(), uint32_t(vv.size())); });
+  }
+  void setScissors(const RenderRect* r, uint32_t n) override {
+    real->setScissors(r, n);
+    if (!rec) return;
+    std::vector<RenderRect> rr(r, r + n);
+    ops.emplace_back([rr = std::move(rr)](RenderCommandList* l) { l->setScissors(rr.data(), uint32_t(rr.size())); });
+  }
+  void setFramebuffer(const RenderFramebuffer* f) override {
+    real->setFramebuffer(f);
+    keep([=](RenderCommandList* l) { l->setFramebuffer(f); });
+  }
+  void setDepthBias(float a, float b, float c) override {
+    real->setDepthBias(a, b, c);
+    keep([=](RenderCommandList* l) { l->setDepthBias(a, b, c); });
+  }
+  void clearColor(uint32_t i, RenderColor c, const RenderRect* r, uint32_t n) override {
+    real->clearColor(i, c, r, n);
+    if (!rec) return;
+    std::vector<RenderRect> rr(r, r + n);
+    ops.emplace_back([=, rr = std::move(rr)](RenderCommandList* l) {
+      l->clearColor(i, c, rr.empty() ? nullptr : rr.data(), uint32_t(rr.size()));
+    });
+  }
+  void clearDepthStencil(bool d, bool s, float dv, uint32_t sv, const RenderRect* r, uint32_t n) override {
+    real->clearDepthStencil(d, s, dv, sv, r, n);
+    if (!rec) return;
+    std::vector<RenderRect> rr(r, r + n);
+    ops.emplace_back([=, rr = std::move(rr)](RenderCommandList* l) {
+      l->clearDepthStencil(d, s, dv, sv, rr.empty() ? nullptr : rr.data(), uint32_t(rr.size()));
+    });
+  }
+  void copyBufferRegion(RenderBufferReference d, RenderBufferReference s, uint64_t n) override {
+    real->copyBufferRegion(d, s, n);
+    keep([=](RenderCommandList* l) { l->copyBufferRegion(d, s, n); });
+  }
+  void copyTextureRegion(const RenderTextureCopyLocation& d, const RenderTextureCopyLocation& s, uint32_t x, uint32_t y,
+                         uint32_t z, const RenderBox* box) override {
+    real->copyTextureRegion(d, s, x, y, z, box);
+    if (!rec) return;
+    const bool has = box != nullptr;
+    const RenderBox b = has ? *box : RenderBox();
+    ops.emplace_back([=](RenderCommandList* l) { l->copyTextureRegion(d, s, x, y, z, has ? &b : nullptr); });
+  }
+  void copyBuffer(const RenderBuffer* d, const RenderBuffer* s) override {
+    real->copyBuffer(d, s);
+    keep([=](RenderCommandList* l) { l->copyBuffer(d, s); });
+  }
+  void copyTexture(const RenderTexture* d, const RenderTexture* s) override {
+    real->copyTexture(d, s);
+    keep([=](RenderCommandList* l) { l->copyTexture(d, s); });
+  }
+  void resolveTexture(const RenderTexture* d, const RenderTexture* s) override {
+    real->resolveTexture(d, s);
+    keep([=](RenderCommandList* l) { l->resolveTexture(d, s); });
+  }
+  void resolveTextureRegion(const RenderTexture* d, uint32_t x, uint32_t y, const RenderTexture* s, const RenderRect* r,
+                            RenderResolveMode m) override {
+    real->resolveTextureRegion(d, x, y, s, r, m);
+    if (!rec) return;
+    const bool has = r != nullptr;
+    const RenderRect rr = has ? *r : RenderRect();
+    ops.emplace_back([=](RenderCommandList* l) { l->resolveTextureRegion(d, x, y, s, has ? &rr : nullptr, m); });
+  }
+  void buildBottomLevelAS(const RenderAccelerationStructure* a, RenderBufferReference b,
+                          const RenderBottomLevelASBuildInfo& i) override { real->buildBottomLevelAS(a, b, i); bad = true; }
+  void buildTopLevelAS(const RenderAccelerationStructure* a, RenderBufferReference b, RenderBufferReference c,
+                       const RenderTopLevelASBuildInfo& i) override { real->buildTopLevelAS(a, b, c, i); bad = true; }
+  void discardTexture(const RenderTexture* t) override {
+    real->discardTexture(t);
+    keep([=](RenderCommandList* l) { l->discardTexture(t); });
+  }
+  // Queries and timestamps belong to the real frame only.
+  void resetQueryPool(const RenderQueryPool* p, uint32_t f, uint32_t n) override { real->resetQueryPool(p, f, n); }
+  void writeTimestamp(const RenderQueryPool* p, uint32_t i) override { real->writeTimestamp(p, i); }
+};
+RecList g_rec;
+
+// The API's own list under the recorder (raw D3D12 / Vulkan calls go to it).
+inline RenderCommandList* real_cmd() { return g.cmd == &g_rec ? g_rec.real : g.cmd; }
+
+// One draw of a recorded frame, for pairing and blending (set_common_state).
+struct InterpDraw {
+  uint64_t vs = 0, ps = 0;
+  uint32_t prim = 0, count = 0, tex0 = 0;
+  uint32_t vp = 0;            // the guest viewport's place and size, hashed: split-screen views pair only with their own
+  float vp_area = 1.0f;       // its share of the screen (split-screen views: a half or a quarter)
+  bool up = false;
+  uint32_t op = 0;            // index in g_rec.ops of its vertex-constant root descriptor
+  uint32_t bytes = 0;         // the constant block's size (what the shader reads)
+  std::vector<float> c;       // the block, little-endian floats as uploaded
+  uint64_t push[3] = {};      // Vulkan: the draw's push constants (vertex, pixel, shared constant addresses)
+};
+struct Interp {
+  bool on = false;                     // this frame is being recorded for it (pd_frame_smoothing)
+  bool ready = false, failed = false;  // its lists, buffers and extra shared frames made (on first use)
+  std::vector<InterpDraw> cur, prev;   // this frame's draws, the last frame's
+  bool prev_ok = false;
+  InterpDraw next;                     // filled by native_draw for the draw being set up
+  bool next_pending = false;
+  static constexpr uint32_t kSubMax = 3;  // in-between frames per game frame (at most 4 pictures)
+  uint32_t subs = 1;
+  std::unique_ptr<RenderCommandList> lists[kFrames][kSubMax];
+  std::unique_ptr<RenderCommandFence> fences[kFrames][kSubMax];
+  bool pending[kFrames][kSubMax] = {};
+  std::vector<std::pair<uint32_t, uint32_t>> pairs;  // this frame's draw -> the last frame's, to blend
+  std::unique_ptr<RenderBuffer> consts;  // blended constant blocks, kFrames x kSubMax parts (upload heap)
+  uint8_t* consts_ptr = nullptr;
+  uint64_t last_cut = UINT64_MAX - 1;  // g.frames at the last cut
+  double last_frame_ms = 0, frame_interval_ms = 0;  // when the last frame was presented, and the interval
+  uint64_t held = 0;                   // frames without blended pictures because the game was loading or late
+  uint64_t busy = 0;                   // ... because the GPU hadn't finished the last frame's pictures yet
+  uint64_t split = 0;                  // ... because the frame was split-screen (two or more views)
+  uint64_t overflow = 0;               // pictures whose blended constants didn't all fit kInterpConsts
+  uint64_t feedback_frame = 0;         // the last frame whose draws sampled an earlier frame's resolve
+  uint64_t feedback = 0;               // frames that did (statistics)
+  // Colour resolves the real frame wrote: kept in a copy before the in-between frames' replays and
+  // put back after each, so the real picture is the last write (the next frame may read it: the
+  // front end's trails sample the last frame's picture at its first draw).
+  struct Written { RenderTexture* tex; uint32_t w, h; };
+  struct Saved { RenderTexture* tex; std::unique_ptr<RenderTexture> copy; uint32_t w, h; };
+  std::vector<Written> written;  // this frame's
+  std::vector<Saved> saved;      // their copies (kept, by texture and size)
+  double pair_ms = 0;                  // the last frame's pairing (CPU, game thread): counted in the budget
+  double pair_sum = 0;                 // (and its total, for the 600-frame line)
+  RenderCommandFence* last_fence = nullptr;  // the last frame's last submission (real or blended)
+  // The game thread's own budget: its work for a frame (from the last present's end to Swap) plus the
+  // in-between frames' replays (CPU, measured per picture) must leave room before the next vblank.
+  double swap_arrive_ms = 0, present_end_ms = 0, work_ms = 0, per_sub_ms = 1.0;
+  uint64_t trimmed = 0;                // pictures left out to stay within it
+  double vblank_ms = 0;                // when Swap's vblank came (the real frame is shown half a frame later)
+  // Statistics (every 600 frames).
+  uint64_t frames = 0, shown = 0, cuts = 0, bad = 0, draws = 0, paired = 0, blended = 0, jumped = 0;
+  double replay_ms = 0;
+} g_interp;
+constexpr uint64_t kInterpConsts = 4ull << 20;  // per frame slot and in-between frame
+
+// Presents at set moments on a thread of its own while frame interpolation is on (all of them:
+// present_to_presenter is not called from two threads): the game thread queues a frame's
+// pictures with their times and goes on.
+struct PresentQueue {
+  struct Item { double at; uint32_t k; };
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::deque<Item> items;
+  bool started = false;  // (from then on every present goes through the thread)
+  // Present spacing, logged every 1200 presents (pd_frame_smoothing's evenness).
+  double last = 0, sum = 0, sum2 = 0, lo = 1e9, hi = 0, late_sum = 0, late_hi = 0;
+  uint32_t n = 0;
+  // Shared frames queued or being presented (never written while so), whether the front item is
+  // being presented, and pictures dropped because a newer frame came before their turn.
+  int in_use[Native::Out::kOutMax] = {};
+  bool busy = false;
+  uint64_t dropped = 0;
+  bool active = false;  // pictures go through it now (game thread only; frame smoothing on, or its last ones queued)
+} g_pq;
+void present_to_presenter(uint32_t k);
+void precise_wait_until(double target_ms);
+double now_ms();
+void present_thread_main() {
+  SetThreadDescription(GetCurrentThread(), L"PD Plume presents");
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+  for (;;) {
+    PresentQueue::Item it;
+    {
+      std::unique_lock<std::mutex> lock(g_pq.mutex);
+      g_pq.cv.wait(lock, [] { return !g_pq.items.empty(); });
+      it = g_pq.items.front();
+      g_pq.busy = true;
+    }
+    precise_wait_until(it.at);
+    const double t = now_ms();
+    bool skip = false;
+    if (const double gap = REXCVAR_GET(gpu_native_interp_show_gap); gap > 0 && g_pq.last > 0 && t - g_pq.last < gap) {
+      std::lock_guard<std::mutex> lock(g_pq.mutex);
+      skip = g_pq.items.size() > 1;
+    }
+    if (!skip) present_to_presenter(it.k);
+    {
+      std::lock_guard<std::mutex> lock(g_pq.mutex);
+      g_pq.items.pop_front();
+      --g_pq.in_use[it.k];
+      g_pq.busy = false;
+      if (skip) {
+        ++g_pq.dropped;
+      } else if (g_pq.last > 0 && t - g_pq.last < 100.0) {
+        const double iv = t - g_pq.last, late = it.at > 0 ? std::max(0.0, t - it.at) : 0.0;
+        g_pq.sum += iv;
+        g_pq.sum2 += iv * iv;
+        g_pq.lo = std::min(g_pq.lo, iv);
+        g_pq.hi = std::max(g_pq.hi, iv);
+        g_pq.late_sum += late;
+        g_pq.late_hi = std::max(g_pq.late_hi, late);
+        if (++g_pq.n == 1200) {
+          const double mean = g_pq.sum / g_pq.n;
+          REXKRNL_INFO("PDNATIVE presents: {} spaced {:.2f} ms on average (sd {:.2f}, {:.2f}-{:.2f}); {:.2f} ms after "
+                       "their moment on average, {:.2f} at most; {} dropped (a newer frame came first)", g_pq.n, mean,
+                       std::sqrt(std::max(0.0, g_pq.sum2 / g_pq.n - mean * mean)), g_pq.lo, g_pq.hi,
+                       g_pq.late_sum / g_pq.n, g_pq.late_hi, g_pq.dropped);
+          g_pq.sum = g_pq.sum2 = g_pq.late_sum = g_pq.late_hi = g_pq.hi = 0;
+          g_pq.lo = 1e9;
+          g_pq.n = 0;
+        }
+      }
+      if (!skip) g_pq.last = t;
+    }
+    g_pq.cv.notify_all();
+  }
+}
+void present_at(double at, uint32_t k) {
+  {
+    std::lock_guard<std::mutex> lock(g_pq.mutex);
+    if (!g_pq.started) {
+      g_pq.started = true;
+      std::thread(present_thread_main).detach();
+    }
+    g_pq.items.push_back({at, k});
+    ++g_pq.in_use[k];
+  }
+  g_pq.cv.notify_all();
+}
+// A new frame is here: pictures still waiting for their turn are stale - dropped, so the game thread
+// never waits for the presenter (at 4 pictures a slower screen can't take them all).
+void present_drop_stale() {
+  std::lock_guard<std::mutex> lock(g_pq.mutex);
+  const size_t keep = g_pq.busy && !g_pq.items.empty() ? 1 : 0;
+  while (g_pq.items.size() > keep) {
+    --g_pq.in_use[g_pq.items.back().k];
+    g_pq.items.pop_back();
+    ++g_pq.dropped;
+  }
+}
+// A shared frame no queued or showing picture uses, from start on and not in 	aken; waits (up to
+// 50 ms) only if every one is in use.
+uint32_t free_frame(uint32_t start, uint32_t taken) {
+  std::unique_lock<std::mutex> lock(g_pq.mutex);
+  const uint32_t count = g.out.count;
+  for (int round = 0; round < 2; ++round) {
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t k = (start + i) % count;
+      if (g_pq.in_use[k] == 0 && !(taken & (1u << k))) return k;
+    }
+    g_pq.cv.wait_for(lock, std::chrono::milliseconds(50));
+  }
+  return start % count;
+}
+// Direct3D 12: whether this frame's pictures go through the present thread. While frame smoothing is
+// on; once it's off and the thread has shown what it had, back to the path from before it (presented
+// from the game thread, 3 shared frames and presenter lists in turn).
+bool present_via_thread() {
+  Native::Out& o = g.out;
+  if (g_interp.on) {
+    if (!g_pq.active) {
+      g_pq.active = true;
+      o.ring = Native::Out::kOutMax;
+    }
+    return true;
+  }
+  if (!g_pq.active) return false;
+  std::lock_guard<std::mutex> lock(g_pq.mutex);
+  if (!g_pq.items.empty() || g_pq.busy) return true;
+  g_pq.active = false;
+  o.ring = 3;
+  o.next %= 3;
+  o.next_list %= 3;
+  REXKRNL_INFO("PDNATIVE frame smoothing off: pictures presented as before it again");
+  return false;
+}
+
+// Until every queued picture is shown (their shared frames are written again after this).
+void present_queue_drain() {
+  std::unique_lock<std::mutex> lock(g_pq.mutex);
+  g_pq.cv.wait(lock, [] { return g_pq.items.empty(); });
+}
+
+// Vulkan passes a draw's three constant buffers as device addresses in push constants.
+void RecList::setGraphicsPushConstants(uint32_t r, const void* data, uint32_t off, uint32_t size) {
+  real->setGraphicsPushConstants(r, data, off, size);
+  if (!rec) return;
+  if (g_interp.next_pending && size >= 24) {
+    std::memcpy(g_interp.next.push, data, 24);
+    g_interp.next.op = uint32_t(ops.size());
+    g_interp.cur.push_back(std::move(g_interp.next));
+    g_interp.next = {};
+    g_interp.next_pending = false;
+  }
+  setGraphicsPushConstantsKept(r, data, off, size);
+}
+
+void RecList::setGraphicsRootDescriptor(RenderBufferReference ref, uint32_t i) {
+  real->setGraphicsRootDescriptor(ref, i);
+  if (!rec) return;
+  if (i == 0 && g_interp.next_pending) {  // a draw's vertex constants: remember where
+    g_interp.next.op = uint32_t(ops.size());
+    g_interp.cur.push_back(std::move(g_interp.next));
+    g_interp.next = {};
+    g_interp.next_pending = false;
+  }
+  ops.emplace_back([=](RenderCommandList* l) { l->setGraphicsRootDescriptor(ref, i); });
+}
+
 // Occlusion queries (see query_begin): per guest query object, its results.
 constexpr uint32_t kMaxQueries = 2048;
 constexpr uint32_t kQueryWaitMs = 8;  // longest GetData waits for last frame's GPU work
 struct Occlusion {
   bool ready = false;                              // set up (either API)
+#if PD_NATIVE_D3D12
   ID3D12QueryHeap* heap = nullptr;
   ID3D12Resource* readback = nullptr;
+#endif
   const uint64_t* mapped = nullptr;
   bool failed = false;
+#if PD_NATIVE_D3D12
   HANDLE wait_event = nullptr;                     // GetData's wait for a frame's GPU work
+#endif
   DWORD thread = 0;                                // the thread that issues queries
   // Vulkan: a query must be reset before it begins (outside a render pass)
   // and must begin and end inside one render pass, and its result is copied
@@ -797,7 +1281,7 @@ void submit_frame_lists(RenderCommandSemaphore** waits, uint32_t wait_count, Ren
     c->end();
     lists[n++] = c;
   }
-  lists[n++] = g.cmd;
+  lists[n++] = real_cmd();
   g.queue->executeCommandLists(lists, n, waits, wait_count, signals, signal_count, g.fence);
 }
 
@@ -854,6 +1338,11 @@ uint64_t upload_alloc(uint64_t size, uint64_t align = 256) {
 }
 
 
+#if !PD_NATIVE_D3D12
+void drain_debug_messages(const char*) {}
+std::nullptr_t sdk_provider() { return nullptr; }
+std::string sdk_adapter_name() { return {}; }
+#else
 // D3D12 debug layer (gpu_native_debug_layer): messages are copied to the game log.
 void drain_debug_messages(const char* where) {
   if (!REXCVAR_GET(gpu_native_debug_layer) || !g.device || g_vulkan) return;
@@ -904,6 +1393,7 @@ std::string sdk_adapter_name() {
   factory->Release();
   return name;
 }
+#endif
 
 // The output pass on the presenter's device: converts a shared B8G8R8A8 frame
 // into its R10G10B10A2 guest output, applying the gamma ramp and then Vivid
@@ -967,6 +1457,7 @@ RWTexture2D<float4> dst : register(u0);
 }
 )";
 
+#if PD_NATIVE_D3D12
 bool share_handle(ID3D12Device* from, ID3D12DeviceChild* object, ID3D12Device* to, REFIID iid, void** opened) {
   HANDLE h = nullptr;
   if (FAILED(from->CreateSharedHandle(object, nullptr, GENERIC_ALL, nullptr, &h))) return false;
@@ -974,6 +1465,7 @@ bool share_handle(ID3D12Device* from, ID3D12DeviceChild* object, ID3D12Device* t
   CloseHandle(h);
   return ok;
 }
+#endif
 
 struct OutputConstants {  // kOutputShader's push_consts
   uint32_t size[2];
@@ -983,6 +1475,39 @@ struct OutputConstants {  // kOutputShader's push_consts
   float black_level, contrast, saturation, vibrance, temperature, gamma;
   float tint_r, tint_g, tint_b, tint_strength;
 };
+
+#if !PD_NATIVE_D3D12
+// (Direct3D 12's shared frames and output pass: Linux has the Vulkan ones alone.)
+bool make_shared_frames(uint32_t) { return false; }
+bool setup_presenter_output() { return false; }
+#else
+// Shared frames up to `count` (3 at start; frame smoothing asks for Out::kOutMax once on).
+bool make_shared_frames(uint32_t count) {
+  Native::Out& o = g.out;
+  ID3D12Device* dev = static_cast<D3D12Device*>(g.device.get())->d3d;
+  D3D12_HEAP_PROPERTIES heap{};
+  heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+  D3D12_RESOURCE_DESC rd{};
+  rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  rd.Width = g_scene_w;
+  rd.Height = g_scene_h;
+  rd.DepthOrArraySize = 1;
+  rd.MipLevels = 1;
+  rd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  rd.SampleDesc.Count = 1;
+  for (uint32_t i = o.count; i < std::min(count, Native::Out::kOutMax); ++i) {
+    if (FAILED(dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                            IID_PPV_ARGS(&o.tex[i]))))
+      return false;
+    if (!share_handle(dev, o.tex[i], o.pdev, IID_PPV_ARGS(&o.ptex[i]))) {
+      o.tex[i]->Release();
+      o.tex[i] = nullptr;
+      return false;
+    }
+    o.count = i + 1;
+  }
+  return true;
+}
 
 bool setup_presenter_output() {
   rex::ui::d3d12::D3D12Provider* provider = sdk_provider();
@@ -996,22 +1521,8 @@ bool setup_presenter_output() {
     REXKRNL_WARN("PDNATIVE the presenter is on another GPU: using a swap chain of our own");
     return false;
   }
-  D3D12_HEAP_PROPERTIES heap{};
-  heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-  D3D12_RESOURCE_DESC rd{};
-  rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-  rd.Width = g_scene_w;
-  rd.Height = g_scene_h;
-  rd.DepthOrArraySize = 1;
-  rd.MipLevels = 1;
-  rd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-  rd.SampleDesc.Count = 1;
-  for (int i = 0; i < 3; ++i) {
-    if (FAILED(dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                            IID_PPV_ARGS(&o.tex[i]))) ||
-        !share_handle(dev, o.tex[i], o.pdev, IID_PPV_ARGS(&o.ptex[i])))
-      return false;
-  }
+  o.count = 0;
+  if (!make_shared_frames(3)) return false;
   if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&o.ready))) ||
       !share_handle(dev, o.ready, o.pdev, IID_PPV_ARGS(&o.ready_p)) ||
       FAILED(o.pdev->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&o.done_p))) ||
@@ -1062,11 +1573,11 @@ bool setup_presenter_output() {
   code->Release();
   D3D12_DESCRIPTOR_HEAP_DESC hd{};
   hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-  hd.NumDescriptors = 12;  // frame, backdrop, gamma ramp and output per command list
+  hd.NumDescriptors = 4 * Native::Out::kOutMax;  // frame, backdrop, gamma ramp and output per command list
   hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
   ok = ok && SUCCEEDED(o.pdev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&o.heap)));
   o.heap_step = o.pdev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-  for (int i = 0; ok && i < 3; ++i)
+  for (uint32_t i = 0; ok && i < Native::Out::kOutMax; ++i)
     ok = SUCCEEDED(o.pdev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&o.alloc[i])));
   ok = ok && SUCCEEDED(o.pdev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, o.alloc[0], nullptr,
                                                  IID_PPV_ARGS(&o.list))) &&
@@ -1087,6 +1598,7 @@ D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, D3D12_RESOURCE_STATES from,
   b.Transition.StateAfter = to;
   return b;
 }
+#endif
 
 float cvar_float(const char* name, float def) {
   const std::string v = rex::cvar::GetFlagByName(name);
@@ -1118,6 +1630,11 @@ uint16_t for_display(uint16_t value) {
   return uint16_t(std::clamp(out, 0.0, 1.0) * 65535.0 + 0.5);
 }
 
+#if !PD_NATIVE_D3D12
+void present_to_presenter(uint32_t) {}
+void prof_mark(std::string label);
+bool copy_to_presenter_texture(uint32_t) { return false; }
+#else
 // Uploads the game's gamma ramp when it changed (recorded into `list`; list
 // slot `a` owns the upload buffer). Returns whether the ramp texture exists.
 bool update_gamma_ramp(ID3D12GraphicsCommandList* list, uint32_t a) {
@@ -1198,7 +1715,7 @@ void present_to_presenter(uint32_t k) {
     auto& c = static_cast<rex::ui::d3d12::D3D12Presenter::D3D12GuestOutputRefreshContext&>(context);
     context.SetIs8bpc(true);
     const uint32_t a = o.next_list;
-    o.next_list = (a + 1) % 3;
+    o.next_list = (a + 1) % o.ring;
     if (o.list_done[a] && o.done_p->GetCompletedValue() < o.list_done[a]) {
       o.done_p->SetEventOnCompletion(o.list_done[a], o.event);
       WaitForSingleObject(o.event, INFINITE);
@@ -1280,7 +1797,7 @@ bool copy_to_presenter_texture(uint32_t k) {
   }
   RenderTexture* src = front->second.texture.get();
   g.cmd->barriers(RenderBarrierStage::COPY, RenderTextureBarrier(src, RenderTextureLayout::COPY_SOURCE));
-  ID3D12GraphicsCommandList* l = static_cast<D3D12CommandList*>(g.cmd)->d3d;
+  ID3D12GraphicsCommandList* l = static_cast<D3D12CommandList*>(real_cmd())->d3d;
   D3D12_RESOURCE_BARRIER b = transition(g.out.tex[k], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
   l->ResourceBarrier(1, &b);
   l->CopyResource(g.out.tex[k], static_cast<D3D12Texture*>(src)->d3d);
@@ -1290,6 +1807,7 @@ bool copy_to_presenter_texture(uint32_t k) {
   prof_mark("present copy");
   return true;
 }
+#endif
 
 // --- Vulkan output (pd_native_vk_out.cpp) -----------------------------------
 
@@ -1337,7 +1855,7 @@ uint32_t copy_to_presenter_vk() {
   const uint32_t k = pd::native_vk::NextFrame();
   RenderTexture* src = front->second.texture.get();
   g.cmd->barriers(RenderBarrierStage::COPY, RenderTextureBarrier(src, RenderTextureLayout::COPY_SOURCE));
-  pd::native_vk::RecordCopy(static_cast<VulkanCommandList*>(g.cmd)->vk, static_cast<VulkanTexture*>(src)->vk, k);
+  pd::native_vk::RecordCopy(static_cast<VulkanCommandList*>(real_cmd())->vk, static_cast<VulkanTexture*>(src)->vk, k);
   g.cmd->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(src, RenderTextureLayout::SHADER_READ));
   prof_mark("present copy");
   return k;
@@ -1349,7 +1867,7 @@ uint32_t copy_to_presenter_vk() {
 // slot, after WaitPresent). The gamma ramp and Vivid Colours / Black Level as
 // in present_to_presenter. No vblank is reported: Perfect Dark's Xenos vsync
 // worker does that, and presentation isn't paced to it by default.
-void present_to_presenter_vk(uint32_t k) {
+void present_to_presenter_vk(uint32_t k, RenderCommandFence* gpu_done = nullptr, double at = 0.0) {
   OutputConstants c;
   output_constants(c);
   if (!g.gamma_ramp_version) {  // never set by the game: D3D's identity ramp (see update_gamma_ramp)
@@ -1364,9 +1882,12 @@ void present_to_presenter_vk(uint32_t k) {
   }
   c.mode |= 8;
   VkDevice dev = static_cast<VulkanDevice*>(g.device.get())->vk;
-  VkFence fence = static_cast<VulkanCommandFence*>(g.fence)->vk;
-  g.out.vk_handoff[g.slot] = pd::native_vk::PresentAsync(
-      k, &c, ramp, ramp_version, [dev, fence] { vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX); }, nullptr);
+  VkFence fence = static_cast<VulkanCommandFence*>(gpu_done ? gpu_done : g.fence)->vk;
+  // (Frame smoothing: each picture also waits for its moment, on the worker.)
+  g.out.vk_handoff[g.slot] = pd::native_vk::PresentAsync(k, &c, ramp, ramp_version, [dev, fence, at] {
+    vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX);
+    if (at > 0) precise_wait_until(at);
+  }, nullptr);
 }
 
 bool ensure_device() {
@@ -1398,6 +1919,7 @@ bool ensure_device() {
     if (!g.device) return fail("could not create a Vulkan device");
     REXKRNL_INFO("PDNATIVE Vulkan device: {}", g.device->getDescription().name);
   } else {
+#if PD_NATIVE_D3D12
     if (REXCVAR_GET(gpu_native_debug_layer)) {
       ID3D12Debug* dbg = nullptr;
       if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dbg)))) { dbg->EnableDebugLayer(); dbg->Release(); }
@@ -1405,6 +1927,9 @@ bool ensure_device() {
     g.api = CreateD3D12Interface();
     if (g.api) g.device = g.api->createDevice(sdk_adapter_name());
     if (!g.device) return fail("could not create a D3D12 device");
+#else
+    return fail("the SDK presenter is not Vulkan (Linux draws with Vulkan only)");
+#endif
   }
   g.queue = g.device->createCommandQueue(RenderCommandListType::DIRECT);
   g_scene_scale = uint32_t(std::clamp(pd::ActiveRenderScale(), 1, 3));
@@ -1636,7 +2161,8 @@ RenderShader* load_cached_shader(HostShader& hs, bool vertex) {
   const std::wstring& dir = pd::native_shaders::CacheDir();
   wchar_t name[64];
   for (const wchar_t* kind : {vertex ? L"vs." : L"ps.", L""}) {
-    swprintf(name, 64, L"\\%016llX.%s%s", static_cast<unsigned long long>(hs.hash), kind,
+    // (%ls: a wide string in a wide format on every system; %s is one only on Windows.)
+    swprintf(name, 64, L"\\%016llX.%ls%ls", static_cast<unsigned long long>(hs.hash), kind,
              pd::native_shaders::FinalExtension());
     FILE* f = _wfopen((dir + name).c_str(), L"rb");
     if (!f) continue;
@@ -1727,7 +2253,7 @@ RenderShader* host_shader(uint32_t object, bool vertex) {
     const std::wstring missing = pd::native_shaders::CacheDir() + L"\\missing";
     CreateDirectoryW(missing.c_str(), nullptr);
     wchar_t name[64];
-    swprintf(name, 64, L"\\%016llX.%s.bin", static_cast<unsigned long long>(hs.hash), vertex ? L"vs" : L"ps");
+    swprintf(name, 64, L"\\%016llX.%ls.bin", static_cast<unsigned long long>(hs.hash), vertex ? L"vs" : L"ps");
     if (FILE* f = _wfopen((missing + name).c_str(), L"wb")) {
       std::fwrite(blob.data(), 1, blob.size(), f);
       std::fclose(f);
@@ -1963,13 +2489,13 @@ void decode_element(const Element& el, uint32_t addr, uint32_t endian, uint8_t* 
 // the physical address), and 0xC0000000. Pick the first whose first and last
 // bytes of [phys, phys+size) can be read.
 bool readable_seh(uint32_t a, uint32_t b) {
-  __try {
+  PD_GUARD_BEGIN
     volatile uint8_t x = gmem()[a];
     volatile uint8_t y = gmem()[b];
     (void)x; (void)y;
-  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  PD_GUARD_FAULT
     return false;
-  }
+  PD_GUARD_END
   return true;
 }
 
@@ -2085,7 +2611,7 @@ bool decode_texture_seh(uint32_t addr, uint32_t fmt, uint32_t endian, bool tiled
   if (!tex_format(fmt, tf)) return false;
   const uint32_t bw = (width + tf.block - 1) / tf.block, bh = (height + tf.block - 1) / tf.block;
   const uint32_t pitch_blocks = std::max<uint32_t>(pitch / tf.block, bw);
-  __try {
+  PD_GUARD_BEGIN
     for (uint32_t by = 0; by < bh; ++by) {
       for (uint32_t bx = 0; bx < bw; ++bx) {
         const uint32_t idx = tiled ? tiled_offset(bx + ox, by + oy, pitch_blocks, tf.bpb)
@@ -2114,9 +2640,9 @@ bool decode_texture_seh(uint32_t addr, uint32_t fmt, uint32_t endian, bool tiled
           }
       }
     }
-  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  PD_GUARD_FAULT
     return false;
-  }
+  PD_GUARD_END
   return true;
 }
 
@@ -2163,7 +2689,7 @@ void packed_base_offset(const uint32_t* f, uint32_t width, uint32_t height, uint
 // each 16-bit word (DXT data is 8in16): the result is a little-endian BCn level.
 bool untile_blocks_seh(uint32_t addr, uint32_t endian, bool tiled, uint32_t bw, uint32_t bh, uint32_t pitch_blocks,
                        uint32_t bpb, uint8_t* out, uint32_t row_pitch, uint32_t ox = 0, uint32_t oy = 0) {
-  __try {
+  PD_GUARD_BEGIN
     for (uint32_t by = 0; by < bh; ++by) {
       uint8_t* row = out + size_t(by) * row_pitch;
       for (uint32_t bx = 0; bx < bw; ++bx) {
@@ -2176,9 +2702,9 @@ bool untile_blocks_seh(uint32_t addr, uint32_t endian, bool tiled, uint32_t bw, 
           std::memcpy(dst, src, bpb);
       }
     }
-  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  PD_GUARD_FAULT
     return false;
-  }
+  PD_GUARD_END
   return true;
 }
 
@@ -2558,18 +3084,27 @@ TextureWorker g_texture_worker;
 // (pd_texture_pack_not_resident). Memory made resident as it is created is paging work that the
 // next submissions wait for, the frames' and the presenter's too: with Ultimate's 48 MB
 // pictures that was frames of 50-80 ms while a pack was applied (HANDOVER 4dp).
+#if PD_NATIVE_D3D12
 struct OwnedD3D12Texture : D3D12Texture {
   ~OwnedD3D12Texture() override {
     if (d3d) d3d->Release();
     d3d = nullptr;
   }
 };
+#endif
 
 struct PackUploader {
   std::mutex mutex;
+#if PD_NATIVE_D3D12
   ID3D12Fence* resident_fence = nullptr;
+#else
+  void* resident_fence = nullptr;  // (Direct3D 12 only)
+#endif
   uint64_t resident_value = 0;
 
+#if !PD_NATIVE_D3D12
+  std::unique_ptr<RenderTexture> create_not_resident(const PreparedTexture&, uint32_t) { return nullptr; }
+#else
   // An RGBA8 2D picture not resident yet (EnqueueMakeResident below); nullptr: make it the usual way.
   std::unique_ptr<RenderTexture> create_not_resident(const PreparedTexture& p, uint32_t mips) {
     if (g_vulkan || !REXCVAR_GET(pd_texture_pack_not_resident) || p.faces != 1 ||
@@ -2616,6 +3151,7 @@ struct PackUploader {
     t->layout = RenderTextureLayout::UNKNOWN;
     return t;
   }
+#endif
   std::condition_variable cv;
   std::deque<std::weak_ptr<TextureJob>> queue;
   bool started = false;
@@ -2737,8 +3273,10 @@ struct PackUploader {
       list->end();
       const RenderCommandList* l = list.get();
       // (the copies wait on the GPU for the memory made resident; the frames don't)
+#if PD_NATIVE_D3D12
       if (resident_fence && resident_value)
         static_cast<D3D12CommandQueue*>(q.get())->d3d->Wait(resident_fence, resident_value);
+#endif
       q->executeCommandLists(&l, 1, nullptr, 0, nullptr, 0, fence.get());
       q->waitForCommandFence(fence.get());
       const double ms = now_ms() - t0;
@@ -3421,19 +3959,35 @@ uint32_t texture_slot(uint32_t tex, bool may_commit = false) {
                    g32(tex + 28 + 4) & 0xFFFFF000u, g32(tex + 28), g32(tex + 28 + 8), g32(kStageNum));
     }
   }
+  // (Frame smoothing: a draw reading a picture resolved in an earlier frame - feedback.)
+  const auto note_feedback = [may_commit, tex](const ResolvedTexture& rt) {
+    if (may_commit && g_interp.on && rt.written_frame && rt.written_frame != g.frames + 1) {
+      g_interp.feedback_frame = g.frames + 1;
+      static int logged = 0;
+      if (logged < 3) {
+        ++logged;
+        REXKRNL_INFO("PDNATIVE frame smoothing: frame {} draw {} samples {:08X} ({}x{}, span {}, depth {}) resolved in frame {}",
+                     g.frames + 1, g.draws, tex, rt.w, rt.h, rt.span, g.depth_sets.count(tex) ? 1 : 0, rt.written_frame);
+      }
+    }
+  };
   const auto r = g.resolved.find(tex);
   if (r != g.resolved.end()) {
     if (r->second.depth_pending && may_commit) {
       r->second.depth_used_frame = g.frames + 1;
       copy_pending_depth(tex, r->second);
     }
+    note_feedback(r->second);
     return resolved_slot(tex, r->second);
   }
   uint32_t f[6];
   for (int i = 0; i < 6; ++i) f[i] = g32(tex + 28 + i * 4);
   if (const auto rb = g.resolved_base.find(f[1] & 0xFFFFF000u); rb != g.resolved_base.end()) {
     const auto rr = g.resolved.find(rb->second);
-    if (rr != g.resolved.end() && rr->second.texture) return resolved_slot(tex, rr->second);
+    if (rr != g.resolved.end() && rr->second.texture) {
+      note_feedback(rr->second);
+      return resolved_slot(tex, rr->second);
+    }
   }
   if (may_commit && pd::texpack::Dumping()) dump_texture_once(tex, f);
   if (may_commit && g.prep.index && !g.prep_done) prep_touch(tex, f);
@@ -3585,24 +4139,24 @@ uint32_t sampler_slot(uint32_t dev, uint32_t sampler, uint32_t tex) {
 }
 
 bool hash_bytes_seh(uint32_t addr, uint32_t bytes, uint64_t* out) {
-  __try {
+  PD_GUARD_BEGIN
     *out = XXH3_64bits(gmem() + addr, bytes);
-  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  PD_GUARD_FAULT
     return false;
-  }
+  PD_GUARD_END
   return true;
 }
 
 // xxHash of every source's bytes for vertices [first, first + vcount).
 bool hash_sources_seh(const Source* srcs, size_t n, uint32_t first, uint32_t vcount, uint64_t* out) {
-  __try {
+  PD_GUARD_BEGIN
     uint64_t h = 0;
     for (size_t i = 0; i < n; ++i)
       h = XXH3_64bits_withSeed(gmem() + srcs[i].addr + size_t(first) * srcs[i].stride, size_t(vcount) * srcs[i].stride, h);
     *out = h;
-  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  PD_GUARD_FAULT
     return false;
-  }
+  PD_GUARD_END
   return true;
 }
 
@@ -3687,7 +4241,7 @@ RenderComparisonFunction to_cmp(uint8_t c) {
 bool decode_vertices_seh(const Element* els, size_t n_els, const Source* srcs, const uint16_t* keys,
                          size_t n_keys, uint32_t first, uint32_t vcount, uint8_t* out, uint32_t host_stride,
                          const HostFmt* fmts, const uint32_t* offsets) {
-  __try {
+  PD_GUARD_BEGIN
     for (uint32_t v = 0; v < vcount; ++v) {
       uint8_t* dst = out + uint64_t(v) * host_stride;
       for (size_t e = 0; e < n_els; ++e) {
@@ -3697,9 +4251,9 @@ bool decode_vertices_seh(const Element* els, size_t n_els, const Source* srcs, c
         decode_element(els[e], src.addr + (first + v) * src.stride + els[e].offset, src.endian, dst + offsets[e], fmts[e]);
       }
     }
-  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  PD_GUARD_FAULT
     return false;
-  }
+  PD_GUARD_END
   return true;
 }
 
@@ -3759,6 +4313,13 @@ void begin_frame() {
       g.queue->waitForCommandFence(g.fences[i].get());
       g.pending[i] = false;
     }
+    // (Frame smoothing's in-between frames replay the scene targets after their frame's fence.)
+    for (uint32_t i = 0; i < kFrames; ++i)
+      for (uint32_t s = 0; s < Interp::kSubMax; ++s)
+        if (g_interp.pending[i][s]) {
+          g.queue->waitForCommandFence(g_interp.fences[i][s].get());
+          g_interp.pending[i][s] = false;
+        }
     g.msaa.sampleCount = want;
     g.bound_fb = nullptr;
     g.bound_color = nullptr;
@@ -4013,6 +4574,10 @@ void begin_frame() {
   }
   if (const double ms = now_ms() - packs_t0; ms > 3.0)
     REXKRNL_INFO("[texpack] the look's pictures sorted in {:.1f} ms", ms);
+  if (g_interp.on) {
+    g_interp.cur.clear();
+    g_interp.next_pending = false;
+  }
   g.cmd->begin();
   g.prof_active = g.prof_pool && REXCVAR_GET(gpu_native_profile_frame) > 0 &&
                   g.frames + 1 == uint64_t(REXCVAR_GET(gpu_native_profile_frame));
@@ -4231,6 +4796,12 @@ void set_common_state(uint32_t dev) {
   };
   const uint64_t vs = upload_block(dev + kDevVsConsts, g_vs_cb_bytes);
   const uint64_t ps = upload_block(dev + kDevPsConsts, g_ps_cb_bytes, no_reflection);
+  if (g_interp.next_pending) {  // frame interpolation: the draw's vertex constants, as uploaded
+    const uint32_t bytes = std::max<uint32_t>(16, std::min<uint32_t>(g_vs_cb_bytes, 4096));
+    g_interp.next.bytes = bytes;
+    g_interp.next.c.resize(bytes / 4);
+    swap_copy(reinterpret_cast<uint8_t*>(g_interp.next.c.data()), dev + kDevVsConsts, bytes);
+  }
   const uint64_t shared = const_alloc(512);
   if (vs == UINT64_MAX || ps == UINT64_MAX || shared == UINT64_MAX) return;
   alignas(16) uint32_t sh[128] = {};
@@ -4570,8 +5141,12 @@ RenderPipeline* pipeline_for(uint64_t vs_hash, RenderShader* vs, uint64_t ps_has
   g.pipe_ms += now_ms() - t0;
   ++g.pipe_n;
   drain_debug_messages("pipeline");
+#if PD_NATIVE_D3D12
   if (p && (g_vulkan ? !static_cast<VulkanGraphicsPipeline*>(p.get())->vk
                      : !static_cast<D3D12GraphicsPipeline*>(p.get())->d3d)) {
+#else
+  if (p && !static_cast<VulkanGraphicsPipeline*>(p.get())->vk) {
+#endif
     REXKRNL_WARN("PDNATIVE pipeline {:016X} failed to create; its draws are skipped", key);
     p.reset();
   }
@@ -5042,7 +5617,23 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
   if (!pipe) { ++g.skipped; ++g.skip_reason[5]; return; }
   g_vs_cb_bytes = g.shaders[vs_obj].cb_bytes;
   g_ps_cb_bytes = g.shaders[g32(dev + kDevPixelShader)].cb_bytes;
+  if (g_interp.on) {  // frame interpolation: what pairs this draw with the last frame's
+    g_interp.next = {};
+    g_interp.next.vs = g.shaders[vs_obj].hash;
+    g_interp.next.ps = g.shaders[g32(dev + kDevPixelShader)].hash;
+    g_interp.next.prim = prim;
+    g_interp.next.count = count;
+    g_interp.next.tex0 = g_textures[0];
+    g_interp.next.up = up_data != 0;
+    uint32_t vph = 0x811C9DC5u;  // (FNV-1a over the viewport's x, y, width, height as the game set them)
+    for (uint32_t i = 0; i < 4; ++i) vph = (vph ^ g32(dev + kDevViewport + i * 4)) * 0x01000193u;
+    g_interp.next.vp = vph;
+    const float vw = std::bit_cast<float>(g32(dev + kDevViewport + 8)), vh = std::bit_cast<float>(g32(dev + kDevViewport + 12));
+    g_interp.next.vp_area = vw > 0 && vh > 0 ? std::min(1.0f, vw * vh / float(kGuestW * kGuestH)) : 1.0f;
+    g_interp.next_pending = true;
+  }
   set_common_state(dev);
+  g_interp.next_pending = false;
   if (tracing()) {
     const DrawState& st = g_draw_state;
     std::string tex;
@@ -5233,14 +5824,22 @@ void copy_scene_to(RenderTexture* dst) {
 // keeps them there. Frames arriving after their moment present at once (and
 // the schedule re-anchors after a real hitch).
 void precise_wait_until(double target_ms) {
-  static HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+  // One timer per thread: the game thread (pace_present) and the present thread or Vulkan worker wait
+  // at once, and a shared timer's due time would be overwritten by the other (one of them never woken).
   const double ahead = 0.7;
   const double now = now_ms();
+#if PD_NATIVE_D3D12
+  thread_local HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
   if (timer && target_ms - now > ahead) {
     LARGE_INTEGER due;
     due.QuadPart = -int64_t((target_ms - now - ahead) * 10000.0);
     if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
   }
+#else
+  // (Linux's sleeps are already high resolution.)
+  if (target_ms - now > ahead)
+    std::this_thread::sleep_for(std::chrono::microseconds(int64_t((target_ms - now - ahead) * 1000.0)));
+#endif
   while (now_ms() < target_ms) std::this_thread::yield();
 }
 
@@ -5314,8 +5913,520 @@ bool hold_this_frame() {
   return false;
 }
 
+// --- Frame interpolation: pairing, blending and the replay (see RecList) ----------------------
+
+uint64_t interp_key(const InterpDraw& d) {
+  uint64_t k = d.vs * 0x9E3779B97F4A7C15ull ^ (d.ps + 0x632BE59BD9B4E019ull);
+  k ^= (uint64_t(d.prim) << 56) ^ (uint64_t(d.count) << 24) ^ uint64_t(d.tex0) * 0xC2B2AE3D27D4EB4Full;
+  // The viewport too: in split-screen each player's view draws the same models with its own camera,
+  // and pairing by order alone would blend one view's draw towards the other's camera.
+  k ^= uint64_t(d.vp) * 0x165667B19E3779F9ull;
+  return d.up ? ~k : k;  // (UP draws never pair with the others)
+}
+
+// How far apart two draws' matrices are: the first 9 registers (c0-c8: the camera's projection and
+// the model-view rows), whose translations dominate. For draws that share a key.
+float interp_distance(const InterpDraw& a, const InterpDraw& b) {
+  if (a.c.size() != b.c.size()) return std::numeric_limits<float>::infinity();
+  const size_t n = std::min<size_t>(a.c.size(), 36);
+  float d2 = 0;
+  for (size_t j = 0; j < n; ++j) {
+    const float d = b.c[j] - a.c[j];
+    if (std::isfinite(d)) d2 += d * d;
+  }
+  return d2;
+}
+
+// Each of this frame's draws' partner in the last frame (UINT32_MAX: none), by key. A key's only draw
+// pairs with the last frame's only one; when several draws share a key (one guard type, a
+// simulant skin, pickups, glass), they pair by the nearest matrices (greedy: the closest pairs
+// first), not by draw order - one of them culled or added earlier in the order would otherwise
+// shift every later one onto another's partner and blend two guards into a ghost between them.
+// (Over 64 x 64 draws in a key: draw order, as before.) Reused buffers: no allocation a frame.
+void interp_match(std::vector<uint32_t>& partner) {
+  Interp& I = g_interp;
+  static std::vector<std::pair<uint64_t, uint32_t>> pk, ck;  // (key, index), sorted
+  static std::vector<std::tuple<float, uint32_t, uint32_t>> cand;
+  static std::vector<uint8_t> taken;
+  pk.clear();
+  ck.clear();
+  for (uint32_t i = 0; i < I.prev.size(); ++i) pk.emplace_back(interp_key(I.prev[i]), i);
+  for (uint32_t i = 0; i < I.cur.size(); ++i) ck.emplace_back(interp_key(I.cur[i]), i);
+  std::sort(pk.begin(), pk.end());
+  std::sort(ck.begin(), ck.end());
+  partner.assign(I.cur.size(), UINT32_MAX);
+  taken.assign(I.prev.size(), 0);
+  size_t p = 0;
+  for (size_t c = 0; c < ck.size();) {
+    const uint64_t k = ck[c].first;
+    size_t c_end = c;
+    while (c_end < ck.size() && ck[c_end].first == k) ++c_end;
+    while (p < pk.size() && pk[p].first < k) ++p;
+    size_t p_end = p;
+    while (p_end < pk.size() && pk[p_end].first == k) ++p_end;
+    const size_t nc = c_end - c, np = p_end - p;
+    if (np == 0) {
+    } else if ((nc == 1 && np == 1) || nc * np > 64 * 64) {  // (in order)
+      for (size_t j = 0; j < nc && j < np; ++j) partner[ck[c + j].second] = pk[p + j].second;
+    } else {
+      cand.clear();
+      for (size_t a = p; a < p_end; ++a)
+        for (size_t b = c; b < c_end; ++b)
+          cand.emplace_back(interp_distance(I.prev[pk[a].second], I.cur[ck[b].second]), pk[a].second, ck[b].second);
+      std::sort(cand.begin(), cand.end());
+      size_t left = std::min(nc, np);
+      for (const auto& [d, ai, bi] : cand) {
+        if (!left) break;
+        if (taken[ai] || partner[bi] != UINT32_MAX || !std::isfinite(d)) continue;
+        taken[ai] = 1;
+        partner[bi] = ai;
+        --left;
+      }
+    }
+    c = c_end;
+    p = p_end;
+  }
+}
+
+// Pairs this frame's draws with the last frame's (interp_match) into g_interp.pairs: the pairs
+// whose vertex constants differ and didn't jump. A register whose rows turned more than about
+// 30 degrees or whose translation moved more than 300 units makes the draw a jump (drawn as recorded);
+// false when most pairs jumped (a cut: the frame is shown as it is) or nothing paired.
+bool interp_pair_frame();
+bool interp_pair() {  // (timed: the game thread's pairing time counts in its budget, interp_budget_subs)
+  const double t0 = now_ms();
+  const bool ok = interp_pair_frame();
+  g_interp.pair_ms = now_ms() - t0;
+  g_interp.pair_sum += g_interp.pair_ms;
+  return ok;
+}
+bool interp_pair_frame() {
+  Interp& I = g_interp;
+  I.pairs.clear();
+  if (!I.prev_ok || I.prev.empty() || I.cur.empty()) return false;
+  static std::vector<uint32_t> partner;
+  interp_match(partner);
+  uint32_t paired = 0, jumped = 0;
+  float max_turn = 0, max_move = 0;  // (the largest row change and translation step, for debug 3)
+  const bool dbg = REXCVAR_GET(gpu_native_interp_debug) == 2;
+  if (dbg) rex::cvar::SetFlagByName("gpu_native_interp_debug", "0");  // (one frame)
+  for (uint32_t i = 0; i < I.cur.size(); ++i) {
+    const InterpDraw& b = I.cur[i];
+    auto unpaired = [&](const char* why) {
+      if (dbg)
+        REXKRNL_INFO("PDNATIVE interp draw {} vs {:016X} ps {:016X} prim {} n {} tex {:08X}: {}", i, b.vs, b.ps, b.prim,
+                     b.count, b.tex0, why);
+    };
+    // UP draws (vertices given with the draw: the HUD, text, sprites, corona tests) pair too, among
+    // themselves: the HUD's constants don't change (nothing to blend), while world-space sprites and
+    // flares carry the camera in theirs, so blending moves them with the blended camera. What their
+    // vertices hold (a crosshair's place on screen) stays as the newer frame has it.
+    const uint32_t ai = partner[i];
+    if (ai == UINT32_MAX) { unpaired("no partner (or more than the last frame had)"); continue; }
+    const InterpDraw& a = I.prev[ai];
+    if (a.bytes != b.bytes || a.c.size() != b.c.size()) { unpaired("constants of another size"); continue; }
+    ++paired;
+    bool jump = false, differs = false;
+    const uint32_t regs = b.bytes / 16;
+    for (uint32_t r = 0; r < regs && !jump; ++r) {
+      const float* pa = &a.c[r * 4];
+      const float* pb = &b.c[r * 4];
+      float d2 = 0, ma = 0, mb = 0;
+      for (int c = 0; c < 3; ++c) {
+        const float d = pb[c] - pa[c];
+        d2 += d * d;
+        ma += pa[c] * pa[c];
+        mb += pb[c] * pb[c];
+      }
+      const float d = std::sqrt(d2), m = std::sqrt(std::max(ma, mb)), dw = std::fabs(pb[3] - pa[3]);
+      if (d > 0 || dw > 0) differs = true;
+      if (!std::isfinite(d) || !std::isfinite(dw)) continue;  // (garbage lanes: taken from the newer)
+      if ((d > 0.5f * m && d > 0.05f) || d > 300.0f || dw > 300.0f) jump = true;
+      if (m > 1e-6f) max_turn = std::max(max_turn, d / m);
+      max_move = std::max(max_move, dw);
+    }
+    if (dbg)
+      REXKRNL_INFO("PDNATIVE interp draw {} vs {:016X} ps {:016X} prim {} n {} tex {:08X}: paired with {}, {} regs,{}", i,
+                   b.vs, b.ps, b.prim, b.count, b.tex0, ai, regs, jump ? " JUMP" : differs ? " blended" : " same");
+    if (jump) { ++jumped; continue; }
+    if (differs) I.pairs.emplace_back(i, ai);
+  }
+  I.draws += I.cur.size();
+  I.paired += paired;
+  I.blended += I.pairs.size();
+  I.jumped += jumped;
+  // A cut: a quarter of the pairs jumped (a film's cuts: 40-90%; the frame after one can still have
+  // 40-50%; play: 1-3%), or most of this frame's draws (UP ones aside) have no partner at all.
+  uint32_t solid = 0;
+  for (const InterpDraw& d : I.cur) solid += d.up ? 0 : 1;
+  // The frame after a cut is one too from a tenth (a film's objects can follow the camera a frame late).
+  const bool after_cut = I.last_cut + 1 == g.frames;
+  const bool cut = paired == 0 || jumped * 4 > paired || paired * 2 < solid || (after_cut && jumped * 10 > paired);
+  if (cut) I.last_cut = g.frames;
+  if (REXCVAR_GET(gpu_native_interp_debug) == 3)
+    REXKRNL_INFO("PDNATIVE interp frame {}: {} draws ({} not UP), {} paired, {} jumped, {} blended; largest row change "
+                 "{:.3f}, step {:.1f}{}", g.frames + 1, I.cur.size(), solid, paired, jumped, I.pairs.size(), max_turn,
+                 max_move, cut ? ": CUT" : "");
+  if (cut) {
+    ++I.cuts;
+    return false;
+  }
+  return true;
+}
+
+// The real frame's colour resolves copied (save) before the first replay, and back (!save) after each
+// replay, in list l: the replays rewrite them, and the next real frame may sample them.
+void interp_keep_resolves(RenderCommandList* l, bool save) {
+  Interp& I = g_interp;
+  for (const Interp::Written& w : I.written) {
+    Interp::Saved* s = nullptr;
+    for (auto& e : I.saved)
+      if (e.tex == w.tex) { s = &e; break; }
+    if (!s) {
+      if (!save) continue;
+      I.saved.push_back({w.tex, nullptr, 0, 0});
+      s = &I.saved.back();
+    }
+    if (save && (!s->copy || s->w != w.w || s->h != w.h)) {
+      if (s->copy) g.retired_textures.push_back({g.frames, std::move(s->copy), 0});
+      s->copy = g.device->createTexture(RenderTextureDesc::Texture2D(w.w, w.h, 1, kSceneFormat));
+      s->w = w.w;
+      s->h = w.h;
+    }
+    if (!s->copy || s->w != w.w || s->h != w.h) continue;
+    RenderTexture* from = save ? w.tex : s->copy.get();
+    RenderTexture* to = save ? s->copy.get() : w.tex;
+    l->barriers(RenderBarrierStage::COPY, {RenderTextureBarrier(from, RenderTextureLayout::COPY_SOURCE),
+                                           RenderTextureBarrier(to, RenderTextureLayout::COPY_DEST)});
+    l->copyTexture(to, from);
+    l->barriers(RenderBarrierStage::GRAPHICS, {RenderTextureBarrier(from, RenderTextureLayout::SHADER_READ),
+                                               RenderTextureBarrier(to, RenderTextureLayout::SHADER_READ)});
+  }
+}
+
+// Replays this frame's recording into in-between frame `sub`'s list with every pair's constants
+// blended `alpha` of the way from the last frame's to this frame's, and copies its picture into
+// shared frame k. False: nothing was made.
+bool interp_replay(uint32_t sub, float alpha, uint32_t k, uint32_t* k_out = nullptr) {
+  Interp& I = g_interp;
+  const double t0 = now_ms();
+  const auto front = g.resolved.find(g.front_buffer);
+  if (front == g.resolved.end() || !front->second.texture) return false;
+  const uint64_t part = (uint64_t(g.slot) * Interp::kSubMax + sub) * kInterpConsts;
+  uint8_t* base = I.consts_ptr + part;
+  uint64_t at = 0;
+  const uint32_t s = g.slot;
+  if (I.pending[s][sub]) {  // (this part of the constants is read by its replay three frames ago until then)
+    g.queue->waitForCommandFence(I.fences[s][sub].get());
+    I.pending[s][sub] = false;
+  }
+  // Op -> its blended block's offset, and (Vulkan) its draw for the other two addresses; reused.
+  static std::vector<uint64_t> at_op;
+  static std::vector<uint32_t> op_draw;
+  at_op.assign(g_rec.ops.size(), UINT64_MAX);
+  op_draw.resize(g_rec.ops.size());
+  for (const auto& [bi, ai] : I.pairs) {
+    const InterpDraw& a = I.prev[ai];
+    const InterpDraw& b = I.cur[bi];
+    at = (at + 255) & ~255ull;
+    if (at + b.bytes > kInterpConsts) {  // (the rest are drawn as recorded: ~1000 skinned draws or more)
+      static bool logged = false;
+      if (!logged) {
+        REXKRNL_WARN("PDNATIVE frame smoothing: {} draws' constants fill its {} MB part; the rest step", I.pairs.size(),
+                     kInterpConsts >> 20);
+        logged = true;
+      }
+      ++I.overflow;
+      break;
+    }
+    float* out = reinterpret_cast<float*>(base + at);
+    // The newer block, then the registers that changed blended (most of a block is the same: the
+    // CPU time at 4 pictures fell from ~4.7 to ~1 ms a frame).
+    std::memcpy(out, b.c.data(), b.c.size() * 4);
+    for (size_t r = 0; r + 4 <= b.c.size(); r += 4) {
+      if (std::memcmp(&a.c[r], &b.c[r], 16) == 0) continue;
+      for (size_t j = r; j < r + 4; ++j) {
+        const float x = a.c[j], y = b.c[j];
+        if (std::isfinite(x) && std::isfinite(y) && std::fabs(x) < 1e7f && std::fabs(y) < 1e7f) out[j] = x + (y - x) * alpha;
+      }
+    }
+    if (b.op < at_op.size()) {
+      at_op[b.op] = part + at;
+      op_draw[b.op] = bi;
+    }
+    at += b.bytes;
+  }
+  RenderCommandList* l = I.lists[s][sub].get();
+  l->begin();
+  if (sub == 0) interp_keep_resolves(l, true);
+  for (uint32_t i = 0; i < g_rec.ops.size(); ++i) {
+    const uint64_t off = at_op[i];
+    if (off == UINT64_MAX) {
+      g_rec.ops[i](l);
+    } else if (g_vulkan) {  // the blended block's address in place of the vertex constants'
+      const uint64_t push[3] = {I.consts->getDeviceAddress() + off, I.cur[op_draw[i]].push[1], I.cur[op_draw[i]].push[2]};
+      l->setGraphicsPushConstants(0, push, 0, sizeof(push));
+    } else {
+      l->setGraphicsRootDescriptor(RenderBufferReference(I.consts.get(), off), 0);
+    }
+  }
+  RenderTexture* src = front->second.texture.get();
+  l->barriers(RenderBarrierStage::COPY, RenderTextureBarrier(src, RenderTextureLayout::COPY_SOURCE));
+  if (g_vulkan) {  // into the Vulkan hand-off's next shared frame
+    k = pd::native_vk::NextFrame();
+    *k_out = k;
+    pd::native_vk::RecordCopy(static_cast<VulkanCommandList*>(l)->vk, static_cast<VulkanTexture*>(src)->vk, k);
+    l->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(src, RenderTextureLayout::SHADER_READ));
+    interp_keep_resolves(l, false);
+    l->end();
+    const RenderCommandList* vlists[] = {l};
+    g.queue->executeCommandLists(vlists, 1, nullptr, 0, nullptr, 0, I.fences[s][sub].get());
+    I.pending[s][sub] = true;
+    I.replay_ms += now_ms() - t0;
+    return true;
+  }
+#if !PD_NATIVE_D3D12
+  return false;
+#else
+  ID3D12GraphicsCommandList* dl = static_cast<D3D12CommandList*>(l)->d3d;
+  D3D12_RESOURCE_BARRIER b = transition(g.out.tex[k], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+  dl->ResourceBarrier(1, &b);
+  dl->CopyResource(g.out.tex[k], static_cast<D3D12Texture*>(src)->d3d);
+  b = transition(g.out.tex[k], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+  dl->ResourceBarrier(1, &b);
+  l->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(src, RenderTextureLayout::SHADER_READ));
+  interp_keep_resolves(l, false);
+  l->end();
+  ID3D12CommandQueue* q = static_cast<D3D12CommandQueue*>(g.queue.get())->d3d;
+  if (g.out.tex_done[k]) q->Wait(g.out.done, g.out.tex_done[k]);  // the presenter has read it
+  const RenderCommandList* lists[] = {l};
+  g.queue->executeCommandLists(lists, 1, nullptr, 0, nullptr, 0, I.fences[s][sub].get());
+  I.pending[s][sub] = true;
+  q->Signal(g.out.ready, ++g.out.ready_value);
+  g.out.tex_ready[k] = g.out.ready_value;
+  I.replay_ms += now_ms() - t0;
+  return true;
+#endif
+}
+
+// The refresh rate of the screen the game's window is on (EnumDisplaySettings), looked at every
+// 2 s; 60 if it can't be read.
+// The refresh rate of the screen the game's window is on, looked up every 2 s on a thread of its own
+// (EnumWindows over every top-level window and EnumDisplaySettings can take milliseconds: never on the
+// game thread). 60 until the first look.
+double display_refresh_hz_lookup();
+double display_refresh_hz() {
+  static std::atomic<double> hz{0.0};
+  static std::once_flag started;
+  std::call_once(started, [] {
+    std::thread([] {
+      SetThreadDescription(GetCurrentThread(), L"PD Plume refresh rate");
+      for (;;) {
+        hz.store(display_refresh_hz_lookup(), std::memory_order_relaxed);
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+      }
+    }).detach();
+  });
+  const double v = hz.load(std::memory_order_relaxed);
+  return v > 0 ? v : 60.0;
+}
+#if !PD_NATIVE_D3D12
+// Linux: the display of the game's (first) SDL window.
+double display_refresh_hz_lookup() {
+  static double hz = 0;
+  double got = 60.0;
+  int count = 0;
+  SDL_Window** windows = SDL_GetWindows(&count);
+  const SDL_DisplayID display = windows && count > 0 ? SDL_GetDisplayForWindow(windows[0]) : SDL_GetPrimaryDisplay();
+  SDL_free(windows);
+  if (const SDL_DisplayMode* mode = display ? SDL_GetCurrentDisplayMode(display) : nullptr; mode && mode->refresh_rate > 1)
+    got = double(mode->refresh_rate);
+  if (got != hz) REXKRNL_INFO("PDNATIVE frame smoothing: the game's screen refreshes at {} Hz", got);
+  hz = got;
+  return hz;
+}
+#else
+double display_refresh_hz_lookup() {
+  static double hz = 0;
+  struct Find { DWORD pid; HWND best; LONG area; } find{GetCurrentProcessId(), nullptr, 0};
+  EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+    auto* f = reinterpret_cast<Find*>(lp);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    RECT r;
+    if (pid == f->pid && IsWindowVisible(h) && GetWindowRect(h, &r)) {
+      const LONG area = (r.right - r.left) * (r.bottom - r.top);
+      if (area > f->area) { f->area = area; f->best = h; }
+    }
+    return TRUE;
+  }, reinterpret_cast<LPARAM>(&find));
+  MONITORINFOEXW mi{};
+  mi.cbSize = sizeof(mi);
+  DEVMODEW dm{};
+  dm.dmSize = sizeof(dm);
+  double got = 60.0;
+  const HMONITOR mon = find.best ? MonitorFromWindow(find.best, MONITOR_DEFAULTTONEAREST)
+                                 : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+  if (GetMonitorInfoW(mon, &mi) && EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
+      dm.dmDisplayFrequency > 1)
+    got = double(dm.dmDisplayFrequency);
+  if (got != hz) REXKRNL_INFO("PDNATIVE frame smoothing: the game's screen refreshes at {} Hz", got);
+  hz = got;
+  return hz;
+}
+#endif
+
+// Pictures per game frame wanted now (1 = none blended): pd_frame_smoothing, never more than the screen
+// can show - at most 1.2 pictures a refresh (100-149 Hz 2, 150-199 Hz 3, 200 Hz up 4; under 100 Hz
+// none). Auto is that most. More pictures than refreshes only queue up at the presenter, and its
+// presents then hold up the game thread's own submissions (measured at 4 on a 100 Hz screen: 3-9 ms
+// stalls, which made a heavy frame late and so changed the game's step; FPS-NOTES 9).
+uint32_t interp_pictures() {
+  if (g_interp.failed) return 1;
+  const int mode = REXCVAR_GET(pd_frame_smoothing);
+  if (mode <= 0) return 1;
+  // Vulkan: 2 at most. Its hand-off has 6 shared frames and the game thread waits for the hand-off of
+  // three frames ago (WaitPresent); at 3-4 pictures a frame a frame's pictures would be written again
+  // before the worker had shown them, and it has no present-thread dropping (D3D12's a2a2cd7).
+  const int api_most = g_vulkan ? 2 : 4;
+  if (mode >= 2 && REXCVAR_GET(gpu_native_interp_uncapped)) return uint32_t(std::min(mode, api_most));
+  const int most = std::clamp(int(display_refresh_hz() / 50.0 + 0.01), 1, api_most);
+  return uint32_t(mode >= 2 ? std::min(mode, most) : most);
+}
+
+// Its lists, constant buffer and extra shared frames, made the first time it's wanted.
+bool interp_ensure() {
+  Interp& I = g_interp;
+  if (I.ready) return true;
+  if (I.failed) return false;
+  bool made = true;
+  for (uint32_t i = 0; i < kFrames; ++i)
+    for (uint32_t s = 0; s < Interp::kSubMax; ++s) {
+      I.lists[i][s] = g.queue->createCommandList();
+      I.fences[i][s] = g.device->createCommandFence();
+      made = made && I.lists[i][s] && I.fences[i][s];
+    }
+  I.consts = g.device->createBuffer(RenderBufferDesc::UploadBuffer(kInterpConsts * kFrames * Interp::kSubMax,
+      g_vulkan ? RenderBufferFlag::DEVICE_ADDRESSABLE : RenderBufferFlag::NONE));
+  I.consts_ptr = I.consts ? static_cast<uint8_t*>(I.consts->map()) : nullptr;
+  if (!made || !I.consts_ptr || (!g_vulkan && !make_shared_frames(Native::Out::kOutMax))) {
+    I.failed = true;
+    REXKRNL_WARN("PDNATIVE frame smoothing: could not make its buffers; staying off");
+    return false;
+  }
+  I.ready = true;
+  REXKRNL_INFO("PDNATIVE frame smoothing ready ({} shared frames)", g.out.count);
+  return true;
+}
+
+// After each frame: its draws become the ones the next frame pairs with; a line every 600 frames.
+void interp_frame_done() {
+  Interp& I = g_interp;
+  I.written.clear();
+  if (!I.on) return;
+  I.prev = std::move(I.cur);
+  I.cur.clear();
+  I.prev_ok = true;
+  if (++I.frames % 600 == 0) {
+    REXKRNL_INFO("PDNATIVE interp: {} of {} frames had a blended frame ({} cuts, {} not replayable, {} held: loading or late, {} GPU busy, {} split-screen, {} pictures trimmed to the CPU budget); draws {} "
+                 "a frame, {:.1f}% paired, {:.1f}% blended, {:.1f}% jumped; replay {:.2f} ms a frame on the CPU, pairing {:.3f} ms{}",
+                 I.shown, 600, I.cuts, I.bad, I.held, I.busy, I.split, I.trimmed, I.draws / 600, I.draws ? 100.0 * I.paired / I.draws : 0.0,
+                 I.draws ? 100.0 * I.blended / I.draws : 0.0, I.draws ? 100.0 * I.jumped / I.draws : 0.0,
+                 I.shown ? I.replay_ms / I.shown : 0.0, I.pair_sum / 600.0,
+                 (I.overflow ? fmt::format(", {} pictures over the constants part", I.overflow) : std::string()) +
+                     (I.feedback ? fmt::format(", {} frames read the last frame's picture (kept real)", I.feedback) : std::string()));
+    I.shown = I.cuts = I.bad = I.held = I.busy = I.split = I.trimmed = I.draws = I.paired = I.blended = I.jumped = 0;
+    I.overflow = I.feedback = 0;
+    I.replay_ms = I.pair_sum = 0;
+  }
+}
+
+// Whether this frame's blended pictures are left out so the extra work can't make the game late: the
+// first 2 s of a stage (loading: shaders, textures) and a frame that came late (over 20 ms after the
+// last one). The game catches up a late frame with a bigger step, as it does at any setting; frame
+// smoothing must never be the cause.
+// How many in-between frames fit the game thread's budget this frame: its own work last frame plus
+// the replays' measured cost must stay under 11 ms of the 16.7 (a heavy frame is never made late by
+// blending; the picture count drops instead).
+uint32_t interp_budget_subs() {
+  Interp& I = g_interp;
+  uint32_t subs = I.subs;
+  while (subs > 0 && I.work_ms + I.pair_ms + I.per_sub_ms * subs > 11.0) --subs;
+  I.trimmed += I.subs - subs;
+  return subs;
+}
+
+// Split-screen views this frame draws: viewports of at most 60% of the screen (a half or a quarter)
+// with 20 or more draws. (A film's letterboxed scene, about 75%, and the full-screen HUD over it are
+// not.) No map: a few viewports at most.
+uint32_t interp_views() {
+  uint32_t vp[8], n[8], used = 0;
+  for (const InterpDraw& d : g_interp.cur) {
+    if (d.vp_area > 0.6f) continue;
+    uint32_t i = 0;
+    while (i < used && vp[i] != d.vp) ++i;
+    if (i == used) {
+      if (used == 8) continue;
+      vp[used] = d.vp;
+      n[used++] = 0;
+    }
+    ++n[i];
+  }
+  uint32_t views = 0;
+  for (uint32_t i = 0; i < used; ++i) views += n[i] >= 20 ? 1 : 0;
+  return views;
+}
+
+bool interp_hold(double net_wait_ms) {
+  Interp& I = g_interp;
+  const double now = now_ms();
+  I.frame_interval_ms = I.last_frame_ms > 0 ? now - I.last_frame_ms : 0;
+  I.work_ms = I.present_end_ms > 0 && I.swap_arrive_ms > I.present_end_ms
+                  ? std::max(0.0, I.swap_arrive_ms - I.present_end_ms - net_wait_ms) : 0;
+  I.last_frame_ms = now;
+  const uint32_t stage_frames = g32(0x82648BF8u + 0x0C);  // g_Vars lvframenum, from the stage's start
+  const bool hold = stage_frames < 120 || I.frame_interval_ms > 20.0;
+  if (hold) { ++I.held; return true; }
+  // An effect reading the last frame's picture (a resolve from an earlier frame sampled: the front
+  // end's trails at their first draw): counted only. The replays put back what they rewrite
+  // (interp_keep_resolves), so it reads the real frame's picture, as at Off.
+  if (I.feedback_frame == g.frames + 1) ++I.feedback;
+  // Split-screen: off. Each view draws the same models with its own camera; the pairing key has the
+  // viewport, but it couldn't be checked with two players (the test pipe's second pad can't join), so
+  // it isn't used there. Two signs: a second player outside a network match (g_Vars players[1], set
+  // only for people: simulants aren't players; across a network it's the other PC's player, drawn
+  // in no view of this one), or two or more split-sized views in the frame (interp_views).
+  const bool local_players = g32(0x82648BF8u + 0x68) != 0 && (g32(0x82648BF8u + 0x730) & 0x00FF0000u) == 0;
+  if (const uint32_t views = interp_views(); views > 1 || local_players) {
+    static bool logged = false;
+    if (!logged) {
+      REXKRNL_INFO("PDNATIVE frame smoothing: off in split-screen ({} views in a frame, second local player {})", views,
+                   local_players ? "yes" : "no");
+      logged = true;
+    }
+    ++I.split;
+    return true;
+  }
+  // Only on spare GPU time: if the last frame's pictures aren't finished yet, blending more would make the
+  // GPU fall behind and, three frames on, hold up the game thread (the frame-slot wait): a late frame.
+  if (RenderCommandFence* f = I.last_fence) {
+#if PD_NATIVE_D3D12
+    const bool done = g_vulkan
+        ? vkGetFenceStatus(static_cast<VulkanDevice*>(g.device.get())->vk, static_cast<VulkanCommandFence*>(f)->vk) == VK_SUCCESS
+        : static_cast<D3D12CommandFence*>(f)->d3d->GetCompletedValue() + 1 >= static_cast<D3D12CommandFence*>(f)->fenceValue;  // (Plume signals fenceValue, then adds 1)
+#else
+    const bool done =
+        vkGetFenceStatus(static_cast<VulkanDevice*>(g.device.get())->vk, static_cast<VulkanCommandFence*>(f)->vk) == VK_SUCCESS;
+#endif
+    if (!done) { ++I.busy; return true; }
+  }
+  return false;
+}
+
 void present_frame() {
   if (!ensure_device()) return;
+  const double net_wait_ms = PdNetFrameWaitTakeMs();
+  const bool interp_held = g_interp.on && interp_hold(net_wait_ms);
   const bool held = hold_this_frame();
   g.pack_waiting = g.pack_started = 0;
   NTRACE("---- end of frame {} ({} draws)", g.frames + 1, g.draws);
@@ -5328,6 +6439,12 @@ void present_frame() {
     g.cmd->clearColor(0, RenderColor(((c >> 16) & 0xFF) / 255.0f, ((c >> 8) & 0xFF) / 255.0f, (c & 0xFF) / 255.0f, 1.0f));
   }
   bool have_image = false;
+  bool interp_made = false;  // frame interpolation: blended frames in the shared frames after this one's
+  uint32_t interp_made_n = 0;
+  uint32_t vk_interp_k[Interp::kSubMax] = {};  // (Vulkan: their hand-off frames)
+  uint32_t interp_k[Interp::kSubMax] = {};     // (Direct3D 12: their shared frames)
+  uint32_t real_k = 0;                         // (Direct3D 12: the real frame's)
+  bool via_thread = false;                     // (Direct3D 12: presented through the present thread)
   uint32_t vk_frame = UINT32_MAX;  // Vulkan: the shared frame written
   const double p0 = now_ms();
   double p1 = p0, p2 = p0, p3 = p0;
@@ -5343,21 +6460,68 @@ void present_frame() {
     g.recording = false;
     p1 = p2 = now_ms();
     submit_frame_lists(nullptr, 0, nullptr, 0);
+    // Frame smoothing on Vulkan: the in-between frames into the hand-off's next shared frames.
+    if (have_image && g_interp.on && !interp_held && g_interp.subs > 0 && !g_rec.bad && !g_rec.ops.empty() &&
+        g32(0x82648C2Cu) != 0 && interp_pair()) {
+      const double fixed = REXCVAR_GET(gpu_native_interp_alpha);
+      const uint32_t subs = interp_budget_subs();
+      for (uint32_t sub = 0; sub < subs; ++sub) {
+        const float alpha = fixed > 0.0 ? float(std::min(fixed, 1.0)) : float(sub + 1) / float(subs + 1);
+        const double t_sub = now_ms();
+        if (!interp_replay(sub, alpha, 0, &vk_interp_k[sub])) break;
+        g_interp.per_sub_ms += (now_ms() - t_sub - g_interp.per_sub_ms) * 0.05;
+        ++interp_made_n;
+      }
+      interp_made = interp_made_n > 0;
+      if (interp_made) ++g_interp.shown;
+    }
     p3 = now_ms();
   } else {
-    const uint32_t k = g.out.next;
+    // Frame interpolation: pictures still queued when a new frame comes are dropped, and the shared
+    // frames written are ones nothing queued or showing uses (the game thread never waits for the
+    // presenter). Smoothing off: as before it.
+    via_thread = present_via_thread();
+    if (via_thread) present_drop_stale();
+    const uint32_t k = via_thread ? free_frame(g.out.next, 0) : g.out.next;
+    uint32_t taken = 1u << k;
+    real_k = k;
     have_image = !held && copy_to_presenter_texture(k);
     close_open_query();
     if (g.timestamps) g.cmd->writeTimestamp(g.timestamps.get(), g.slot * 2 + 1);
     g.cmd->end();
     g.recording = false;
     p1 = p2 = now_ms();
+#if PD_NATIVE_D3D12
     ID3D12CommandQueue* q = static_cast<D3D12CommandQueue*>(g.queue.get())->d3d;
     if (have_image && g.out.tex_done[k]) q->Wait(g.out.done, g.out.tex_done[k]);  // the presenter has read it
+#endif
     submit_frame_lists(nullptr, 0, nullptr, 0);
+#if PD_NATIVE_D3D12
     if (have_image) {
       q->Signal(g.out.ready, ++g.out.ready_value);
       g.out.tex_ready[k] = g.out.ready_value;
+    }
+#endif
+    // (Not while the game is paused - g_Vars lvupdate240, 0x82648C2C, is 0 - when nothing moves.)
+    if (have_image && g_interp.on && !interp_held && g_interp.subs > 0 && !g_rec.bad && !g_rec.ops.empty() &&
+        g32(0x82648C2Cu) != 0 && interp_pair()) {
+      // The in-between frames, evenly spaced (or all at gpu_native_interp_alpha, a test).
+      const double fixed = REXCVAR_GET(gpu_native_interp_alpha);
+      const uint32_t subs = interp_budget_subs();
+      for (uint32_t sub = 0; sub < subs; ++sub) {
+        const float alpha = fixed > 0.0 ? float(std::min(fixed, 1.0)) : float(sub + 1) / float(subs + 1);
+        const double t_sub = now_ms();
+        const uint32_t kk = free_frame((k + 1 + sub) % g.out.count, taken);
+        taken |= 1u << kk;
+        interp_k[sub] = kk;
+        if (!interp_replay(sub, alpha, kk)) break;
+        g_interp.per_sub_ms += (now_ms() - t_sub - g_interp.per_sub_ms) * 0.05;
+        ++interp_made_n;
+      }
+      interp_made = interp_made_n > 0;
+      if (interp_made) ++g_interp.shown;
+    } else if (have_image && g_interp.on && g_rec.bad) {
+      ++g_interp.bad;
     }
     p3 = now_ms();
   }
@@ -5399,14 +6563,37 @@ void present_frame() {
     pace_present();
     // (The Xenos vsync worker keeps reporting vblanks to the presenter's pacing,
     // unlike GoldenEye's port, which had to report them from here.)
-    if (g.out.vk) {
+    if (g.out.vk && interp_made) {  // as below, through the hand-off's worker
+      const uint32_t n = interp_made_n + 1;
+      const double period = 1000.0 / 60.0, start = g_interp.vblank_ms + (n > 2 ? 3.0 : 1.0);
+      for (uint32_t i = 0; i < interp_made_n; ++i)
+        present_to_presenter_vk(vk_interp_k[i], g_interp.fences[g.slot][i].get(), start + period * i / n);
+      if (REXCVAR_GET(gpu_native_interp_debug) != 1) present_to_presenter_vk(vk_frame, nullptr, start + period * interp_made_n / n);
+    } else if (g.out.vk) {
       present_to_presenter_vk(vk_frame);
+    } else if (via_thread) {
+      // On the present thread: the blended frames evenly spaced from the vblank this Swap waited
+      // for, then the real one (n - 1) / n of a frame after it.
+      const uint32_t k = real_k;
+      const uint32_t n = interp_made_n + 1;
+      const double period = 1000.0 / 60.0;
+      // The schedule starts a little after the vblank, so the in-between frames' replays (about 0.4 ms
+      // of CPU each, then the GPU) are done by their moment: 1 ms at 2 pictures, 3 ms at 3-4.
+      const double start = g_interp.vblank_ms + (n > 2 ? 3.0 : 1.0);
+      for (uint32_t i = 0; i < interp_made_n; ++i) present_at(start + period * i / n, interp_k[i]);
+      if (!interp_made || REXCVAR_GET(gpu_native_interp_debug) != 1)
+        present_at(interp_made ? start + period * interp_made_n / n : 0.0, k);
+      g.out.next = ((interp_made_n ? interp_k[interp_made_n - 1] : k) + 1) % g.out.count;
     } else {
       present_to_presenter(g.out.next);
-      g.out.next = (g.out.next + 1) % 3;
+      g.out.next = (g.out.next + 1) % g.out.ring;  // (3, as before frame smoothing)
     }
     note_present();
   }
+  // (What the next frame checks before blending: this frame's last submission.)
+  g_interp.last_fence = !g_interp.on ? nullptr : interp_made ? g_interp.fences[g.slot][interp_made_n - 1].get() : g.fence;
+  g_interp.present_end_ms = now_ms();
+  interp_frame_done();
   // Next frame records into the next slot once the GPU is done with the frame
   // that used it last (kFrames frames ago): the game thread doesn't wait for
   // this frame's GPU work, nor for one GPU clock stall.
@@ -5414,12 +6601,38 @@ void present_frame() {
   g.slot_pack_n[g.slot] = g.pack_commit_n;
   g.slot = (g.slot + 1) % kFrames;
   g.cmd = g.cmds[g.slot].get();
+  {  // Frame smoothing for the next frame: recorded through g_rec while it's wanted.
+    const uint32_t want = interp_pictures();
+    static uint32_t logged_want = 1;
+    if (want != logged_want) {
+      REXKRNL_INFO("PDNATIVE frame smoothing: {} pictures a game frame (setting {}, screen {} Hz)", want,
+                   REXCVAR_GET(pd_frame_smoothing), display_refresh_hz());
+      logged_want = want;
+    }
+    bool rec = want > 1 && interp_ensure();
+    // Vulkan: 6 shared frames in the hand-off while it's on, 3 (as before) while it's off.
+    if (g.out.vk && rec != g_interp.on && !pd::native_vk::SetFrames(rec ? 6 : 3)) rec = false;
+    if (rec && !g_interp.on) g_interp.prev_ok = false;  // (last frame's draws weren't kept)
+    g_interp.subs = rec ? want - 1 : 0;
+    g_interp.on = rec;
+    g_rec.rec = rec;
+    if (rec) {
+      g_rec.real = g.cmd;
+      g.cmd = &g_rec;
+    }
+  }
   g.fence = g.fences[g.slot].get();
   const bool finished = g.pending[g.slot];
   const double p4 = now_ms();
   // (Vulkan: the worker is done with that frame's fence before it is reset.)
   if (g.out.vk && finished) pd::native_vk::WaitPresent(g.out.vk_handoff[g.slot]);
   if (finished) { g.queue->waitForCommandFence(g.fence); g.pending[g.slot] = false; }
+  // (The slot's blended frames read its upload ring and constants after the real list.)
+  for (uint32_t s = 0; s < Interp::kSubMax; ++s)
+    if (g_interp.pending[g.slot][s]) {
+      g.queue->waitForCommandFence(g_interp.fences[g.slot][s].get());
+      g_interp.pending[g.slot][s] = false;
+    }
   g.present_ms[0] = p1 - p0; g.present_ms[1] = p3 - p2; g.present_ms[2] = p4 - p3; g.present_ms[3] = now_ms() - p4;
   g.const_used = 0;
   g.const_dedup.clear();
@@ -5498,6 +6711,7 @@ void present_frame() {
       return double(b) / double(1 << 20);
     };
     std::string local;
+#if PD_NATIVE_D3D12
     if (!g_vulkan) {
       IDXGIAdapter3* a3 = nullptr;
       IDXGIAdapter1* a1 = static_cast<D3D12Device*>(g.device.get())->adapter;
@@ -5508,6 +6722,7 @@ void present_frame() {
         a3->Release();
       }
     }
+#endif
     REXKRNL_INFO("[texpack] memory: pack shown {:.1f} MB ({}), kept ready {:.1f} MB ({}), being prepared {:.1f} MB, "
                  "N64 {:.1f} MB, game textures {:.1f} MB{}", mb(g.pack), g.pack.size(), mb(g.pack_alt), g.pack_alt.size(),
                  mb(g.pack_next), mb(g.classic), mb(g.textures_by_fetch), local);
@@ -5571,6 +6786,7 @@ void flush_mid_frame() {
   g.const_used = 0;
   g.const_dedup.clear();
   g.cmd->begin();
+  g_rec.bad = true;  // (frame interpolation: the first part is gone; this frame isn't replayed)
   g_occ.list_reset = false;
   g.layout_bound = false;
   g.bound_fb = nullptr;
@@ -5637,6 +6853,7 @@ bool ensure_depth_pass() {
 void native_depth_resolve(uint32_t dest) {
   if (g.bound_scene) apply_pending_clears();
   ResolvedTexture& r = g.resolved[dest];
+  r.written_frame = g.frames + 1;
   if (!g.depth_written || !REXCVAR_GET(gpu_native_depth_copy)) {  // every texel is the clear value
     const float value = g.depth_clear;
     r.depth_pending = false;
@@ -5806,6 +7023,17 @@ void native_resolve_copy(uint32_t dest, uint32_t flags, uint32_t src_rect) {
     sy = std::min(uint32_t(std::max(0, int32_t(g32(src_rect + 4)))) * g_scene_scale, g_scene_h - dh);
   }
   ResolvedTexture& r = g.resolved[dest];
+  r.written_frame = g.frames + 1;
+  // (Frame smoothing: the textures this frame resolves into, saved around its replays.)
+  struct NoteWritten {
+    ResolvedTexture& r;
+    ~NoteWritten() {
+      if (!g_interp.on || !r.texture) return;
+      for (const auto& w : g_interp.written)
+        if (w.tex == r.texture.get()) return;
+      g_interp.written.push_back({r.texture.get(), r.w, r.h});
+    }
+  } note_written{r};
   if (r.texture && r.span == 0 && (r.w != dw || r.h != dh) && !g.depth_sets.count(dest)) {
     g.retired_textures.push_back({g.frames, std::move(r.texture), 0});
     r.swizzled.clear();
@@ -5923,6 +7151,9 @@ bool ensure_occlusion() {
     g_occ.ready = true;
     return true;
   }
+#if !PD_NATIVE_D3D12
+  return false;
+#else
   ID3D12Device* dev = static_cast<D3D12Device*>(g.device.get())->d3d;
   D3D12_QUERY_HEAP_DESC qd{};
   qd.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
@@ -5951,6 +7182,7 @@ bool ensure_occlusion() {
   g_occ.failed = false;
   g_occ.ready = true;
   return true;
+#endif
 }
 
 uint32_t query_slot(uint32_t object) {
@@ -6000,7 +7232,7 @@ void query_released(uint32_t object) {
 // fence has signalled.
 void vk_copy_query_results() {
   if (g_occ.vk_copy.empty()) return;
-  auto* l = static_cast<VulkanCommandList*>(g.cmd);
+  auto* l = static_cast<VulkanCommandList*>(real_cmd());
   l->endActiveRenderPass();
   VkBuffer dst = static_cast<VulkanBuffer*>(g_occ.vk_readback.get())->vk;
   std::sort(g_occ.vk_copy.begin(), g_occ.vk_copy.end());
@@ -6030,8 +7262,10 @@ void close_open_query() {
     return;
   }
   if (g_occ.open < 0) return;
+#if PD_NATIVE_D3D12
   const UINT index = g.slot * kMaxQueries + uint32_t(g_occ.open);
-  static_cast<D3D12CommandList*>(g.cmd)->d3d->EndQuery(g_occ.heap, D3D12_QUERY_TYPE_BINARY_OCCLUSION, index);
+  static_cast<D3D12CommandList*>(real_cmd())->d3d->EndQuery(g_occ.heap, D3D12_QUERY_TYPE_BINARY_OCCLUSION, index);
+#endif
   g_occ.open = -1;  // (not resolved: its old result stays)
 }
 
@@ -6045,8 +7279,8 @@ void query_begin(uint32_t object) {
     // The list's slot range is reset before its first query (here, between
     // draws: the render pass ends and the next draw starts it again).
     if (!g_occ.list_reset) {
-      static_cast<VulkanCommandList*>(g.cmd)->endActiveRenderPass();
-      vkCmdResetQueryPool(static_cast<VulkanCommandList*>(g.cmd)->vk, g_occ.vk_pool, g.slot * kMaxQueries, kMaxQueries);
+      static_cast<VulkanCommandList*>(real_cmd())->endActiveRenderPass();
+      vkCmdResetQueryPool(static_cast<VulkanCommandList*>(real_cmd())->vk, g_occ.vk_pool, g.slot * kMaxQueries, kMaxQueries);
       std::fill(g_occ.vk_used.begin(), g_occ.vk_used.end(), uint8_t(0));
       g_occ.list_reset = true;
     }
@@ -6056,8 +7290,10 @@ void query_begin(uint32_t object) {
     }
     g_occ.vk_begun = g_occ.vk_ended = false;  // begun at its draw (vk_query_before_draw)
   } else {
-    static_cast<D3D12CommandList*>(g.cmd)->d3d->BeginQuery(g_occ.heap, D3D12_QUERY_TYPE_BINARY_OCCLUSION,
+#if PD_NATIVE_D3D12
+    static_cast<D3D12CommandList*>(real_cmd())->d3d->BeginQuery(g_occ.heap, D3D12_QUERY_TYPE_BINARY_OCCLUSION,
                                                            g.slot * kMaxQueries + q);
+#endif
   }
   g_occ.open = int32_t(q);
   g_occ.thread = GetCurrentThreadId();
@@ -6071,7 +7307,7 @@ bool vk_query_before_draw() {
     if (g_occ.open >= 0) ++g_occ.vk_extra_draws;  // (Perfect Dark's flare tests draw once)
     return false;
   }
-  auto* l = static_cast<VulkanCommandList*>(g.cmd);
+  auto* l = static_cast<VulkanCommandList*>(real_cmd());
   l->checkActiveRenderPass();
   vkCmdBeginQuery(l->vk, g_occ.vk_pool, g.slot * kMaxQueries + uint32_t(g_occ.open), 0);
   g_occ.vk_begun = true;
@@ -6081,7 +7317,7 @@ bool vk_query_before_draw() {
 
 void vk_query_after_draw() {
   const uint32_t index = g.slot * kMaxQueries + uint32_t(g_occ.open);
-  vkCmdEndQuery(static_cast<VulkanCommandList*>(g.cmd)->vk, g_occ.vk_pool, index);
+  vkCmdEndQuery(static_cast<VulkanCommandList*>(real_cmd())->vk, g_occ.vk_pool, index);
   g_occ.vk_ended = true;
   g_occ.vk_copy.push_back(index);
 }
@@ -6094,10 +7330,12 @@ void query_end(uint32_t object) {
     // (Ended after its draw; with no draw, nothing passed: hidden.)
     q.empty[g.slot] = !g_occ.vk_ended;
   } else {
+#if PD_NATIVE_D3D12
     const UINT index = g.slot * kMaxQueries + it->second;
-    ID3D12GraphicsCommandList* l = static_cast<D3D12CommandList*>(g.cmd)->d3d;
+    ID3D12GraphicsCommandList* l = static_cast<D3D12CommandList*>(real_cmd())->d3d;
     l->EndQuery(g_occ.heap, D3D12_QUERY_TYPE_BINARY_OCCLUSION, index);
     l->ResolveQueryData(g_occ.heap, D3D12_QUERY_TYPE_BINARY_OCCLUSION, index, 1, g_occ.readback, uint64_t(index) * 8);
+#endif
   }
   q.ended[g.slot] = g.frames + 1;
   g_occ.open = -1;
@@ -6111,8 +7349,12 @@ bool frame_done(uint32_t s, uint64_t frame) {
   if (g_vulkan)
     return vkGetFenceStatus(static_cast<VulkanDevice*>(g.device.get())->vk,
                             static_cast<VulkanCommandFence*>(g.fences[s].get())->vk) == VK_SUCCESS;
+#if PD_NATIVE_D3D12
   const auto* f = static_cast<D3D12CommandFence*>(g.fences[s].get());
   return f->d3d->GetCompletedValue() + 1 >= f->fenceValue;  // fenceValue is one past the last signal
+#else
+  return true;
+#endif
 }
 
 // Waits up to `ms` for frame slot s's last submission.
@@ -6121,6 +7363,9 @@ bool wait_for_slot(uint32_t s, uint32_t ms) {
     return vkWaitForFences(static_cast<VulkanDevice*>(g.device.get())->vk, 1,
                            &static_cast<VulkanCommandFence*>(g.fences[s].get())->vk, VK_TRUE,
                            uint64_t(ms) * 1000000ull) == VK_SUCCESS;
+#if !PD_NATIVE_D3D12
+  return true;
+#else
   const auto* f = static_cast<D3D12CommandFence*>(g.fences[s].get());
   const uint64_t value = f->fenceValue - 1;
   const double end = now_ms() + ms;
@@ -6132,6 +7377,7 @@ bool wait_for_slot(uint32_t s, uint32_t ms) {
     WaitForSingleObject(g_occ.wait_event, DWORD(std::ceil(left)));
   }
   return true;
+#endif
 }
 
 // GetData's answer for a query object: 1 if any sample passed in its newest
@@ -6564,7 +7810,9 @@ extern "C" REX_FUNC(sub_82339D50) {
     gmem()[ctx.r3.u32 + 10941] |= 0x02;
     REXKRNL_INFO("PDNATIVE native renderer on: guest D3D in its GPU-hung mode, Xenos idle from frame {}", g.frames + 1);
   }
+  g_interp.swap_arrive_ms = now_ms();
   if (NATIVE_ON() && g.out.presenter) wait_for_vblank();
+  g_interp.vblank_ms = now_ms();
   if (NATIVE_ON()) { g.front_buffer = ctx.r4.u32; NTRACE("swap front {:08X}", ctx.r4.u32); }
   __imp__sub_82339D50(ctx, base);
   if (NATIVE_ON()) present_frame();

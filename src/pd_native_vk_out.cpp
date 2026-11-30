@@ -2,6 +2,7 @@
 // pd_native_vk_out.h. (GoldenEye's version also drew its menu backdrop picture
 // here; binding 1 of the output pass, its picture, is a 1x1 stand-in.)
 
+#if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -9,6 +10,11 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+// Linux: the frames' memory is shared as a file descriptor (VK_KHR_external_memory_fd).
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
 
 #include "pd_native_vk_out.h"
 
@@ -32,9 +38,15 @@ using rex::ui::vulkan::VulkanDevice;
 using rex::ui::vulkan::VulkanPresenter;
 namespace util = rex::ui::vulkan::util;
 
-constexpr uint32_t kFrames = 3;
+constexpr uint32_t kFrames = 6;  // at most: 3 as before frame smoothing, 6 while it is on (SetFrames)
 constexpr VkFormat kFrameFormat = VK_FORMAT_B8G8R8A8_UNORM;  // the renderer's scene format
+#if defined(_WIN32)
 constexpr VkExternalMemoryHandleTypeFlagBits kHandleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+constexpr const char* kShareExtension = VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME;
+#else
+constexpr VkExternalMemoryHandleTypeFlagBits kHandleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+constexpr const char* kShareExtension = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
+#endif
 
 // The renderer's device functions (loaded through its own loader entry).
 struct RendererFns {
@@ -68,8 +80,9 @@ struct State {
   VkImage rframe[kFrames] = {};
   VkDeviceMemory rmemory[kFrames] = {};
   bool rwritten[kFrames] = {};
-  int read_by[kFrames] = {-1, -1, -1};  // the command slot whose fence ends the presenter's read
+  int read_by[kFrames] = {-1, -1, -1, -1, -1, -1};  // the command slot whose fence ends the presenter's read
   uint32_t next = 0;
+  uint32_t frames = 3, made = 0;  // the ring in use (shared frames and present slots), and the frames made
   // Output pass.
   VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
   VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -179,6 +192,7 @@ bool make_shared_frame(uint32_t k) {
     return false;
   img.width = s.width;
   img.height = s.height;
+#if defined(_WIN32)
   auto get_handle = reinterpret_cast<PFN_vkGetMemoryWin32HandleKHR>(
       s.vd->vulkan_instance()->functions().vkGetDeviceProcAddr(s.dev, "vkGetMemoryWin32HandleKHR"));
   if (!get_handle) return false;
@@ -188,16 +202,34 @@ bool make_shared_frame(uint32_t k) {
   get.handleType = kHandleType;
   HANDLE handle = nullptr;
   if (get_handle(s.dev, &get, &handle) != VK_SUCCESS || !handle) return false;
+#else
+  auto get_fd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(
+      s.vd->vulkan_instance()->functions().vkGetDeviceProcAddr(s.dev, "vkGetMemoryFdKHR"));
+  if (!get_fd) return false;
+  VkMemoryGetFdInfoKHR get{};
+  get.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
+  get.memory = img.memory;
+  get.handleType = kHandleType;
+  int fd = -1;
+  if (get_fd(s.dev, &get, &fd) != VK_SUCCESS || fd < 0) return false;
+#endif
 
   // The renderer's side: the same image description, on the imported memory.
   bool ok = s.r.vkCreateImage(s.rdev, &info, nullptr, &s.rframe[k]) == VK_SUCCESS;
   VkMemoryRequirements rreq{};
   if (ok) s.r.vkGetImageMemoryRequirements(s.rdev, s.rframe[k], &rreq);
   ok = ok && rreq.size <= req.size;
+#if defined(_WIN32)
   VkImportMemoryWin32HandleInfoKHR import{};
   import.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR;
   import.handleType = kHandleType;
   import.handle = handle;
+#else
+  VkImportMemoryFdInfoKHR import{};
+  import.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+  import.handleType = kHandleType;
+  import.fd = fd;
+#endif
   VkMemoryDedicatedAllocateInfo rdedicated{};
   rdedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
   rdedicated.image = s.rframe[k];
@@ -213,10 +245,18 @@ bool make_shared_frame(uint32_t k) {
       break;
     }
   }
+#if defined(_WIN32)
   ok = ok && ralloc.memoryTypeIndex != UINT32_MAX &&
        s.r.vkAllocateMemory(s.rdev, &ralloc, nullptr, &s.rmemory[k]) == VK_SUCCESS &&
        s.r.vkBindImageMemory(s.rdev, s.rframe[k], s.rmemory[k], 0) == VK_SUCCESS;
   CloseHandle(handle);
+#else
+  // A successful import takes the descriptor over; otherwise it is still ours to close.
+  const bool imported = ok && ralloc.memoryTypeIndex != UINT32_MAX &&
+                        s.r.vkAllocateMemory(s.rdev, &ralloc, nullptr, &s.rmemory[k]) == VK_SUCCESS;
+  if (!imported) close(fd);
+  ok = imported && s.r.vkBindImageMemory(s.rdev, s.rframe[k], s.rmemory[k], 0) == VK_SUCCESS;
+#endif
   return ok;
 }
 
@@ -275,7 +315,8 @@ bool make_pipeline(const std::vector<uint8_t>& spirv) {
   dp.poolSizeCount = 3;
   dp.pPoolSizes = sizes;
   if (dfn.vkCreateDescriptorPool(s.dev, &dp, nullptr, &s.pool) != VK_SUCCESS) return false;
-  VkDescriptorSetLayout layouts[kFrames] = {s.set_layout, s.set_layout, s.set_layout};
+  VkDescriptorSetLayout layouts[kFrames];
+  for (auto& layout : layouts) layout = s.set_layout;
   VkDescriptorSetAllocateInfo da{};
   da.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
   da.descriptorPool = s.pool;
@@ -404,12 +445,21 @@ bool PresenterIsVulkan(rex::ui::Presenter* presenter) {
 }
 
 bool VulkanUsable(std::string& why) {
+#if defined(_WIN32)
   HMODULE loader = LoadLibraryW(L"vulkan-1.dll");
   if (!loader) {
     why = "no Vulkan driver (vulkan-1.dll not found)";
     return false;
   }
   auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(loader, "vkGetInstanceProcAddr"));
+#else
+  void* loader = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+  if (!loader) {
+    why = "no Vulkan driver (libvulkan.so.1 not found)";
+    return false;
+  }
+  auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(loader, "vkGetInstanceProcAddr"));
+#endif
   auto create = gipa ? reinterpret_cast<PFN_vkCreateInstance>(gipa(nullptr, "vkCreateInstance")) : nullptr;
   bool usable = false;
   VkInstance instance = VK_NULL_HANDLE;
@@ -440,13 +490,17 @@ bool VulkanUsable(std::string& why) {
       std::vector<VkExtensionProperties> props(n);
       if (extensions(device, nullptr, &n, props.data()) != VK_SUCCESS) continue;
       for (const VkExtensionProperties& p : props)
-        if (std::strcmp(p.extensionName, VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME) == 0) usable = true;
+        if (std::strcmp(p.extensionName, kShareExtension) == 0) usable = true;
       if (usable) break;
     }
     if (usable) why.clear();
     if (destroy) destroy(instance, nullptr);
   }
+#if defined(_WIN32)
   FreeLibrary(loader);
+#else
+  dlclose(loader);
+#endif
   return usable;
 }
 
@@ -464,8 +518,13 @@ bool Setup(const Renderer& renderer, rex::ui::Presenter* presenter, uint32_t wid
   s = State{};
   s.presenter = dynamic_cast<VulkanPresenter*>(presenter);
   s.vd = s.presenter ? s.presenter->vulkan_device() : nullptr;
-  if (!s.vd || !s.vd->extensions().ext_KHR_external_memory_win32) {
-    REXKRNL_WARN("PDNATIVE Vulkan: the presenter's device cannot share images (no VK_KHR_external_memory_win32)");
+#if defined(_WIN32)
+  const bool can_share = s.vd && s.vd->extensions().ext_KHR_external_memory_win32;
+#else
+  const bool can_share = s.vd && s.vd->extensions().ext_KHR_external_memory_fd;
+#endif
+  if (!can_share) {
+    REXKRNL_WARN("PDNATIVE Vulkan: the presenter's device cannot share images (no {})", kShareExtension);
     return false;
   }
   s.dev = s.vd->device();
@@ -488,11 +547,12 @@ bool Setup(const Renderer& renderer, rex::ui::Presenter* presenter, uint32_t wid
   PD_LOAD(vkCmdCopyImage);
 #undef PD_LOAD
   if (!s.r.vkCreateImage || !s.r.vkCmdCopyImage) return false;
-  for (uint32_t k = 0; k < kFrames; ++k) {
+  for (uint32_t k = 0; k < s.frames; ++k) {
     if (!make_shared_frame(k)) {
       REXKRNL_WARN("PDNATIVE Vulkan: sharing frame images with the presenter failed");
       return false;
     }
+    s.made = k + 1;
   }
   if (!make_pipeline(output_spirv) || !make_commands() || !make_texture(s.dummy, VK_FORMAT_R8G8B8A8_UNORM, 1, 1) ||
       !make_texture(s.ramp, VK_FORMAT_R16G16B16A16_UNORM, 256, 1)) {
@@ -508,10 +568,27 @@ bool Setup(const Renderer& renderer, rex::ui::Presenter* presenter, uint32_t wid
   return true;
 }
 
+bool SetFrames(uint32_t n) {
+  n = std::clamp<uint32_t>(n, 3, kFrames);
+  std::lock_guard lock(g_lock);
+  if (!s.ready || n == s.frames) return s.ready;
+  for (uint32_t k = s.made; k < n; ++k) {  // (made once, kept: frame smoothing switched on again uses them)
+    if (!make_shared_frame(k)) {
+      REXKRNL_WARN("PDNATIVE Vulkan: sharing frame images with the presenter failed (frame smoothing)");
+      return false;
+    }
+    s.made = k + 1;
+  }
+  s.frames = n;
+  s.next %= n;
+  s.slot %= n;
+  return true;
+}
+
 uint32_t NextFrame() {
   std::lock_guard lock(g_lock);
   const uint32_t k = s.next;
-  s.next = (k + 1) % kFrames;
+  s.next = (k + 1) % s.frames;
   if (s.read_by[k] >= 0) {
     wait_slot(uint32_t(s.read_by[k]));
     s.read_by[k] = -1;
@@ -552,7 +629,7 @@ void Present(uint32_t k, const void* constants, const uint16_t* ramp, uint32_t r
     context.SetIs8bpc(true);
     const auto& dfn = s.vd->functions();
     const uint32_t i = s.slot;
-    s.slot = (i + 1) % kFrames;
+    s.slot = (i + 1) % s.frames;
     wait_slot(i);
     dfn.vkResetCommandPool(s.dev, s.cmd_pool[i], 0);
     VkCommandBufferBeginInfo bi{};

@@ -1670,16 +1670,18 @@ index 99dea21..91c7e77 100644
  
  class TouchEvent : public UIEvent {
 diff --git a/include/rex/ui/vulkan/device.h b/include/rex/ui/vulkan/device.h
-index 947817f..604ea63 100644
+index 947817f..b20cfc8 100644
 --- a/include/rex/ui/vulkan/device.h
 +++ b/include/rex/ui/vulkan/device.h
-@@ -199,6 +199,9 @@ class VulkanDevice {
+@@ -199,6 +199,11 @@ class VulkanDevice {
      bool ext_1_3_KHR_maintenance4 = false;  // #414
      // Has optional features not implied by this being true.
      bool ext_1_3_KHR_dynamic_rendering = false;  // #55
-+    // Images shared with another device on the same GPU (Windows).
++    // Images shared with another device on the same GPU (Windows: a handle; Linux: a file
++    // descriptor).
 +    bool ext_1_1_KHR_external_memory = false;    // #73
 +    bool ext_KHR_external_memory_win32 = false;  // #74
++    bool ext_KHR_external_memory_fd = false;     // #75
    };
  
    const Extensions& extensions() const { return extensions_; }
@@ -1769,7 +1771,7 @@ index ae72b7a..9d0302a 100644
    } else {
      // Wait until another thread has finished updating the clock.
 diff --git a/src/core/cvar.cpp b/src/core/cvar.cpp
-index a9e42f0..9c34ec2 100644
+index a9e42f0..9127019 100644
 --- a/src/core/cvar.cpp
 +++ b/src/core/cvar.cpp
 @@ -12,6 +12,7 @@
@@ -1812,18 +1814,38 @@ index a9e42f0..9c34ec2 100644
  // Convert flag name to environment variable: gpu_vsync -> REX_GPU_VSYNC
  std::string FlagNameToEnvVar(std::string_view name) {
    std::string result = "REX_";
-@@ -97,6 +116,10 @@ void ApplyTomlTable(const toml::table& table, const std::string& prefix) {
+@@ -97,11 +116,21 @@ void ApplyTomlTable(const toml::table& table, const std::string& prefix) {
          REXLOG_WARN("Config: unsupported type for key '{}'", full_key);
          continue;
        }
++      // A value given on the command line is for this run and wins over the
++      // file's (the file's is still the one SaveConfig keeps, see SavedValue).
++      bool from_command_line;
 +      {
 +        std::lock_guard lock(GetRegistryMutex());
 +        GetConfigValuesStorage()[full_key] = value_str;
++        from_command_line = GetCommandLineValuesStorage().count(full_key) != 0;
 +      }
  
        if (GetFlagInfo(full_key) == nullptr) {
          std::lock_guard lock(GetRegistryMutex());
-@@ -218,6 +241,7 @@ std::optional<size_t> RegisterFlag(FlagEntry entry) {
+         GetPendingValuesStorage()[full_key].config = value_str;
+         REXLOG_DEBUG("Config: '{}' deferred (cvar not yet registered)", full_key);
++      } else if (from_command_line) {
++        REXLOG_DEBUG("Config: {} = {} not applied (given on the command line)", full_key, value_str);
+       } else if (SetFlagByName(full_key, value_str)) {
+         REXLOG_DEBUG("Config: {} = {}", full_key, value_str);
+       } else {
+@@ -211,22 +240,29 @@ std::optional<size_t> RegisterFlag(FlagEntry entry) {
+   storage.push_back(std::move(entry));
+ 
+   // Late registration: apply pending values in the startup order used for
+-  // static cvars (command line, then environment, then config file).
++  // static cvars (command line, then environment, then config file, which
++  // doesn't replace a command-line value: see ApplyTomlTable).
+   if (g_init_done) {
+     FlagEntry& stored = storage[pos];
+     auto& pending = GetPendingValuesStorage();
      auto pending_it = pending.find(stored.name);
      if (pending_it != pending.end() && pending_it->second.cmdline) {
        stored.setter(*pending_it->second.cmdline);
@@ -1831,8 +1853,11 @@ index a9e42f0..9c34ec2 100644
      }
      auto env_value = rex::platform::env::get(FlagNameToEnvVar(stored.name));
      if (env_value.has_value()) {
-@@ -227,6 +251,11 @@ std::optional<size_t> RegisterFlag(FlagEntry entry) {
-       if (pending_it->second.config) {
+       stored.setter(*env_value);
+     }
+     if (pending_it != pending.end()) {
+-      if (pending_it->second.config) {
++      if (pending_it->second.config && !pending_it->second.cmdline) {
          stored.setter(*pending_it->second.config);
        }
 +      // Set before the module that owns it was loaded, so it is in force when
@@ -1843,7 +1868,7 @@ index a9e42f0..9c34ec2 100644
        pending.erase(pending_it);
      }
    }
-@@ -272,7 +301,11 @@ bool SetFlagByName(std::string_view name, std::string_view value) {
+@@ -272,7 +308,11 @@ bool SetFlagByName(std::string_view name, std::string_view value) {
    std::lock_guard lock(GetRegistryMutex());
    auto it = GetRegistryIndex().find(std::string(name));
    if (it == GetRegistryIndex().end()) {
@@ -1856,7 +1881,7 @@ index a9e42f0..9c34ec2 100644
    }
  
    const auto& entry = GetRegistryStorage()[it->second];
-@@ -336,6 +369,12 @@ std::string GetFlagByName(std::string_view name) {
+@@ -336,6 +376,12 @@ std::string GetFlagByName(std::string_view name) {
    std::lock_guard lock(GetRegistryMutex());
    auto it = GetRegistryIndex().find(std::string(name));
    if (it == GetRegistryIndex().end()) {
@@ -1869,7 +1894,7 @@ index a9e42f0..9c34ec2 100644
      return "";
    }
  
-@@ -475,26 +514,82 @@ bool HasNonDefaultValue(std::string_view name) {
+@@ -475,26 +521,82 @@ bool HasNonDefaultValue(std::string_view name) {
    return entry.getter() != entry.default_value;
  }
  
@@ -1956,7 +1981,7 @@ index a9e42f0..9c34ec2 100644
        }
      }
    }
-@@ -505,9 +600,9 @@ std::string SerializeToTOML(std::string_view category) {
+@@ -505,9 +607,9 @@ std::string SerializeToTOML(std::string_view category) {
    std::lock_guard lock(GetRegistryMutex());
    std::string result;
    for (const auto& entry : GetRegistryStorage()) {
@@ -1968,7 +1993,7 @@ index a9e42f0..9c34ec2 100644
        } else {
          result += entry.name + " = " + entry.getter() + "\n";
        }
-@@ -538,11 +633,18 @@ std::vector<std::string> Init(int argc, char** argv) {
+@@ -538,11 +640,18 @@ std::vector<std::string> Init(int argc, char** argv) {
      if (entry.type == FlagType::Boolean) {
        app.add_flag_function(
            "--" + entry.name + ",!--no-" + entry.name,
@@ -1989,7 +2014,7 @@ index a9e42f0..9c34ec2 100644
            entry.description);
      }
    }
-@@ -584,19 +686,123 @@ std::vector<std::string> Init(int argc, char** argv) {
+@@ -584,19 +693,123 @@ std::vector<std::string> Init(int argc, char** argv) {
    return positional;
  }
  
@@ -2115,7 +2140,7 @@ index a9e42f0..9c34ec2 100644
  }
  
  void ApplyEnvironment() {
-@@ -640,14 +846,40 @@ void SaveConfig(const std::filesystem::path& config_path) {
+@@ -640,14 +853,40 @@ void SaveConfig(const std::filesystem::path& config_path) {
      return;
    }
  
@@ -2162,6 +2187,33 @@ index a9e42f0..9c34ec2 100644
      REXLOG_INFO("Saved config to {}", config_path.string());
    } catch (const std::exception& e) {
      REXLOG_ERROR("SaveConfig: {}", e.what());
+diff --git a/src/core/exception_handler_posix.cpp b/src/core/exception_handler_posix.cpp
+index 8aced51..f241e50 100644
+--- a/src/core/exception_handler_posix.cpp
++++ b/src/core/exception_handler_posix.cpp
+@@ -205,6 +205,22 @@ static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
+       return;
+     }
+   }
++
++  // Nobody handled it: a real crash. Pass it to whatever handled the signal before these
++  // handlers were installed (a title's crash report), then restore the default action so the
++  // faulting instruction, run again on return, ends the process. (Returning without either
++  // retried the fault for ever: the game hung at 100% of a core instead of exiting.)
++  const struct sigaction& previous =
++      signal_number == SIGILL ? original_sigill_handler_ : original_sigsegv_handler_;
++  if ((previous.sa_flags & SA_SIGINFO) && previous.sa_sigaction) {
++    previous.sa_sigaction(signal_number, signal_info, signal_context);
++  } else if (previous.sa_handler != SIG_DFL && previous.sa_handler != SIG_IGN && previous.sa_handler) {
++    previous.sa_handler(signal_number);
++  }
++  struct sigaction default_action;
++  std::memset(&default_action, 0, sizeof(default_action));
++  default_action.sa_handler = SIG_DFL;
++  sigaction(signal_number, &default_action, nullptr);
+ }
+ 
+ void ExceptionHandler::Install(Handler fn, void* data) {
 diff --git a/src/core/logging.cpp b/src/core/logging.cpp
 index 1645848..cd7758e 100644
 --- a/src/core/logging.cpp
@@ -2180,8 +2232,63 @@ index 1645848..cd7758e 100644
  REXCVAR_DEFINE_INT32(log_flush_interval, 0, "Log", "Periodic flush interval in seconds (0 = off)")
      .range(0, 60)
      .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+diff --git a/src/core/memory_posix.cpp b/src/core/memory_posix.cpp
+index fce701e..b01424f 100644
+--- a/src/core/memory_posix.cpp
++++ b/src/core/memory_posix.cpp
+@@ -377,6 +377,11 @@ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, siz
+     shm_unlink(full_path.c_str());
+     return kFileMappingHandleInvalid;
+   }
++  // Views are mapped from the descriptor, never by name: drop the name now, so
++  // the memory goes back to the system however the process ends (a crash or a
++  // force quit left every run's guest memory in /dev/shm until a reboot; on a
++  // Steam Deck a few of those filled it and the next start died with SIGBUS).
++  shm_unlink(full_path.c_str());
+   return static_cast<FileMappingHandle>(ret);
+ #endif
+ }
+diff --git a/src/core/socket_posix.cpp b/src/core/socket_posix.cpp
+index b4b885a..c77a975 100644
+--- a/src/core/socket_posix.cpp
++++ b/src/core/socket_posix.cpp
+@@ -6,6 +6,8 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
+ #include <sys/ioctl.h>
+ #include <unistd.h>
+ 
++#include <cstring>
++
+ namespace rex::net {
+ 
+ int socket_close(SocketHandle handle) {
+@@ -13,6 +15,25 @@ int socket_close(SocketHandle handle) {
+ }
+ 
+ int socket_ioctl(SocketHandle handle, uint32_t cmd, uint8_t* arg) {
++  // The guest's commands are Winsock's (FIONBIO 0x8004667E, FIONREAD 0x4004667F) with a 32-bit
++  // argument; this system's numbers differ (Linux: 0x5421, 0x541B). Passed on as they were, a
++  // non-blocking request failed and the socket stayed blocking: a title's polling recvfrom then
++  // waited for ever (Perfect Dark's main thread at its first network check).
++  constexpr uint32_t kWinsockFionbio = 0x8004667E;
++  constexpr uint32_t kWinsockFionread = 0x4004667F;
++  if (cmd == kWinsockFionbio) {
++    int on = arg && (arg[0] | arg[1] | arg[2] | arg[3]) ? 1 : 0;
++    return ioctl(static_cast<int>(handle), FIONBIO, &on);
++  }
++  if (cmd == kWinsockFionread) {
++    int pending = 0;
++    const int result = ioctl(static_cast<int>(handle), FIONREAD, &pending);
++    if (result == 0 && arg) {
++      const uint32_t value = uint32_t(pending);  // (host order, as Windows' ioctlsocket writes it)
++      std::memcpy(arg, &value, sizeof(value));
++    }
++    return result;
++  }
+   return ioctl(static_cast<int>(handle), cmd, arg);
+ }
+ 
 diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
-index 09b0cd9..36b23f7 100644
+index 09b0cd9..a83cab2 100644
 --- a/src/core/threading_posix.cpp
 +++ b/src/core/threading_posix.cpp
 @@ -171,6 +171,10 @@ void Sleep(std::chrono::microseconds duration) {
@@ -2195,6 +2302,22 @@ index 09b0cd9..36b23f7 100644
  // TODO(bwrsandman) Implement by allowing alert interrupts from IO operations
  thread_local bool alertable_state_ = false;
  bool DispatchCurrentThreadUserCallback();
+@@ -360,9 +364,12 @@ class PosixConditionBase {
+       if (timeout == std::chrono::milliseconds::max()) {
+         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+       } else {
+-        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - now);
+-        auto sleep_time = std::min(remaining, std::chrono::milliseconds(1));
+-        std::this_thread::sleep_for(sleep_time);
++        // Not truncated to whole milliseconds: under 1 ms left became a zero
++        // sleep, so every 1 ms alertable slice (ComputeAlertableWaitTimeout)
++        // spun the whole time (GoldenEye's Audio Worker used ~80% of a core).
++        const std::chrono::steady_clock::duration remaining = end_time - now;
++        std::this_thread::sleep_for(
++            std::min<std::chrono::steady_clock::duration>(remaining, std::chrono::milliseconds(1)));
+       }
+     }
+   }
 diff --git a/src/core/threading_win.cpp b/src/core/threading_win.cpp
 index 896dfec..70e9b18 100644
 --- a/src/core/threading_win.cpp
@@ -7233,7 +7356,7 @@ index cff5b1a..eba8c60 100644
 +
  }  // namespace rex::input::mnk
 diff --git a/src/input/sdl/sdl_input_driver.cpp b/src/input/sdl/sdl_input_driver.cpp
-index bdef585..e0c52c3 100644
+index bdef585..5536ec5 100644
 --- a/src/input/sdl/sdl_input_driver.cpp
 +++ b/src/input/sdl/sdl_input_driver.cpp
 @@ -10,11 +10,13 @@
@@ -7250,7 +7373,24 @@ index bdef585..e0c52c3 100644
  #include <rex/input/flags.h>
  #include <rex/input/sdl/sdl_input_driver.h>
  #include <rex/logging.h>
-@@ -82,6 +84,11 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
+@@ -35,7 +37,15 @@ SDLInputDriver::SDLInputDriver(rex::ui::Window* window, size_t window_z_order)
+       controllers_mutex_(),
+       keystroke_states_() {}
+ 
+-SDLInputDriver::~SDLInputDriver() {}
++SDLInputDriver::~SDLInputDriver() {
++  // Also here, not only in OnClosing: a game that ends without the window's
++  // closing event (Exit Game) would destroy a joinable std::thread, which is
++  // std::terminate.
++  if (joystick_thread_.joinable()) {
++    joystick_thread_run_ = false;
++    joystick_thread_.join();
++  }
++}
+ 
+ X_STATUS SDLInputDriver::Setup() {
+   if (!TestSDLVersion()) {
+@@ -82,6 +92,11 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
            },
            this);
  
@@ -7262,7 +7402,7 @@ index bdef585..e0c52c3 100644
        // Initialize game controller subsystem
        if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
          REXLOG_ERROR("SDL: Failed to init gamecontroller subsystem: {}", SDL_GetError());
-@@ -89,6 +96,19 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
+@@ -89,6 +104,19 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
        }
        SDL_Gamepad_initialized_ = true;
  
@@ -7282,7 +7422,7 @@ index bdef585..e0c52c3 100644
        // Load custom controller mappings if available
        if (!REXCVAR_GET(hid_mappings_file).empty()) {
          std::filesystem::path mappings_path(REXCVAR_GET(hid_mappings_file));
-@@ -118,6 +138,10 @@ void SDLInputDriver::OnClosing(rex::ui::UIEvent&) {
+@@ -118,6 +146,10 @@ void SDLInputDriver::OnClosing(rex::ui::UIEvent&) {
        attached_window_->app_context().CallInUIThreadSynchronous(
            [this]() { attached_window_->app_context().ExecutePendingFunctionsFromUIThread(); });
      }
@@ -7293,7 +7433,7 @@ index bdef585..e0c52c3 100644
      for (size_t i = 0; i < controllers_.size(); i++) {
        if (controllers_.at(i).sdl) {
          SDL_CloseGamepad(controllers_.at(i).sdl);
-@@ -156,10 +180,8 @@ X_RESULT SDLInputDriver::GetCapabilities(uint32_t user_index, uint32_t flags,
+@@ -156,10 +188,8 @@ X_RESULT SDLInputDriver::GetCapabilities(uint32_t user_index, uint32_t flags,
      return X_ERROR_DEVICE_NOT_CONNECTED;
    }
  
@@ -7306,7 +7446,7 @@ index bdef585..e0c52c3 100644
    std::memcpy(out_caps, &controller->caps, sizeof(*out_caps));
  
    return X_ERROR_SUCCESS;
-@@ -217,12 +239,24 @@ X_RESULT SDLInputDriver::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibrat
+@@ -217,12 +247,24 @@ X_RESULT SDLInputDriver::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibrat
    }
  
  #if SDL_VERSION_ATLEAST(2, 0, 9)
@@ -7337,7 +7477,7 @@ index bdef585..e0c52c3 100644
  #else
    return X_ERROR_SUCCESS;
  #endif
-@@ -433,6 +467,14 @@ void SDLInputDriver::ProcessEventLocked(const SDL_Event& event) {
+@@ -433,6 +475,14 @@ void SDLInputDriver::ProcessEventLocked(const SDL_Event& event) {
    }
  }
  
@@ -7352,7 +7492,7 @@ index bdef585..e0c52c3 100644
  void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
    // Open the controller.
    const auto controller = SDL_OpenGamepad(event.cdevice.which);
-@@ -473,9 +515,11 @@ void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
+@@ -473,9 +523,11 @@ void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
    if (user_id >= 0) {
      auto& state = controllers_.at(user_id);
      state = {controller, {}};
@@ -7364,7 +7504,7 @@ index bdef585..e0c52c3 100644
  
      REXLOG_INFO("SDL OnControllerDeviceAdded: Added at index {}.", user_id);
    } else {
-@@ -492,6 +536,7 @@ void SDLInputDriver::OnControllerDeviceRemovedLocked(const SDL_Event& event) {
+@@ -492,6 +544,7 @@ void SDLInputDriver::OnControllerDeviceRemovedLocked(const SDL_Event& event) {
      SDL_CloseGamepad(controllers_.at(*idx).sdl);
      controllers_.at(*idx) = {};
      keystroke_states_.at(*idx) = {};
@@ -7372,7 +7512,7 @@ index bdef585..e0c52c3 100644
      REXLOG_INFO("SDL OnControllerDeviceRemoved: Removed at player index {}.", *idx);
    } else {
      // Can happen in case all slots where full previously.
-@@ -592,16 +637,10 @@ void SDLInputDriver::OnControllerDeviceButtonChangedLocked(const SDL_Event& even
+@@ -592,16 +645,10 @@ void SDLInputDriver::OnControllerDeviceButtonChangedLocked(const SDL_Event& even
  
  std::optional<size_t> SDLInputDriver::GetControllerIndexFromInstanceID(SDL_JoystickID instance_id) {
    // Loop through our controllers and try to match the given ID.
@@ -7392,7 +7532,7 @@ index bdef585..e0c52c3 100644
        return i;
      }
    }
-@@ -674,6 +713,7 @@ void SDLInputDriver::QueueControllerUpdate() {
+@@ -674,6 +721,7 @@ void SDLInputDriver::QueueControllerUpdate() {
    sdl_pumpevents_queued_.compare_exchange_strong(is_queued, true);
    if (!is_queued) {
      attached_window_->app_context().CallInUIThread([this]() {
@@ -8935,7 +9075,7 @@ index 0f6aa34..751e9df 100644
  REX_EXPORT_STUB(__imp__NetDll_XmlDownloadGetReceivedDataSize);
 diff --git a/src/kernel/xam/xam_netplay.cpp b/src/kernel/xam/xam_netplay.cpp
 new file mode 100644
-index 0000000..1893f23
+index 0000000..3d09612
 --- /dev/null
 +++ b/src/kernel/xam/xam_netplay.cpp
 @@ -0,0 +1,2061 @@
@@ -9420,7 +9560,7 @@ index 0000000..1893f23
 +    // and start over, rather than leaving two of them on one socket.
 +    r.stop = true;
 +    std::this_thread::sleep_for(std::chrono::milliseconds(60));
-+    closesocket(r.socket);
++    CloseSocket(r.socket);
 +    r.socket = kNoSocket;
 +    r.stop = false;
 +  }
@@ -11782,7 +11922,7 @@ index ca7f4e8..a90f9ec 100644
  }
  
 diff --git a/src/system/xsocket.cpp b/src/system/xsocket.cpp
-index 0b44e06..6731898 100644
+index 0b44e06..d0c99bf 100644
 --- a/src/system/xsocket.cpp
 +++ b/src/system/xsocket.cpp
 @@ -9,6 +9,8 @@
@@ -11803,8 +11943,13 @@ index 0b44e06..6731898 100644
  
  // Standard socket types used by Xbox API emulation
  #if REX_PLATFORM_WIN32
-@@ -31,6 +35,457 @@
+@@ -28,9 +32,462 @@
+ #include <arpa/inet.h>
+ #include <netinet/in.h>
+ #include <netinet/ip.h>
++#include <sys/ioctl.h>
  #include <sys/socket.h>
++#include <unistd.h>
  #endif
  
 +#include <rex/kernel/xam/netplay.h>
@@ -12261,7 +12406,7 @@ index 0b44e06..6731898 100644
  namespace rex::system {
  
  XSocket::XSocket(KernelState* kernel_state) : XObject(kernel_state, kObjectType) {}
-@@ -61,7 +516,23 @@ X_STATUS XSocket::Initialize(AddressFamily af, Type type, Protocol proto) {
+@@ -61,7 +518,23 @@ X_STATUS XSocket::Initialize(AddressFamily af, Type type, Protocol proto) {
  }
  
  X_STATUS XSocket::Close() {
@@ -12285,7 +12430,7 @@ index 0b44e06..6731898 100644
    if (ret != 0) {
      return X_STATUS_UNSUCCESSFUL;
    }
-@@ -91,6 +562,22 @@ X_STATUS XSocket::SetOption(uint32_t level, uint32_t optname, void* optval_ptr,
+@@ -91,6 +564,22 @@ X_STATUS XSocket::SetOption(uint32_t level, uint32_t optname, void* optval_ptr,
  }
  
  X_STATUS XSocket::IOControl(uint32_t cmd, uint8_t* arg_ptr) {
@@ -12308,7 +12453,7 @@ index 0b44e06..6731898 100644
    int ret = rex::net::socket_ioctl(native_handle_, cmd, arg_ptr);
    if (ret < 0) {
      // TODO: Get last error
-@@ -101,6 +588,11 @@ X_STATUS XSocket::IOControl(uint32_t cmd, uint8_t* arg_ptr) {
+@@ -101,6 +590,11 @@ X_STATUS XSocket::IOControl(uint32_t cmd, uint8_t* arg_ptr) {
  }
  
  X_STATUS XSocket::Connect(N_XSOCKADDR* name, int name_len) {
@@ -12320,7 +12465,7 @@ index 0b44e06..6731898 100644
    int ret = connect(native_handle_, (sockaddr*)name, name_len);
    if (ret < 0) {
      return X_STATUS_UNSUCCESSFUL;
-@@ -109,9 +601,151 @@ X_STATUS XSocket::Connect(N_XSOCKADDR* name, int name_len) {
+@@ -109,9 +603,160 @@ X_STATUS XSocket::Connect(N_XSOCKADDR* name, int name_len) {
    return X_STATUS_SUCCESS;
  }
  
@@ -12376,12 +12521,21 @@ index 0b44e06..6731898 100644
 +    setsockopt(replacement, 0xFFFF, 0x0020, reinterpret_cast<const char*>(&on), sizeof(on));
 +  }
 +  if (nonblocking_) {
++#if REX_PLATFORM_WIN32
 +    u_long value = 1;
 +    ioctlsocket(replacement, FIONBIO, &value);
++#else
++    int value = 1;
++    ioctl(int(replacement), FIONBIO, &value);
++#endif
 +  }
 +  // The old socket still holds this port, so it has to go first - two UDP
 +  // sockets cannot bind the same address and port.
++#if REX_PLATFORM_WIN32
 +  closesocket(native_handle_);
++#else
++  close(int(native_handle_));
++#endif
 +  native_handle_ = replacement;
 +  N_XSOCKADDR_IN name = {};
 +  name.sin_family = AF_INET;
@@ -12472,7 +12626,7 @@ index 0b44e06..6731898 100644
      return X_STATUS_UNSUCCESSFUL;
    }
  
-@@ -122,6 +756,7 @@ X_STATUS XSocket::Bind(N_XSOCKADDR_IN* name, int name_len) {
+@@ -122,6 +767,7 @@ X_STATUS XSocket::Bind(N_XSOCKADDR_IN* name, int name_len) {
  }
  
  X_STATUS XSocket::Listen(int backlog) {
@@ -12480,7 +12634,7 @@ index 0b44e06..6731898 100644
    int ret = listen(native_handle_, backlog);
    if (ret < 0) {
      return X_STATUS_UNSUCCESSFUL;
-@@ -163,6 +798,7 @@ int XSocket::Recv(uint8_t* buf, uint32_t buf_len, uint32_t flags) {
+@@ -163,6 +809,7 @@ int XSocket::Recv(uint8_t* buf, uint32_t buf_len, uint32_t flags) {
  
  int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_IN* from,
                        uint32_t* from_len) {
@@ -12488,7 +12642,7 @@ index 0b44e06..6731898 100644
    // Pop from secure packets first
    // TODO(DrChat): Enable when I commit XNet
    /*
-@@ -186,14 +822,138 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADD
+@@ -186,14 +833,138 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADD
    }
    */
  
@@ -12628,7 +12782,7 @@ index 0b44e06..6731898 100644
      std::memset(from->x_sin_zero, 0, sizeof(from->x_sin_zero));
    }
  
-@@ -204,12 +964,186 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADD
+@@ -204,12 +975,186 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADD
    return ret;
  }
  
@@ -12755,8 +12909,8 @@ index 0b44e06..6731898 100644
 +      }
 +    }
 +  }).detach();
-+}
-+
+ }
+ 
 +// Returns true when the packet has been taken over by the test link.
 +bool SimHoldPacket(uintptr_t handle, const sockaddr_in& to, const uint8_t* data, uint32_t len) {
 +  const int latency = int(REXCVAR_GET(net_sim_latency));
@@ -12806,8 +12960,8 @@ index 0b44e06..6731898 100644
 +                     [](const SimPacket& a, const SimPacket& b) { return a.due < b.due; });
 +  }
 +  return true;
- }
- 
++}
++
 +}  // namespace
 +
  int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_IN* to,
@@ -12816,7 +12970,7 @@ index 0b44e06..6731898 100644
    // Send 2 copies of the packet: One to XNet (for network security) and an
    // unencrypted copy for other Xenia hosts.
    // TODO(DrChat): Enable when I commit XNet.
-@@ -221,15 +1155,120 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_
+@@ -221,15 +1166,120 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_
    }
    */
  
@@ -12849,8 +13003,10 @@ index 0b44e06..6731898 100644
      nto.sin_family = to->sin_family;
 -    nto.sin_port = to->sin_port;
 +    nto.sin_port = htons(uint16_t(to->sin_port));
-+  }
-+
+   }
+ 
+-  return sendto(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,
+-                to ? (sockaddr*)&nto : nullptr, to_len);
 +  int sent;
 +  const auto send_began = std::chrono::steady_clock::now();
 +  std::vector<uint8_t> tagged;
@@ -12882,7 +13038,7 @@ index 0b44e06..6731898 100644
 +  }
 +  if (to && sent >= 0 && NetStatsOn() && rex::kernel::xam::netplay::Enabled()) {
 +    NoteNetFlow(true, "send", nto.sin_addr.s_addr, ntohs(nto.sin_port), buf_len);
-   }
++  }
 +  if (to && sent > 0 && rex::kernel::xam::netplay::Enabled()) {
 +    LogOnePacket("out", nto.sin_addr.s_addr, ntohs(nto.sin_port), buf, buf_len);
 +  }
@@ -12913,9 +13069,7 @@ index 0b44e06..6731898 100644
 +  }
 +  return sent;
 +}
- 
--  return sendto(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,
--                to ? (sockaddr*)&nto : nullptr, to_len);
++
 +// Gives the socket a port on the relay's virtual LAN (a free one if the title
 +// never bound it) and has the relay thread queue that port's packets here.
 +void XSocket::RelayEnsurePort() {
@@ -13732,6 +13886,39 @@ index 7360ed9..42ae7f5 100644
      return PaintMode::kUIThreadOnRequest;
    }
    if (!ui_drawers_.empty()) {
+diff --git a/src/ui/renderdoc_api.cpp b/src/ui/renderdoc_api.cpp
+index ce81e1b..7ca477f 100644
+--- a/src/ui/renderdoc_api.cpp
++++ b/src/ui/renderdoc_api.cpp
+@@ -12,6 +12,10 @@
+ #include <rex/logging.h>
+ #include <rex/ui/renderdoc_api.h>
+ 
++#if REX_PLATFORM_LINUX
++#include <dlfcn.h>
++#endif
++
+ namespace rex {
+ namespace ui {
+ 
+@@ -23,6 +27,17 @@ std::unique_ptr<RenderDocAPI> RenderDocAPI::CreateIfConnected() {
+   // Try to load the RenderDoc library. If RenderDoc is attached, the library
+   // should already be loaded into the process and this will increment the
+   // reference count. If not attached, the load will fail and we return nullptr.
++#if REX_PLATFORM_LINUX
++  // Only when RenderDoc already injected it: SteamOS and many distros install
++  // librenderdoc.so system-wide, and loading it ourselves switches RenderDoc's
++  // Vulkan capture hooks on for the whole run (GoldenEye on a Steam Deck: 40 fps
++  // instead of 60).
++  if (void* injected = dlopen(platform::lib_names::kRenderDoc, RTLD_NOW | RTLD_NOLOAD)) {
++    dlclose(injected);
++  } else {
++    return nullptr;
++  }
++#endif
+   if (!renderdoc_api->library_.Load(platform::lib_names::kRenderDoc)) {
+     return nullptr;
+   }
 diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
 index 25976b4..caba3e6 100644
 --- a/src/ui/rex_app.cpp
@@ -13990,10 +14177,10 @@ index 25976b4..caba3e6 100644
  
  }  // namespace rex
 diff --git a/src/ui/vulkan/vulkan_device.cpp b/src/ui/vulkan/vulkan_device.cpp
-index fc31478..632457d 100644
+index fc31478..794e59b 100644
 --- a/src/ui/vulkan/vulkan_device.cpp
 +++ b/src/ui/vulkan/vulkan_device.cpp
-@@ -200,6 +200,12 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+@@ -200,6 +200,16 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
      // #2.
      XE_UI_VULKAN_STRUCT_EXTENSION(KHR_swapchain)
    }
@@ -14002,6 +14189,10 @@ index fc31478..632457d 100644
 +  // title's own renderer drawing for the presenter-only graphics system).
 +  XE_UI_VULKAN_STRUCT_PROMOTED_EXTENSION(KHR_external_memory, 1, 1)
 +  XE_UI_VULKAN_STRUCT_EXTENSION(KHR_external_memory_win32)
++#elif REX_PLATFORM_LINUX
++  // The same on Linux, shared as a file descriptor.
++  XE_UI_VULKAN_STRUCT_PROMOTED_EXTENSION(KHR_external_memory, 1, 1)
++  XE_UI_VULKAN_STRUCT_EXTENSION(KHR_external_memory_fd)
 +#endif
  
    bool ext_1_2_KHR_sampler_mirror_clamp_to_edge = false;

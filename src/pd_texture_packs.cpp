@@ -1,9 +1,14 @@
 // Texture packs: see pd_texture_packs.h.
 #include "pd_texture_packs.h"
 
+#if defined(_WIN32)
 #include <windows.h>
 #include <objbase.h>
 #include <wincodec.h>
+#else
+#include "pd_image_posix.h"
+#include "pd_platform_posix.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -74,6 +79,7 @@ bool SameIndex(const std::shared_ptr<const Index>& a, const std::shared_ptr<cons
   return a->name == b->name && a->version == b->version;
 }
 
+#if defined(_WIN32)
 std::string Utf8(const std::wstring& w) {
   if (w.empty()) return {};
   const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr);
@@ -89,6 +95,10 @@ std::wstring Wide(const std::string& s) {
   if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), &w[0], n);
   return w;
 }
+#else
+std::string Utf8(const std::wstring& w) { return pd_posix::Utf8(w); }
+std::wstring Wide(const std::string& s) { return pd_posix::Wide(s); }
+#endif
 
 // How many of the pack's pictures each look draws (Index::n64_base). The N64 look
 // draws the N64 texture numbers and the N64 models' own (the remastered models, with
@@ -807,6 +817,16 @@ bool JpegSize(const std::vector<uint8_t>& b, uint32_t& w, uint32_t& h) {
   return false;
 }
 
+#if !defined(_WIN32)
+// Linux: stb_image (pd_image_posix.cpp) in place of WIC.
+bool DecodeWic(const std::vector<uint8_t>& bytes, std::vector<uint8_t>& rgba, uint32_t& w, uint32_t& h) {
+  if (!pd::image::DecodeRgba(bytes, rgba, w, h, 4096)) {
+    rgba.clear();
+    return false;
+  }
+  return true;
+}
+#else
 // Any picture Windows can read (used for JPEG) as RGBA8, through WIC.
 bool DecodeWic(const std::vector<uint8_t>& bytes, std::vector<uint8_t>& rgba, uint32_t& w, uint32_t& h) {
   // WIC wants COM on this thread (the texture worker).
@@ -843,6 +863,7 @@ bool DecodeWic(const std::vector<uint8_t>& bytes, std::vector<uint8_t>& rgba, ui
   h = uh;
   return true;
 }
+#endif
 
 void FlipRows(std::vector<uint8_t>& rgba, uint32_t w, uint32_t h) {
   const size_t row = size_t(w) * 4;
@@ -1079,6 +1100,13 @@ bool ClaimDump(int id, int kind) {
   return g_dumped.insert({id, kind}).second;
 }
 
+#if !defined(_WIN32)
+bool WritePng(const fs::path& path, const uint8_t* rgba, uint32_t w, uint32_t h) {
+  std::error_code ec;
+  fs::create_directories(path.parent_path(), ec);
+  return pd::image::WritePng(path, rgba, w, h, size_t(w) * 4, false);
+}
+#else
 bool WritePng(const fs::path& path, const uint8_t* rgba, uint32_t w, uint32_t h) {
   // WIC wants COM on this thread (the texture worker).
   thread_local const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
@@ -1121,5 +1149,6 @@ bool WritePng(const fs::path& path, const uint8_t* rgba, uint32_t w, uint32_t h)
   if (!ok) fs::remove(tmp, ec);
   return ok;
 }
+#endif
 
 }  // namespace pd::texpack

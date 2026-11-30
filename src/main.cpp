@@ -9,7 +9,17 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/thread_state.h>
 
+#if defined(_WIN32)
 #include <dbghelp.h>
+#else
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <signal.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include <rex/memory/utils.h>
+#endif
 
 #include <algorithm>
 #include <csignal>
@@ -378,6 +388,9 @@ REXCVAR_DEFINE_BOOL(pd_sleep_in_waits, true, "PerfectDark",
                     "sleep in 0.5 ms steps instead of spinning a CPU core each");
 
 namespace {
+#if !defined(_WIN32)
+void SleepHalfMillisecond() { std::this_thread::sleep_for(std::chrono::microseconds(500)); }
+#else
 void SleepHalfMillisecond() {
   struct Timer {
     HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr,
@@ -396,6 +409,7 @@ void SleepHalfMillisecond() {
     SwitchToThread();
   }
 }
+#endif
 }  // namespace
 
 // Crash report. A crash in the PC side of the game used to leave the log
@@ -404,6 +418,7 @@ void SleepHalfMillisecond() {
 // a small dump (stacks and modules, no game memory) beside the logs, for a
 // player to send in with the log. abort() (the runtime's own fatal errors, an
 // uncaught C++ exception) gets a line too. The newest five dumps are kept.
+#if defined(_WIN32)
 namespace {
 std::wstring CrashLogsFolder() {
   wchar_t exe[MAX_PATH];
@@ -508,6 +523,93 @@ void PdInstallCrashReport() {
   SetUnhandledExceptionFilter(PdCrashFilter);
   std::signal(SIGABRT, PdAbortHandler);
 }
+#else
+// Linux: the same [crash] lines, from a signal handler installed before the SDK's own (OnPreSetup),
+// which passes on the faults none of its handlers take (guest MMIO and the like are theirs). No
+// dump file: the system's core dump handling (systemd-coredump) has the process if it is on.
+namespace {
+void PdCrashSignal(int signal_number, siginfo_t* info, void*) {
+  static std::atomic<bool> once{false};
+  if (once.exchange(true)) return;
+  const uintptr_t address = info ? uintptr_t(info->si_addr) : 0;
+  void* frames[24];
+  const int depth = backtrace(frames, 24);
+  // frames[0] is this handler, [1] the signal trampoline; the faulting code follows.
+  const uintptr_t pc = depth > 2 ? uintptr_t(frames[2]) : 0;
+  Dl_info where{};
+  const bool known = pc && dladdr(reinterpret_cast<void*>(pc), &where) && where.dli_fname;
+  std::string module = known ? where.dli_fname : "?";
+  module = module.substr(module.find_last_of('/') + 1);
+  REXLOG_CRITICAL("[crash] signal {} ({}) at {}+0x{:X} (thread {}), address 0x{:X}", signal_number,
+                  strsignal(signal_number), module, known ? pc - uintptr_t(where.dli_fbase) : pc,
+                  long(syscall(SYS_gettid)), address);
+  std::string stack;
+  for (int i = 2; i < depth; ++i) {
+    Dl_info d{};
+    if (dladdr(frames[i], &d) && d.dli_fname) {
+      std::string m = d.dli_fname;
+      stack += fmt::format(" {}+0x{:X}", m.substr(m.find_last_of('/') + 1),
+                           uintptr_t(frames[i]) - uintptr_t(d.dli_fbase));
+    } else {
+      stack += fmt::format(" 0x{:X}", uintptr_t(frames[i]));
+    }
+  }
+  REXLOG_CRITICAL("[crash] host stack:{}", stack);
+  // A guest thread: its registers and return addresses, as on Windows.
+  if (rex::runtime::ThreadState* ts = rex::runtime::ThreadState::Get(); ts && ts->context()) {
+    const PPCContext& c = *ts->context();
+    uint8_t* mem = rex::system::kernel_state() && rex::system::kernel_state()->memory()
+                       ? rex::system::kernel_state()->memory()->virtual_membase()
+                       : nullptr;
+    const auto load = [mem](uint32_t address, uint32_t& value) {
+      size_t length = 4;
+      rex::memory::PageAccess access = rex::memory::PageAccess::kNoAccess;
+      if (!mem || !address || !rex::memory::QueryProtect(mem + address, length, access) ||
+          access == rex::memory::PageAccess::kNoAccess)
+        return false;
+      std::memcpy(&value, mem + address, 4);
+      value = __builtin_bswap32(value);
+      return true;
+    };
+    std::string callers;
+    uint32_t frame = c.r1.u32, back = 0, lr = 0;
+    for (int i = 0; i < 8 && load(frame, back) && back > frame; ++i, frame = back) {
+      if (load(back - 8, lr)) callers += fmt::format(" {:08X}", lr);
+    }
+    REXLOG_CRITICAL("[crash] guest lr {:08X} ctr {:08X} r1 {:08X} r3 {:08X} r4 {:08X} r5 {:08X} r11 {:08X} r30 {:08X} "
+                    "r31 {:08X}; callers{}",
+                    uint32_t(c.lr), c.ctr.u32, c.r1.u32, c.r3.u32, c.r4.u32, c.r5.u32, c.r11.u32, c.r30.u32, c.r31.u32,
+                    callers);
+  }
+  rex::FlushLogging();
+}
+
+void PdAbortHandler(int) {
+  REXLOG_CRITICAL("[crash] the game stopped itself (abort); the lines above say why");
+  rex::FlushLogging();
+}
+}  // namespace
+
+void PdInstallCrashReport() {
+  struct sigaction action;
+  std::memset(&action, 0, sizeof(action));
+  action.sa_sigaction = PdCrashSignal;
+  action.sa_flags = SA_SIGINFO;
+  for (const int s : {SIGSEGV, SIGILL, SIGBUS, SIGFPE}) {
+    struct sigaction before;
+    if (sigaction(s, nullptr, &before) == 0 && !(before.sa_flags & SA_SIGINFO) && before.sa_handler == SIG_DFL)
+      sigaction(s, &action, nullptr);  // (never over a handler that is already there: the SDK's)
+  }
+  std::signal(SIGABRT, PdAbortHandler);
+}
+
+namespace {
+// Installed before main (a static constructor), so it is in place before the SDK's own fault
+// handler, which then passes it the faults none of its handlers take. (From OnPreSetup it came
+// too late: the SDK's was already there and this one was left out.)
+__attribute__((constructor)) void PdInstallCrashReportEarly() { PdInstallCrashReport(); }
+}  // namespace
+#endif
 
 // Hybrid CPUs (HANDOVER 4ba). Intel 12th gen and later mix fast performance cores
 // with slow efficiency cores, and Windows 10 does not tell them apart: the game's
@@ -520,6 +622,10 @@ REXCVAR_DEFINE_BOOL(prefer_performance_cores, true, "PerfectDark",
                     "performance cores");
 
 void PdPreferPerformanceCores() {
+#if !defined(_WIN32)
+  // (Linux schedules hybrid CPUs' cores by itself: nothing to do.)
+}
+#else
   ULONG size = 0;
   GetSystemCpuSetInformation(nullptr, 0, &size, GetCurrentProcess(), 0);
   std::vector<uint8_t> buffer(size);
@@ -566,6 +672,7 @@ void PdPreferPerformanceCores() {
                 GetLastError());
   }
 }
+#endif
 
 namespace {
 // The game thread's time in the GPU-completion poll, for its frame split in the
@@ -631,13 +738,73 @@ REXCVAR_DEFINE_BOOL(pd_smooth_game_clock, true, "PerfectDark",
                     "Keep the game's frame clock from running fast when a frame starts a "
                     "little early (removes a double step about once a second)");
 
+int PdHighFpsRate();
 bool PdSmoothGameClock() {
-  return REXCVAR_GET(pd_smooth_game_clock);
+  // pd_high_fps needs the smoothed step: its floor is the one that changes.
+  return REXCVAR_GET(pd_smooth_game_clock) || PdHighFpsRate() != 0;
+}
+
+// High frame rate (experimental, pd-fps-wt FPS-NOTES.md). The engine steps the game in
+// 240ths of a second (g_Vars lvupdate240; the N64 ran at 4-16 of them a frame, the
+// XBLA at a fixed 4), so it can step 2 a frame (120 fps) or 1 (240 fps). Three
+// things held it to 60: the guest vblank (each Plume Swap waits for one), the floor
+// of one 60 Hz frame in osGetCount below, and the frame timer's wait for a whole
+// 60 Hz frame (mininc60, PdHookNetFrameWait). With pd_high_fps set the vblank runs
+// at that rate (the SDK's guest_vblank_multiplier), the floor is one frame of that
+// rate, and the frame timer goes on with diffframe60 = 0 when less than half a
+// 60 Hz frame has passed (its 60 Hz counters then step on every second or fourth
+// frame, on average exactly as before). Never in a network session: the match
+// clock and the lockstep input are per 60 Hz frame and every PC must agree.
+REXCVAR_DEFINE_INT32(pd_high_fps, 0, "PerfectDark",
+                     "Experimental: frames a second for the game itself, 120, 180 or 240 (it "
+                     "steps in 240ths of a second); 0 = the normal 60. Not in network play.")
+    .range(0, 240);
+
+namespace {
+std::atomic<int> g_high_fps_rate{0};  // the rate in use now (0 = 60)
+bool first_high_fps_frame = true;      // (game thread only)
+}  // namespace
+
+int PdHighFpsRate() { return g_high_fps_rate.load(std::memory_order_relaxed); }
+
+// Every frame (from PdNoteGameFrame): the rate wanted now, and the guest vblank to match.
+void PdHighFpsFrame(uint8_t* base) {
+  namespace netplay = rex::kernel::xam::netplay;
+  int want = REXCVAR_GET(pd_high_fps);
+  if (want != 120 && want != 180 && want != 240) want = 0;
+  // (Only asked with a rate set: the session checks take netplay's lock, twice a frame otherwise.)
+  const bool network = want != 0 && (base[0x82648BF8 + 0x731] != 0 || netplay::IsHostingSession() ||
+                                     netplay::IsJoinedSession());
+  if (network) want = 0;
+  const int had = g_high_fps_rate.exchange(want, std::memory_order_relaxed);
+  if (had == want && !first_high_fps_frame) return;
+  // Also on the first frame: a multiplier saved in perfect_dark.toml by an earlier run
+  // would otherwise run the 60 Hz game on a faster vblank (each frame a full step).
+  {
+    first_high_fps_frame = false;
+    rex::cvar::SetFlagByName("guest_vblank_multiplier", std::to_string(want ? want / 60 : 1));
+    REXLOG_INFO("[fps] game frame rate {} ({})", want ? want : 60,
+                network ? "network session: 60" : want ? "pd_high_fps" : "normal");
+  }
+}
+
+// The sound system's pool of parameter updates (512 at the audio init, at start-up):
+// at a higher frame rate the game posts more of them between two audio frames, and at
+// 240 fps it ran dry (the pop traps and the game hangs). Sized for the rate set at
+// start-up, times two for headroom; 32 bytes each from the guest heap.
+uint32_t PdAudioUpdatePool(uint32_t count) {
+  const int rate = REXCVAR_GET(pd_high_fps);
+  if (rate != 120 && rate != 180 && rate != 240) return count;
+  const uint32_t bigger = count * uint32_t(rate / 60) * 2;
+  REXLOG_INFO("[fps] sound update pool {} -> {} (pd_high_fps {})", count, bigger, rate);
+  return bigger;
 }
 
 uint32_t PdOsCountStep(uint32_t real_step) {
-  constexpr int64_t kFrame = 781250;      // one 60 Hz frame of the N64 count
-  constexpr int64_t kMaxStep = 3125000;   // the game's own cap: four frames
+  const int rate = PdHighFpsRate();
+  // one frame of the N64 count (46.875 MHz): 781250 at 60 Hz
+  const int64_t kFrame = rate ? 46875000 / rate : 781250;
+  constexpr int64_t kMaxStep = 3125000;   // the game's own cap: four 60 Hz frames
   static int64_t debt = 0;                // counted ahead of real time
   int64_t step = int64_t(real_step) - debt;
   if (step < kFrame) {
@@ -914,7 +1081,155 @@ void PdMpMusicFrame(uint8_t* base) {
 // twice or more is a double step: the game jumps ahead on screen, which is what
 // the 4aj clock fault looked like. Every 10 s one line also gives game time
 // against real time (100% = the game runs at its own speed).
+// ---- Frame script (pd-fps-wt FPS-NOTES.md: the same-state checks) --------------------------
+// Test pipe verbs farm / fin / fpeek: inputs and state snapshots at exact game frames, counted from
+// the first frame the player has control after `farm`, run here at each frame's start on the game
+// thread. Two runs with the same seed and script then see the same inputs on the same frames, so
+// their snapshots can be compared exactly (frame smoothing Off / 2x / 4x).
+namespace {
+struct FsInput { int64_t at, frames; int16_t lx, ly, rx, ry; uint16_t buttons; };
+struct FsPeek { int64_t at; std::string tag; };
+struct FrameScript {
+  std::mutex m;
+  bool armed = false;
+  int64_t mark = -1;
+  bool next_stage = false;   // farm next: the mark is the first frame of the next stage
+  uint32_t armed_stage = 0;
+  bool reseeded = false;
+  std::vector<FsInput> in;
+  std::vector<FsPeek> peeks;
+} g_fs;
+std::atomic<bool> g_fs_on{false};
+
+uint32_t Be32(const uint8_t* base, uint32_t a) { return _byteswap_ulong(*reinterpret_cast<const uint32_t*>(base + a)); }
+float BeF(const uint8_t* base, uint32_t a) {
+  const uint32_t v = Be32(base, a);
+  float f;
+  std::memcpy(&f, &v, 4);
+  return f;
+}
+bool GuestPtr(uint32_t p) { return p >= 0x40000000 && p < 0xA0000000; }
+
+void FrameScriptSnapshot(uint8_t* base, const std::string& tag, int64_t rel) {
+  constexpr uint32_t kG = 0x82648BF8;
+  const uint32_t player = Be32(base, kG + 0x64);
+  std::string s = fmt::format("[fstate] {} rel {} lvframe240 {} lvframe60 {} rng {:08X}{:08X} {:08X}{:08X}", tag, rel,
+                              int32_t(Be32(base, kG + 0x30)), int32_t(Be32(base, kG + 0x08)), Be32(base, 0x825F4050),
+                              Be32(base, 0x825F4054), Be32(base, 0x825F4058), Be32(base, 0x825F405C));
+  uint64_t props_hash = 1469598103934665603ull;
+  uint32_t props = 0;
+  if (GuestPtr(player)) {
+    const uint32_t prop = Be32(base, player + 0xBC);
+    if (GuestPtr(prop))
+      s += fmt::format(" pos {:.4f} {:.4f} {:.4f}", BeF(base, prop + 8), BeF(base, prop + 12), BeF(base, prop + 16));
+    s += fmt::format(" theta {:.4f} verta {:.4f} health {:08X} {:08X}", BeF(base, player + 0x14C), BeF(base, player + 0x15C),
+                     Be32(base, player + 0xDC), Be32(base, player + 0xE4));
+    // Every active prop (guards, objects, doors, the player): its type and place, hashed. g_Vars'
+    // activeprops list (the N64's +0x33C; the XBLA's g_Vars is laid out differently there): found once
+    // as the first word of g_Vars from +0x300 whose prop list (next at +0x20) reaches the player's prop.
+    static int list_off = -1;
+    auto reaches = [&](uint32_t head) {
+      int n = 0;
+      for (uint32_t q = head; GuestPtr(q) && n < 4000; q = Be32(base, q + 0x20), ++n)
+        if (q == prop) return true;
+      return false;
+    };
+    if (list_off < 0 && GuestPtr(prop))
+      for (int off = 0x300; off < 0x1000 && list_off < 0; off += 4)
+        if (GuestPtr(Be32(base, kG + off)) && reaches(Be32(base, kG + off))) {
+          list_off = off;
+          REXLOG_INFO("[fstate] active prop list at g_Vars+0x{:X}", off);
+        }
+    uint32_t p = list_off >= 0 ? Be32(base, kG + list_off) : 0;
+    bool has_player = false;
+    for (int guard = 0; GuestPtr(p) && guard < 4000; ++guard, p = Be32(base, p + 0x20)) {
+      if (p == prop) has_player = true;
+      const uint8_t* b = base + p;
+      for (int i = 0; i < 13; ++i) props_hash = (props_hash ^ b[i == 0 ? 0 : 7 + i]) * 1099511628211ull;  // type, pos
+      ++props;
+    }
+    if (!has_player) { props = 0; props_hash = 0; }
+  }
+  s += fmt::format(" props {} hash {:016X}", props, props_hash);
+  REXLOG_INFO("{}", s);
+}
+
+void FrameScriptFrame(uint8_t* base) {
+  if (!g_fs_on.load(std::memory_order_relaxed)) return;
+  std::lock_guard<std::mutex> lock(g_fs.m);
+  const int64_t frame = int32_t(Be32(base, 0x82648BF8 + 0x0C));  // lvframenum
+  // The player has control and no cutscene is playing (the intro skipped): the mark. The random
+  // seeds are set again there (pd_test_rng_seed), as the intro draws a number of them that
+  // depends on when it was skipped.
+  const bool control = base[0x82656740] != 0 && Be32(base, 0x82648BF8 + 1788) == 0;
+  if (g_fs.armed && g_fs.mark < 0 && g_fs.next_stage && Be32(base, 0x826492E0) != g_fs.armed_stage) {
+    g_fs.mark = frame;  // (the stage's first frame: an intro skipped by the script lands on the same frame)
+    g_fs.armed = false;
+    REXLOG_INFO("[fstate] mark at stage {}'s game frame {}", Be32(base, 0x826492E0), frame);
+  }
+  if (g_fs.mark >= 0 && !g_fs.reseeded && control) {  // the random seeds again once the player has control
+    g_fs.reseeded = true;
+    const int seed = std::atoi(rex::cvar::GetFlagByName("pd_test_rng_seed").c_str());
+    if (seed) {
+      const uint64_t be = _byteswap_uint64(uint64_t(uint32_t(seed)) + 1);
+      std::memcpy(base + 0x825F4050u, &be, 8);
+      std::memcpy(base + 0x825F4058u, &be, 8);
+    }
+    REXLOG_INFO("[fstate] control at frame {} of the script{}", frame - g_fs.mark, seed ? ", random seeds reset" : "");
+  }
+  if (g_fs.armed && g_fs.mark < 0 && !g_fs.next_stage && control) {
+    g_fs.mark = frame;
+    g_fs.armed = false;
+    g_fs.reseeded = true;
+    const int seed = std::atoi(rex::cvar::GetFlagByName("pd_test_rng_seed").c_str());
+    if (seed) {
+      const uint64_t be = _byteswap_uint64(uint64_t(uint32_t(seed)) + 1);
+      std::memcpy(base + 0x825F4050u, &be, 8);
+      std::memcpy(base + 0x825F4058u, &be, 8);
+    }
+    REXLOG_INFO("[fstate] mark at game frame {}{}", frame, seed ? ", random seeds reset" : "");
+  }
+  if (g_fs.mark < 0) return;
+  const int64_t rel = frame - g_fs.mark;
+  const FsInput* cur = nullptr;
+  for (const FsInput& in : g_fs.in)
+    if (rel >= in.at && rel < in.at + in.frames) cur = &in;
+  if (cur) pd::TestInputDriver::SetFrameInput(true, cur->lx, cur->ly, cur->rx, cur->ry, cur->buttons);
+  else pd::TestInputDriver::SetFrameInput(true);  // (nothing held: centred sticks, no buttons)
+  for (const FsPeek& p : g_fs.peeks)
+    if (p.at == rel) FrameScriptSnapshot(base, p.tag, rel);
+}
+}  // namespace
+
+void PdFrameScriptArm(bool next_stage, uint32_t stage_now) {
+  std::lock_guard<std::mutex> lock(g_fs.m);
+  g_fs.armed = true;
+  g_fs.next_stage = next_stage;
+  g_fs.armed_stage = stage_now;
+  g_fs.reseeded = false;
+  g_fs.mark = -1;
+  g_fs.in.clear();
+  g_fs.peeks.clear();
+  g_fs_on = true;
+}
+void PdFrameScriptInput(int64_t at, int64_t frames, int16_t lx, int16_t ly, int16_t rx, int16_t ry, uint16_t buttons) {
+  std::lock_guard<std::mutex> lock(g_fs.m);
+  g_fs.in.push_back({at, frames, lx, ly, rx, ry, buttons});
+}
+void PdFrameScriptPeek(int64_t at, const std::string& tag) {
+  std::lock_guard<std::mutex> lock(g_fs.m);
+  g_fs.peeks.push_back({at, tag});
+}
+void PdFrameScriptEnd() {
+  std::lock_guard<std::mutex> lock(g_fs.m);
+  g_fs_on = false;
+  g_fs.mark = -1;
+  pd::TestInputDriver::SetFrameInput(false);
+}
+
 void PdNoteGameFrame(uint8_t* base) {
+  PdHighFpsFrame(base);
+  FrameScriptFrame(base);
   PdMpMusicFrame(base);
   PerfectDarkApp::NoteGameStage(
       _byteswap_ulong(*reinterpret_cast<const uint32_t*>(base + 0x826492E0)),   // stage
@@ -1000,24 +1315,35 @@ bool PdIdleSleep() {
 // here, so the loop seldom turns; with gpu_native nothing else waits and it spun
 // through most of every frame (a native host: 16.6 ms on a CPU per 16.7 ms frame,
 // 2026-11-03). Yield for the first 0.5 ms of a wait, then sleep in 0.5 ms steps.
+// Time slept or yielded in that wait, for Plume's Frame Smoothing budget (pd_native_gpu.cpp
+// interp_hold): in a match the game thread's spare time is spent here, not in the Swap's
+// vblank wait, and it must not count as the game thread's work.
+static std::atomic<int64_t> g_net_frame_wait_ticks{0};
+static const int64_t g_qpc_freq = [] {
+  LARGE_INTEGER f;
+  QueryPerformanceFrequency(&f);
+  return f.QuadPart;
+}();
+double PdNetFrameWaitTakeMs() {
+  return double(g_net_frame_wait_ticks.exchange(0, std::memory_order_relaxed)) * 1000.0 / double(g_qpc_freq);
+}
+
 void PdNetFrameWaitBackoff() {
   if (!REXCVAR_GET(pd_sleep_in_waits)) return;
   thread_local int64_t wait_start = 0;
   thread_local int64_t last_poll = 0;
-  static const int64_t freq = [] {
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    return f.QuadPart;
-  }();
+  const int64_t freq = g_qpc_freq;
   LARGE_INTEGER now;
   QueryPerformanceCounter(&now);
   if (now.QuadPart - last_poll > freq / 500) wait_start = now.QuadPart;  // a new wait
+  const int64_t before = now.QuadPart;
   if (now.QuadPart - wait_start < freq / 2000) {
     SwitchToThread();
   } else {
     SleepHalfMillisecond();
   }
   QueryPerformanceCounter(&now);
+  g_net_frame_wait_ticks.fetch_add(now.QuadPart - before, std::memory_order_relaxed);
   last_poll = now.QuadPart;
 }
 

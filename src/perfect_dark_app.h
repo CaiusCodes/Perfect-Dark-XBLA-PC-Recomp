@@ -5,6 +5,7 @@
 #pragma once
 
 
+#if defined(_WIN32)
 #include <windows.h>
 #include <xinput.h>
 
@@ -16,6 +17,14 @@
 #include <shellapi.h>
 #include <shobjidl.h>
 #pragma comment(lib, "windowscodecs.lib")
+#else
+#include "pd_platform_posix.h"
+#include "pd_linux_shell.h"  // file pickers, opening folders, restarting, message boxes
+#include "pd_image_posix.h"  // screenshots' PNG
+#include <SDL3/SDL.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -80,6 +89,13 @@ REXCVAR_DECLARE(bool, pd_dev_hotkeys);
 void PdInstallCrashReport();
 // Keeps the game on a hybrid CPU's performance cores (main.cpp, HANDOVER 4ba).
 void PdPreferPerformanceCores();
+// The game's frame rate in use now with pd_high_fps, 0 = the normal 60 (main.cpp).
+int PdHighFpsRate();
+// Frame script for the same-state checks (main.cpp; test pipe farm / fin / fpeek / fend).
+void PdFrameScriptArm(bool next_stage, uint32_t stage_now);
+void PdFrameScriptInput(int64_t at, int64_t frames, int16_t lx, int16_t ly, int16_t rx, int16_t ry, uint16_t buttons);
+void PdFrameScriptPeek(int64_t at, const std::string& tag);
+void PdFrameScriptEnd();
 REXCVAR_DECLARE(bool, pd_story_complete);
 REXCVAR_DECLARE(bool, pd_frame_stats);
 REXCVAR_DECLARE(bool, pd_trace_stick_look);
@@ -144,6 +160,7 @@ uint64_t NativeFramesShown();  // pd_native_gpu.cpp: frames shown by Plume
 // single-step trap. Repeats for every write for as long as it's armed.
 namespace pd_watch {
 
+#if defined(_WIN32)
 struct WatchState {
   std::mutex mutex;
   std::unordered_map<uintptr_t, DWORD> old_protect_by_page;
@@ -161,6 +178,7 @@ inline WatchState& State() {
   static WatchState s;
   return s;
 }
+#endif
 
 // The recompiled guest function a host address lies in (the build has no
 // symbol file): the nearest function start below it in the generated
@@ -183,6 +201,7 @@ inline std::string GuestFunctionAt(uintptr_t host) {
   return fmt::format("sub_{:08X}+0x{:X}", it->second, host - it->first);
 }
 
+#if defined(_WIN32)
 inline LONG CALLBACK VectoredHandler(EXCEPTION_POINTERS* info) {
   auto* rec = info->ExceptionRecord;
   auto& st = State();
@@ -355,6 +374,16 @@ inline void DisarmMemoryWriteWatch() {
     REXLOG_INFO("[menu_watch]   {} writes from {}", count, name);
   st.hits_by_symbol.clear();
 }
+#else
+// (A development tool for finding the code that writes a guest address: Windows only.)
+inline void ArmMemoryWriteWatch(rex::memory::Memory*, const std::vector<uint32_t>&) {
+  REXLOG_INFO("[menu_watch] write watches are Windows only");
+}
+inline void ArmMemoryWriteWatchRange(rex::memory::Memory*, uint32_t, uint32_t) {
+  REXLOG_INFO("[menu_watch] write watches are Windows only");
+}
+inline void DisarmMemoryWriteWatch() {}
+#endif
 
 }  // namespace pd_watch
 
@@ -516,7 +545,7 @@ class PerfectDarkMatchPicker : public rex::ui::ImGuiDialog {
   int chosen_ = -1;
 };
 
-enum class PdUpdateState { kIdle, kChecking, kUpToDate, kAvailable, kFailed, kNoLauncher };
+enum class PdUpdateState { kIdle, kChecking, kUpToDate, kAvailable, kFailed, kNoLauncher, kRecompLauncher };
 struct PdUpdateStatus {
   PdUpdateState state = PdUpdateState::kIdle;
   std::string latest, error;  // the latest release's version; why a check failed
@@ -630,11 +659,16 @@ class PerfectDarkApp : public rex::ReXApp {
   // (a dev build, or an older release's Game folder) keeps assets, userdata
   // and perfect_dark.toml beside the exe, as before.
   void OnConfigurePaths(rex::PathConfig& paths) override {
+#if defined(_WIN32)
     std::vector<wchar_t> exe_path(32768);
     const DWORD exe_length = GetModuleFileNameW(nullptr, exe_path.data(), static_cast<DWORD>(exe_path.size()));
     const auto app_directory = std::filesystem::path(std::wstring(exe_path.data(), exe_length)).parent_path();
 
     const bool release_layout = _wcsicmp(app_directory.filename().c_str(), L"runtime") == 0;
+#else
+    const auto app_directory = pd_paths::ExeFolder();
+    const bool release_layout = app_directory.filename() == "runtime";
+#endif
     const auto data_root = release_layout ? app_directory.parent_path() : app_directory;
 
     const auto assets_path = data_root / "assets";
@@ -642,6 +676,7 @@ class PerfectDarkApp : public rex::ReXApp {
       // Preempt the SDK's generic "--game_data_root does not exist" message
       // (written for a CLI flag the player never typed) with one that tells
       // them what to actually do.
+#if defined(_WIN32)
       if (release_layout) {
         MessageBoxW(nullptr,
                     L"Perfect Dark's game data has not been imported yet.\n\n"
@@ -656,6 +691,15 @@ class PerfectDarkApp : public rex::ReXApp {
                     L"Perfect Dark", MB_OK | MB_ICONERROR);
       }
       ExitProcess(1);
+#else
+      pd_linux::ErrorBox(release_layout
+                             ? "Perfect Dark's game data has not been imported yet.\n\n"
+                               "Open \"Perfect Dark.sh\" in the main Perfect Dark folder "
+                               "and select your Xbox 360 Perfect Dark package."
+                             : "Perfect Dark's game data was not found.\n\n"
+                               "The \"assets\" folder with the game data must be beside the program.");
+      _exit(1);
+#endif
     }
 
     paths.game_data_root = assets_path;
@@ -665,11 +709,18 @@ class PerfectDarkApp : public rex::ReXApp {
     if (!custom.empty() && !std::filesystem::is_directory(custom, ec)) {
       // A saves folder chosen in setup that is gone (a drive not connected,
       // say): never start with empty saves in its place.
+#if defined(_WIN32)
       const std::wstring text = L"Perfect Dark can't find your saves and settings folder:\n\n" + custom.wstring() +
                                 L"\n\nConnect the drive it is on, or hold Shift while opening \"Perfect Dark.exe\" "
                                 L"to open setup and choose another folder.";
       MessageBoxW(nullptr, text.c_str(), L"Perfect Dark", MB_OK | MB_ICONERROR);
       ExitProcess(1);
+#else
+      pd_linux::ErrorBox("Perfect Dark can't find your saves and settings folder:\n\n" + custom.string() +
+                         "\n\nConnect the drive it is on, or remove resources/userdata-location.txt to keep "
+                         "them in resources/userdata.");
+      _exit(1);
+#endif
     }
     const auto user_data_path = custom.empty() ? data_root / "userdata" : custom;
     paths.user_data_root = user_data_path;
@@ -724,6 +775,9 @@ class PerfectDarkApp : public rex::ReXApp {
     // only lets frames tear instead of running the game two to four times too
     // fast.
     rex::cvar::SetFlagByName("fixed_guest_vblank", "true");
+    // pd_high_fps sets the vblank multiplier once the game runs (PdHighFpsFrame); one a
+    // saved file kept from an earlier run must not speed up the 60 Hz start.
+    rex::cvar::SetFlagByName("guest_vblank_multiplier", "1");
     // Mouse and keyboard are always on here (there is no option for them), so
     // they must not depend on a line in perfect_dark.toml: the SDK's own
     // default is false, and anything that saves the config while a screen has
@@ -3177,6 +3231,9 @@ class PerfectDarkApp : public rex::ReXApp {
     return addr;
   }
 
+#if !defined(_WIN32)
+  static void CopyToClipboard(const std::string& text) { pd_linux::SetClipboard(text); }
+#else
   static void CopyToClipboard(const std::string& text) {
     if (!OpenClipboard(nullptr)) return;
     EmptyClipboard();
@@ -3191,6 +3248,7 @@ class PerfectDarkApp : public rex::ReXApp {
     }
     CloseClipboard();
   }
+#endif
 
   // Answers the address ops for a row; false for ops the caller handles.
   static bool AddressRowOp(rex::memory::Memory* mem, PPCContext& ctx, uint32_t op, uint32_t data) {
@@ -5634,12 +5692,14 @@ class PerfectDarkApp : public rex::ReXApp {
       uint32_t before = ReadGuestU32(mem, a);
       bool wrote = false;
       if (ok) {
+#if defined(_WIN32)
         __try {
           WriteGuestU32(mem, a, before);  // write back the same value
           wrote = (ReadGuestU32(mem, a) == before);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
           wrote = false;
         }
+#endif
       }
       REXLOG_INFO(
           "[menu_probe] 0x{:08X}: query={} state=0x{:X} protect=0x{:X} value=0x{:08X} writable={}",
@@ -6008,11 +6068,18 @@ class PerfectDarkApp : public rex::ReXApp {
     const auto now = std::chrono::steady_clock::now();
     if (now < next) return;
     next = now + std::chrono::milliseconds(500);
+#if defined(_WIN32)
     HWND hwnd = static_cast<HWND>(app->window()->GetNativeWindowHandle());
     if (!hwnd) return;
     RECT client{};
     GetClientRect(hwnd, &client);
     const UINT dpi = GetDpiForWindow(hwnd);
+#else
+    struct {
+      long left, top, right, bottom;
+    } client{0, 0, long(app->window()->GetActualPhysicalWidth()), long(app->window()->GetActualPhysicalHeight())};
+    const UINT dpi = app->window()->GetDpi();
+#endif
     const bool full = app->window()->IsFullscreen();
     static std::string logged;
     const std::string line = fmt::format("window {}x{} pixels, DPI {} ({}% scaling), {}", client.right - client.left,
@@ -6085,6 +6152,17 @@ class PerfectDarkApp : public rex::ReXApp {
   // Test pipe (pd_test_pipe): dlgdown / dlgpress move and press in the box.
   static inline std::atomic<bool> test_dialog_down_{false}, test_dialog_press_{false};
 
+  static bool StartedByRecompLauncher() {
+#if defined(_WIN32)
+    wchar_t value[8] = {};
+    const DWORD n = GetEnvironmentVariableW(L"RECOMPLAUNCHER", value, 8);
+    return n > 0 && n < 8 && value[0] != L'\0' && wcscmp(value, L"0") != 0;
+#else
+    const char* value = std::getenv("RECOMPLAUNCHER");
+    return value && *value && std::string_view(value) != "0" && std::strlen(value) < 8;
+#endif
+  }
+
   static UpdateStatus CurrentUpdateStatus() {
     std::lock_guard<std::mutex> lock(update_mutex_);
     return update_status_;
@@ -6093,11 +6171,19 @@ class PerfectDarkApp : public rex::ReXApp {
   // The release folder's launcher (root\Perfect Dark.exe, two folders above
   // resources\runtime\Perfect Dark.exe); empty outside the release layout.
   static std::filesystem::path LauncherPath() {
+#if defined(_WIN32)
     wchar_t exe[32768] = {};
     GetModuleFileNameW(nullptr, exe, 32768);
     const std::filesystem::path runtime = std::filesystem::path(exe).parent_path();
     if (_wcsicmp(runtime.filename().c_str(), L"runtime") != 0) return {};
     const std::filesystem::path launcher = runtime.parent_path().parent_path() / L"Perfect Dark.exe";
+#else
+    // (Linux: the release's launcher script. Updates are downloaded by the player, from the
+    // page the update box opens.)
+    const std::filesystem::path runtime = pd_paths::ExeFolder();
+    if (runtime.filename() != "runtime") return {};
+    const std::filesystem::path launcher = runtime.parent_path().parent_path() / "Perfect Dark.sh";
+#endif
     std::error_code ec;
     return std::filesystem::exists(launcher, ec) ? launcher : std::filesystem::path();
   }
@@ -6106,7 +6192,14 @@ class PerfectDarkApp : public rex::ReXApp {
     {
       std::lock_guard<std::mutex> lock(update_mutex_);
       update_status_ = UpdateStatus{};
-      update_status_.state = LauncherPath().empty() ? UpdateState::kNoLauncher : UpdateState::kChecking;
+      // Started by RecompLauncher (RECOMPLAUNCHER=1): it installs every release
+      // itself, so this copy never updates itself (two updaters on one folder
+      // fight). HANDOVER 4dy.
+      update_status_.state = StartedByRecompLauncher() ? UpdateState::kRecompLauncher
+                             : LauncherPath().empty()  ? UpdateState::kNoLauncher
+                                                       : UpdateState::kChecking;
+      if (update_status_.state == UpdateState::kRecompLauncher)
+        REXLOG_INFO("[update] started by RecompLauncher: no update check (it installs new releases itself)");
       if (update_status_.state != UpdateState::kChecking) return;
     }
     std::thread([] {
@@ -6127,6 +6220,14 @@ class PerfectDarkApp : public rex::ReXApp {
     }).detach();
   }
 
+#if !defined(_WIN32)
+  // Linux: the release's page in the browser (the player downloads the Linux release there and
+  // extracts it over this folder; the game keeps running).
+  static void OpenReleasePage() {
+    const char* const kPage = "https://github.com/CaiusCodes/Perfect-Dark-XBLA-PC-Recomp/releases/latest";
+    REXLOG_INFO("[update] opening the release page: {}", pd_linux::Open(kPage) ? "done" : "xdg-open is missing");
+  }
+#else
   // Opens the launcher's update window and ends the game (as RestartGame does).
   [[noreturn]] static void StartUpdater() {
     const std::filesystem::path launcher = LauncherPath();
@@ -6147,6 +6248,7 @@ class PerfectDarkApp : public rex::ReXApp {
     for (;;) {
     }
   }
+#endif
 
   static void PdCheckUpdatesHandler(PPCContext& ctx, uint8_t*) {
     if (ctx.r3.u32 == 6) update_requested_ = true;  // op 6: pressed
@@ -6495,6 +6597,48 @@ class PerfectDarkApp : public rex::ReXApp {
   inline static std::chrono::steady_clock::time_point test_next_{};
   inline static std::chrono::steady_clock::time_point test_checked_{};
 
+  // fpslog <tag> (pd-fps-wt FPS-NOTES.md): the frame clock (g_Vars 0x82648BF8, laid out
+  // as the N64's) and player 1's place and view, one line, with the wall clock.
+  static void LogFpsProbe(rex::memory::Memory* mem, const std::string& tag) {
+    constexpr uint32_t kG = 0x82648BF8;
+    static const auto t0 = std::chrono::steady_clock::now();
+    auto u = [&](uint32_t a) { return ReadGuestU32(mem, a); };
+    auto f = [&](uint32_t a) {
+      const uint32_t v = ReadGuestU32(mem, a);
+      float x;
+      std::memcpy(&x, &v, 4);
+      return x;
+    };
+    auto ok = [](uint32_t p) { return p >= 0x40000000 && p < 0xA0000000; };
+    const uint32_t player = u(kG + 0x64);
+    float px = 0, py = 0, pz = 0, theta = 0, verta = 0;
+    if (ok(player)) {
+      const uint32_t prop = u(player + 0xBC);
+      if (ok(prop)) {
+        px = f(prop + 8);
+        py = f(prop + 12);
+        pz = f(prop + 16);
+      }
+      // The XBLA's player struct runs 8 bytes past the N64's here (issue #26's scenario
+      // read vv_theta at +0x14C).
+      theta = f(player + 0x14C);
+      verta = f(player + 0x15C);
+    }
+    // Player 2's place too (a network match: each PC's view of the other player).
+    std::string p2;
+    if (const uint32_t player2 = u(kG + 0x68); ok(player2))
+      if (const uint32_t prop2 = u(player2 + 0xBC); ok(prop2))
+        p2 = fmt::format(" p2 {:.3f} {:.3f} {:.3f}", f(prop2 + 8), f(prop2 + 12), f(prop2 + 16));
+    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (!p2.empty()) REXLOG_INFO("[test] fpslog {} players: p1 {:.3f} {:.3f} {:.3f}{}", tag, px, py, pz, p2);
+    REXLOG_INFO("[test] fpslog {} t {:.3f} rate {} lvframe60 {} lvframenum {} lvframe240 {} lvupdate240 {} "
+                "lvupdate60 {} lvupdate60f {:.3f} diffframe60 {} diffframe240 {} pos {:.3f} {:.3f} {:.3f} "
+                "theta {:.3f} verta {:.3f}",
+                tag, t, PdHighFpsRate(), int32_t(u(kG + 0x08)), u(kG + 0x0C), int32_t(u(kG + 0x30)),
+                int32_t(u(kG + 0x34)), int32_t(u(kG + 0x38)), f(kG + 0x44), int32_t(u(kG + 0x00)),
+                int32_t(u(kG + 0x40)), px, py, pz, theta, verta);
+  }
+
   static void TickTestPipe() {
     static const bool on = rex::cvar::GetFlagByName("pd_test_pipe") == "true";
     if (!on) return;
@@ -6505,9 +6649,13 @@ class PerfectDarkApp : public rex::ReXApp {
     const auto now = std::chrono::steady_clock::now();
     if (now - test_checked_ > std::chrono::milliseconds(200)) {
       test_checked_ = now;
+#if defined(_WIN32)
       wchar_t exe[32768] = {};
       GetModuleFileNameW(nullptr, exe, 32768);
       const std::filesystem::path path = std::filesystem::path(exe).parent_path() / "test_cmd.txt";
+#else
+      const std::filesystem::path path = pd_paths::ExeFolder() / "test_cmd.txt";
+#endif
       std::error_code ec;
       if (std::filesystem::exists(path, ec)) {
         std::ifstream in(path);
@@ -6678,6 +6826,18 @@ class PerfectDarkApp : public rex::ReXApp {
         DumpGuestMemory(std::atoi(arg(0).c_str()));
         REXLOG_INFO("[test] memdump took {:.0f} ms",
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+      } else if (c.verb == "fpslog") {  // fpslog <tag>: frame rate state and the player's place (FPS-NOTES)
+        LogFpsProbe(mem, arg(0));
+      } else if (c.verb == "farm") {  // farm [next]: a frame script from the next frame the player has control (or the next stage's first frame)
+        PdFrameScriptArm(arg(0) == "next", ReadGuestU32(mem, kStageNum));
+        REXLOG_INFO("[test] farm");
+      } else if (c.verb == "fin") {  // fin <frame> <frames> <lx> <ly> <rx> <ry> [buttons hex]: held on those frames
+        PdFrameScriptInput(num(0, 0), num(1, 1), int16_t(num(2, 0)), int16_t(num(3, 0)), int16_t(num(4, 0)),
+                           int16_t(num(5, 0)), uint16_t(std::strtoul(arg(6).c_str(), nullptr, 16)));
+      } else if (c.verb == "fpeek") {  // fpeek <frame> <tag>: a [fstate] snapshot at that frame of the script
+        PdFrameScriptPeek(num(0, 0), arg(1));
+      } else if (c.verb == "fend") {  // fend: the frame script's input stops
+        PdFrameScriptEnd();
       } else if (c.verb == "peek" || c.verb == "peekp") {  // peek <addr> <bytes> <tag>: guest words
         // to the log, hex; peekp <pointer> <bytes> <tag> starts where the pointer points
         uint32_t addr = uint32_t(std::strtoul(arg(0).c_str(), nullptr, 16));
@@ -6688,6 +6848,9 @@ class PerfectDarkApp : public rex::ReXApp {
           for (uint32_t w = 0; w < 32 && off + w < bytes; w += 4) line += fmt::format(" {:08X}", ReadGuestU32(mem, addr + off + w));
           REXLOG_INFO("[test] peek {} {:08X}:{}", arg(2), addr + off, line);
         }
+      } else if (c.verb == "updcheck") {  // what Check for Updates would do now (HANDOVER 4dy), logged
+        StartUpdateCheck();
+        REXLOG_INFO("[test] updcheck: state {}", static_cast<int>(CurrentUpdateStatus().state));
       } else if (c.verb == "dlgdown" || c.verb == "dlgpress") {  // the Check for Updates box (its keys are real input)
         (c.verb == "dlgdown" ? test_dialog_down_ : test_dialog_press_) = true;
         REXLOG_INFO("[test] {}", c.verb);
@@ -6805,19 +6968,45 @@ class PerfectDarkApp : public rex::ReXApp {
                     pd::texpack::ActiveSlot(), pd::texpack::ChosenPack(), pd::n64tex::Enabled() ? "on" : "off",
                     pd::n64tex::StatusDetail());
       } else if (c.verb == "winmin" || c.verb == "winrestore") {  // never activates the window
+#if defined(_WIN32)
         HWND hwnd = app->window() ? static_cast<HWND>(app->window()->GetNativeWindowHandle()) : nullptr;
         if (hwnd) ShowWindowAsync(hwnd, c.verb == "winmin" ? SW_SHOWMINNOACTIVE : SW_SHOWNOACTIVATE);
         REXLOG_INFO("[test] {} (window {} the foreground)", c.verb,
                     hwnd && GetForegroundWindow() == hwnd ? "is" : "is not");
+#else
+        REXLOG_INFO("[test] {}: Windows only", c.verb);
+#endif
       } else if (c.verb == "full") {  // full <on|off>: the window's own toggle, the cvar left alone
         const bool full = arg(0) != "off";
         app->app_context().CallInUIThreadDeferred([app, full]() {
           if (!app->window()) return;
           app->window()->SetFullscreen(full);
+#if defined(_WIN32)
           RECT r{};
           GetClientRect(static_cast<HWND>(app->window()->GetNativeWindowHandle()), &r);
           REXLOG_INFO("[test] fullscreen {}: client {}x{}", full ? "on" : "off", r.right, r.bottom);
+#else
+          REXLOG_INFO("[test] fullscreen {}: client {}x{}", full ? "on" : "off",
+                      app->window()->GetActualPhysicalWidth(), app->window()->GetActualPhysicalHeight());
+#endif
         });
+#if !defined(_WIN32)
+      } else if (c.verb == "wshot") {  // Linux: the game's output (no window capture), as w-<name>.png
+        auto* graphics = ConcreteGraphics();
+        rex::ui::RawImage image;
+        if (graphics && graphics->presenter() && graphics->presenter()->CaptureGuestOutput(image) && image.width) {
+          const std::filesystem::path folder = std::filesystem::path(app->config_path()).parent_path() / "screenshots";
+          std::error_code ec;
+          std::filesystem::create_directories(folder, ec);
+          const std::string name = arg(0);
+          const uint32_t w = image.width, h = image.height;
+          std::thread([image = std::move(image), path = folder / ("w-" + name + ".png")]() { WritePng(path, image); })
+              .detach();
+          REXLOG_INFO("[test] wshot {} {}x{}", name, w, h);
+        } else {
+          REXLOG_WARN("[test] wshot {}: no frame", arg(0));
+        }
+#else
       } else if (c.verb == "wshot") {  // wshot <name>: the window as painted (upscaling, bars)
         HWND hwnd = app->window() ? static_cast<HWND>(app->window()->GetNativeWindowHandle()) : nullptr;
         const std::filesystem::path folder = std::filesystem::path(app->config_path()).parent_path() / "screenshots";
@@ -6864,6 +7053,7 @@ class PerfectDarkApp : public rex::ReXApp {
           if (com) CoUninitialize();
           REXLOG_INFO("[test] wshot {} {}x{}", name, w, h);
         }).detach();
+#endif
       } else if (c.verb == "findtext") {  // findtext <word>: every loaded text id whose string has it, bytes escaped
         const std::string word = arg(0);
         int found = 0;
@@ -6930,9 +7120,14 @@ class PerfectDarkApp : public rex::ReXApp {
       } else if (c.verb == "log") {
         std::string text;
         for (const auto& a : c.args) text += a + " ";
+#if defined(_WIN32)
         HWND hwnd = app->window() ? static_cast<HWND>(app->window()->GetNativeWindowHandle()) : nullptr;
         REXLOG_INFO("[test] {}(stage {}{})", text, ReadGuestU32(mem, kStageNum),
                     hwnd && GetForegroundWindow() == hwnd ? ", window in the foreground" : "");
+#else
+        REXLOG_INFO("[test] {}(stage {}{})", text, ReadGuestU32(mem, kStageNum),
+                    app->HasWindowFocus() ? ", window in the foreground" : "");
+#endif
       }
       if (test_next_ > now) break;
     }
@@ -7253,6 +7448,12 @@ class PerfectDarkApp : public rex::ReXApp {
                           strlen(kSharpLevelNames[i]) + 1);
         }
       }
+      if (!smooth_strings_) smooth_strings_ = mem->SystemHeapAlloc(32 + kSmoothLevels * 16);
+      if (smooth_strings_) {
+        WriteGuestBytes(mem, smooth_strings_, "Frame Smoothing\n", 17);
+        for (int i = 0; i < kSmoothLevels; ++i)
+          WriteGuestBytes(mem, smooth_strings_ + 32 + uint32_t(i) * 16, kSmoothNames[i], strlen(kSmoothNames[i]) + 1);
+      }
       if (!deadzone_strings_) deadzone_strings_ = mem->SystemHeapAlloc(kStickStringsSize);
       if (deadzone_strings_) {
         WriteGuestBytes(mem, deadzone_strings_, "Right Stick Dead Zone\n", 23);
@@ -7541,6 +7742,7 @@ class PerfectDarkApp : public rex::ReXApp {
         {"Vivid Colours", &PdColorLabel<0>, &PdColorMenuHandler<0>, 0, 0},
         {"Black Level", &PdColorLabel<1>, &PdColorMenuHandler<1>, 0, 0},
         {"Show FPS", &PdLabelShowFps, &PdShowFpsMenuHandler, 0, 0},
+        {"Frame Smoothing", &PdLabelFrameSmoothing, &PdFrameSmoothingMenuHandler, 0, 0},
         {"Graphics API", &PdLabelApi, &PdApiMenuHandler, 0, 0},
     };
     for (RowDef& r : rows) {
@@ -8357,6 +8559,10 @@ class PerfectDarkApp : public rex::ReXApp {
     return gpu;
   }
 
+#if !defined(_WIN32)
+  // Linux: not read here (the SDK's Vulkan device logs the GPU and its driver).
+  static GpuForScale ReadPrimaryGpu() { return GpuForScale{}; }
+#else
   static GpuForScale ReadPrimaryGpu() {
     GpuForScale out;
     HMODULE dxgi = ::LoadLibraryW(L"dxgi.dll");
@@ -8416,7 +8622,9 @@ class PerfectDarkApp : public rex::ReXApp {
     if (dxgi) ::FreeLibrary(dxgi);
     return out;
   }
+#endif
 
+#if defined(_WIN32)
   // The display the game opens on: the SDK's monitor setting (0 default,
   // 1 primary, 2.. by enumeration order) or the primary.
   static HMONITOR GameMonitor() {
@@ -8435,6 +8643,7 @@ class PerfectDarkApp : public rex::ReXApp {
     }
     return monitor;
   }
+#endif
 
   // The chosen scale, 1 to 3 (an old "auto" is 1).
   static int RenderScaleChoice() {
@@ -8448,7 +8657,12 @@ class PerfectDarkApp : public rex::ReXApp {
   // (the cvar itself cannot tell a written value from its default).
   static std::string ReadConfigNumber(const std::filesystem::path& config, const std::string& key) {
     std::FILE* f = nullptr;
+#if defined(_WIN32)
     if (_wfopen_s(&f, config.wstring().c_str(), L"rb") != 0 || !f) return {};
+#else
+    f = std::fopen(config.c_str(), "rb");
+    if (!f) return {};
+#endif
     std::string text;
     char buf[4096];
     size_t n;
@@ -8476,6 +8690,93 @@ class PerfectDarkApp : public rex::ReXApp {
   // Windows, CPU, memory, GPU and driver, every active display's mode with its
   // exact refresh rate (a "60 Hz" screen is often 59.94 or 60.1), and the
   // settings that change timing.
+#if !defined(_WIN32)
+  static std::string Utf8(const wchar_t* text) { return pd_posix::Utf8(text ? std::wstring(text) : std::wstring()); }
+
+  static std::string ReadSmallFile(const char* path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  }
+  // The value of `key` in "key: value" (/proc/cpuinfo) or "key=value" (/etc/os-release) text.
+  static std::string FieldOf(const std::string& text, const std::string& key, char sep) {
+    size_t pos = 0;
+    while ((pos = text.find(key, pos)) != std::string::npos) {
+      const bool line_start = pos == 0 || text[pos - 1] == '\n';
+      size_t i = pos + key.size();
+      pos = i;
+      if (!line_start) continue;
+      while (i < text.size() && (text[i] == ' ' || text[i] == '\t')) ++i;
+      if (i >= text.size() || text[i] != sep) continue;
+      ++i;
+      while (i < text.size() && text[i] == ' ') ++i;
+      std::string value = text.substr(i, text.find('\n', i) - i);
+      if (value.size() >= 2 && value.front() == '"' && value.back() == '"') value = value.substr(1, value.size() - 2);
+      return value;
+    }
+    return {};
+  }
+
+  // (The name is Windows': the line says which Linux.)
+  static std::string WindowsText() {
+    std::string name = FieldOf(ReadSmallFile("/etc/os-release"), "PRETTY_NAME", '=');
+    std::string kernel = ReadSmallFile("/proc/sys/kernel/osrelease");
+    while (!kernel.empty() && (kernel.back() == '\n' || kernel.back() == ' ')) kernel.pop_back();
+    return fmt::format("Linux: {}, kernel {}", name.empty() ? "unknown" : name, kernel.empty() ? "?" : kernel);
+  }
+
+  // What changes pacing on Linux: the session (Wayland, X11, gamescope = Steam's Game Mode) and
+  // the Steam Deck.
+  static std::string WindowsPacingText() {
+    const auto env = [](const char* name) {
+      const char* v = std::getenv(name);
+      return std::string(v && *v ? v : "-");
+    };
+    std::string board = ReadSmallFile("/sys/class/dmi/id/board_name");
+    while (!board.empty() && (board.back() == '\n' || board.back() == ' ')) board.pop_back();
+    const std::string deck = board == "Jupiter" ? "Steam Deck LCD" : board == "Galileo" ? "Steam Deck OLED" : "no";
+    // gamescope: its own Wayland socket, or the desktop name Game Mode sets (a game started outside
+    // Steam's launch, e.g. from a user unit, has only the latter).
+    const bool gamescope = std::getenv("GAMESCOPE_WAYLAND_DISPLAY") || env("XDG_CURRENT_DESKTOP") == "gamescope";
+    return fmt::format("session {}, desktop {}, gamescope {}, SDL video driver {}, Steam Deck {}",
+                       env("XDG_SESSION_TYPE"), env("XDG_CURRENT_DESKTOP"), gamescope ? "yes" : "no",
+                       env("SDL_VIDEO_DRIVER"), deck);
+  }
+
+  static std::string CommandLineArgsText() {
+    const std::vector<std::string> args = pd_linux::CommandLine();
+    std::string out;
+    for (size_t i = 1; i < args.size(); ++i) out += (i > 1 ? " " : "") + args[i];
+    return out;
+  }
+
+  static std::string CpuText() {
+    const std::string cpuinfo = ReadSmallFile("/proc/cpuinfo");
+    std::string name = FieldOf(cpuinfo, "model name", ':');
+    const std::string meminfo = ReadSmallFile("/proc/meminfo");
+    const double kb = std::atof(FieldOf(meminfo, "MemTotal", ':').c_str());
+    return fmt::format("{}, {} threads, {:.1f} GB memory", name.empty() ? "unknown" : name,
+                       std::thread::hardware_concurrency(), kb / (1024.0 * 1024));
+  }
+
+  // One line per display SDL sees: its name, mode and refresh rate.
+  static std::vector<std::string> DisplayLines() {
+    std::vector<std::string> out;
+    int count = 0;
+    SDL_DisplayID* displays = SDL_GetDisplays(&count);
+    for (int i = 0; displays && i < count; ++i) {
+      const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(displays[i]);
+      const char* name = SDL_GetDisplayName(displays[i]);
+      const double hz = mode && mode->refresh_rate_denominator
+                            ? double(mode->refresh_rate_numerator) / double(mode->refresh_rate_denominator)
+                            : mode ? double(mode->refresh_rate) : 0.0;
+      out.push_back(fmt::format("display {}: {} x {} at {:.3f} Hz (scale {:.2f})", name ? name : "?",
+                                mode ? mode->w : 0, mode ? mode->h : 0, hz,
+                                mode ? double(mode->pixel_density) : 1.0));
+    }
+    SDL_free(displays);
+    return out;
+  }
+#else
   static std::string Utf8(const wchar_t* text) {
     char out[256] = {};
     WideCharToMultiByte(CP_UTF8, 0, text, -1, out, sizeof(out) - 1, nullptr, nullptr);
@@ -8639,6 +8940,7 @@ class PerfectDarkApp : public rex::ReXApp {
     }
     return out;
   }
+#endif
 
   static void LogSystemInfo() {
     REXLOG_INFO("[system] {}", WindowsText());
@@ -8663,12 +8965,17 @@ class PerfectDarkApp : public rex::ReXApp {
     if (!custom.empty()) {
       REXLOG_INFO("[system] saves and settings: {} (chosen in setup)", Utf8(custom.wstring().c_str()));
     }
+#if defined(_WIN32)
+    const std::string sep = "\\";
+#else
+    const std::string sep = "/";
+#endif
     REXLOG_INFO("[system] diagnostics: {}", flag("diagnostics") == "true"
                                                 ? std::string("on (detailed log)")
                                                 : "off (set diagnostics = true in " +
-                                                      (custom.empty() ? std::string("resources\\userdata")
+                                                      (custom.empty() ? "resources" + sep + "userdata"
                                                                       : std::string("the saves folder")) +
-                                                      "\\perfect_dark.toml for a detailed log)");
+                                                      sep + "perfect_dark.toml for a detailed log)");
   }
 
   // ---- Settings from older releases (HANDOVER 4ak) ---------------------------
@@ -8748,13 +9055,21 @@ class PerfectDarkApp : public rex::ReXApp {
     config_gpu_ = rex::cvar::GetFlagByName("gpu");
     if (running_renderer_ == 0) {
       forced_gpu_ = ApiChoice() == 1 ? "vulkan" : "d3d12";
+      if (RunningUnderWine())
+        REXLOG_INFO("[native] running under Wine / Proton: Graphics API {} (gpu_native_api = {}; auto is Vulkan here)",
+                    forced_gpu_ == "vulkan" ? "Vulkan" : "Direct3D 12", rex::cvar::GetFlagByName("gpu_native_api"));
       std::string why;
+#if !defined(_WIN32)
+      if (!pd::native_vk::VulkanUsable(why))
+        REXLOG_ERROR("[native] Vulkan cannot run here ({}): the game needs a Vulkan driver", why);
+#else
       if (forced_gpu_ == "vulkan" && !pd::native_vk::VulkanUsable(why)) {
         // (The setting stays Vulkan: Settings > Graphics shows it as waiting.)
         REXLOG_WARN("[native] Graphics API Vulkan cannot run here ({}): using DirectX 12", why);
         vulkan_fallback_reason_ = why;
         forced_gpu_ = "d3d12";
       }
+#endif
       running_api_index_ = forced_gpu_ == "vulkan" ? 1 : 0;
       rex::cvar::SetFlagByName("gpu", forced_gpu_);
       gpu_forced_ = true;
@@ -8796,6 +9111,22 @@ class PerfectDarkApp : public rex::ReXApp {
 
   // Starts a fresh copy of the game with the same command line and ends this
   // one at once (a normal shutdown can stall and leave the old window up).
+#if !defined(_WIN32)
+  // Linux: the same, with posix_spawn (holding none of this run's files) and _exit.
+  [[noreturn]] static void RestartGame(const char* setting) {
+    std::vector<std::string> args = pd_linux::CommandLine();
+    const std::filesystem::path exe = pd_posix::ExePath();
+    if (args.empty()) args.push_back(exe.string());
+    args[0] = exe.string();
+    if (pd_linux::StartDetached(args, exe.parent_path())) {
+      REXLOG_INFO("[system] restarting to apply the new {}", setting);
+    } else {
+      REXLOG_ERROR("[system] could not restart; {} applies next start", setting);
+    }
+    rex::FlushLogging();
+    _exit(0);
+  }
+#else
   [[noreturn]] static void RestartGame(const char* setting) {
     wchar_t exe[32768] = {};
     GetModuleFileNameW(nullptr, exe, 32768);
@@ -8817,6 +9148,7 @@ class PerfectDarkApp : public rex::ReXApp {
     for (;;) {
     }
   }
+#endif
 
   // index 0-2 = 1x-3x.
   static void ApplyRenderScaleIndex(int index) {
@@ -8862,12 +9194,33 @@ class PerfectDarkApp : public rex::ReXApp {
   // gpu = "vulkan" there, which Plume used to ignore (issue #21's follow-up:
   // "set it in config or ingame, and after reboot, still dx12"). The player's
   // own gpu value is config_gpu_ (the cvar holds this run's forced one).
+  //
+  // Under Wine / Proton (ntdll exports wine_get_version) auto is Vulkan: Direct3D 12 there is
+  // vkd3d-proton, which drew blocky stale tiles on AMD RDNA 4 in GoldenEye's port (its issue #25).
+  // On Linux it is always Vulkan (no Direct3D 12).
+  static bool RunningUnderWine() {
+#if defined(_WIN32)
+    static const bool wine = [] {
+      HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+      return ntdll && ::GetProcAddress(ntdll, "wine_get_version") != nullptr;
+    }();
+    return wine;
+#else
+    return false;
+#endif
+  }
   static int ApiChoice() {
+#if !defined(_WIN32)
+    return 1;
+#else
     const std::string api = rex::cvar::GetFlagByName("gpu_native_api");
     if (api == "vulkan") return 1;
     if (api == "d3d12") return 0;
     const std::string gpu = config_gpu_.empty() ? rex::cvar::GetFlagByName("gpu") : config_gpu_;
-    return gpu == "vulkan" ? 1 : 0;
+    if (gpu == "vulkan") return 1;
+    if (gpu == "d3d12") return 0;
+    return RunningUnderWine() ? 1 : 0;
+#endif
   }
 
   // Why Vulkan was chosen but DirectX 12 runs (empty when it doesn't), shown
@@ -9575,6 +9928,26 @@ class PerfectDarkApp : public rex::ReXApp {
   static inline std::mutex pick_mutex_;
   static inline std::vector<PickResult> pick_results_;
 
+#if !defined(_WIN32)
+  // Linux: the desktop's own file picker (kdialog on SteamOS's KDE, else zenity; on the picker's
+  // thread). Cancelling it offers a pack's folder instead: Windows has a button for that in the
+  // picker itself.
+  static std::vector<std::filesystem::path> PickForImport(HWND) {
+    bool available = false;
+    std::vector<std::filesystem::path> out = pd_linux::PickFiles(
+        "Import: an N64 ROM, a texture pack's .zip, or pictures named by texture number",
+        "*.zip *.png *.jpg *.jpeg *.z64 *.n64 *.v64", false, &available);
+    if (!available) {
+      ImportProgress("No file picker found (kdialog or zenity). Put texture packs into the texture packs folder "
+                     "(Texture Tools > Open Texture Packs Folder) instead.");
+      return out;
+    }
+    if (out.empty() &&
+        pd_linux::Ask("Perfect Dark", "Import a texture pack's folder instead?", "Choose a Folder...", "Cancel"))
+      out = pd_linux::PickFiles("Import a texture pack's folder", "", true, nullptr);
+    return out;
+  }
+#else
   // The picker's "Import a folder instead..." button: closes the file picker and asks for the
   // folder picker next.
   class PickEvents final : public IFileDialogEvents, public IFileDialogControlEvents {
@@ -9688,6 +10061,7 @@ class PerfectDarkApp : public rex::ReXApp {
     if (SUCCEEDED(co)) CoUninitialize();
     return out;
   }
+#endif
 
   // Imports what was picked: each folder or .zip as a texture pack, each N64 ROM as the ROM,
   // and the pictures together as one new pack; anything else is named and refused. On the
@@ -9777,7 +10151,11 @@ class PerfectDarkApp : public rex::ReXApp {
       const std::filesystem::path folder = pd::texpack::PacksFolder();
       std::error_code ec;
       std::filesystem::create_directories(folder, ec);
+#if defined(_WIN32)
       ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#else
+      pd_linux::Open(folder.string());
+#endif
     }
     ctx.r3.u64 = 0;
   }
@@ -9786,7 +10164,11 @@ class PerfectDarkApp : public rex::ReXApp {
       const std::filesystem::path folder = pd::texpack::DumpFolder();
       std::error_code ec;
       std::filesystem::create_directories(folder, ec);
+#if defined(_WIN32)
       ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#else
+      pd_linux::Open(folder.string());
+#endif
     }
     ctx.r3.u64 = 0;
   }
@@ -10003,6 +10385,9 @@ class PerfectDarkApp : public rex::ReXApp {
 
   static void ApplyApiIndex(int index) {
     if (index < 0 || index > 1) return;
+#if !defined(_WIN32)
+    if (index != 1) return;  // (Linux: Vulkan only; the row stays on it)
+#endif
     // Explicit either way, so an old gpu = "vulkan" line can't override DirectX 12.
     rex::cvar::SetFlagByName("gpu_native_api", index ? "vulkan" : "d3d12");
     SavePcSettings();
@@ -10326,6 +10711,12 @@ class PerfectDarkApp : public rex::ReXApp {
   // window's scaling, upscaling or letterbox. The presenter copies the frame
   // back from the GPU (both backends); the PNG is written by Windows' own
   // encoder (WIC) on a thread of its own, so the game does not wait for it.
+#if !defined(_WIN32)
+  // Linux: SDL3's PNG writer (pd_image_posix.h).
+  static bool WritePng(const std::filesystem::path& path, const rex::ui::RawImage& image) {
+    return pd::image::WritePng(path, image.data.data(), image.width, image.height, image.stride, true);
+  }
+#else
   static bool WritePng(const std::filesystem::path& path, const rex::ui::RawImage& image) {
     // RawImage rows are R8 G8 B8 X8; the encoder takes B8 G8 R8.
     const uint32_t w = image.width, h = image.height;
@@ -10363,6 +10754,7 @@ class PerfectDarkApp : public rex::ReXApp {
     if (factory) factory->Release();
     return ok;
   }
+#endif
 
   static void TakeScreenshot() {
     PerfectDarkApp* app = current_instance_;
@@ -10512,6 +10904,67 @@ class PerfectDarkApp : public rex::ReXApp {
       }
       case 7:
         if (mem) WriteGuestU32(mem, data, uint32_t(SharpnessIndex()));
+        break;
+      default:
+        break;
+    }
+    ctx.r3.u64 = ret;
+  }
+
+  // ---- Frame Smoothing (Settings > Graphics; pd-fps-wt FPS-NOTES.md) ----------
+  // Plume shows blended pictures between the game's 60 frames a second (pd_frame_smoothing in
+  // pd_native_gpu.cpp): Off, Auto (from the screen's refresh rate), 2x (120 a second), 4x (240).
+  // Applied from the next frame; saved. English, as the other PC rows.
+  static constexpr int kSmoothLevels = 4;
+  static constexpr int kSmoothValue[kSmoothLevels] = {0, 1, 2, 4};  // pd_frame_smoothing
+  static constexpr const char* kSmoothNames[kSmoothLevels] = {"Off\n", "Auto\n", "2x\n", "4x\n"};
+  static inline uint32_t smooth_strings_ = 0;  // guest: the label (32 bytes), 4 values (16 bytes each)
+
+  static int FrameSmoothingIndex() {
+    const int v = std::atoi(rex::cvar::GetFlagByName("pd_frame_smoothing").c_str());
+    for (int i = 0; i < kSmoothLevels; ++i)
+      if (kSmoothValue[i] == v) return i;
+    return v == 3 ? 3 : 0;  // (3x, settable in the file, reads as 4x's row)
+  }
+
+  static void ApplyFrameSmoothingIndex(int index) {
+    // (Compared with the value, not the row: 3x from the file shows on 4x's row, and choosing 4x
+    // there must still set 4.)
+    if (index < 0 || index >= kSmoothLevels ||
+        kSmoothValue[index] == std::atoi(rex::cvar::GetFlagByName("pd_frame_smoothing").c_str()))
+      return;
+    rex::cvar::SetFlagByName("pd_frame_smoothing", std::to_string(kSmoothValue[index]));
+    SavePcSettings();
+    REXLOG_INFO("[settings] Frame Smoothing {}", kSmoothValue[index]);
+  }
+
+  static void PdLabelFrameSmoothing(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = smooth_strings_; }
+
+  // Same op protocol as PdResolutionMenuHandler.
+  static void PdFrameSmoothingMenuHandler(PPCContext& ctx, uint8_t* /*base*/) {
+    PerfectDarkApp* app = current_instance_;
+    auto* mem = (app && app->runtime()) ? app->runtime()->memory() : nullptr;
+    const uint32_t op = ctx.r3.u32;
+    const uint32_t data = ctx.r5.u32;
+    uint32_t ret = 0;
+    switch (op) {
+      case 1:
+        if (mem) WriteGuestU32(mem, data, uint32_t(kSmoothLevels));
+        break;
+      case 3: {
+        uint32_t i = mem ? ReadGuestU32(mem, data) : 0;
+        if (i >= uint32_t(kSmoothLevels)) i = 0;
+        ret = smooth_strings_ + 32 + i * 16;
+        break;
+      }
+      case 6: {
+        uint32_t i = mem ? ReadGuestU32(mem, data) : 0;
+        if (i >= uint32_t(kSmoothLevels)) i = 0;
+        ApplyFrameSmoothingIndex(int(i));
+        break;
+      }
+      case 7:
+        if (mem) WriteGuestU32(mem, data, uint32_t(FrameSmoothingIndex()));
         break;
       default:
         break;
@@ -11659,7 +12112,16 @@ inline void PerfectDarkUpdateDialog::OnDraw(ImGuiIO& io) {
       labels = {"OK"};
       break;
     case State::kNoLauncher:
+#if defined(_WIN32)
       line1 = "Updates work in the release folder: Perfect Dark.exe beside the resources folder.";
+#else
+      line1 = "Updates work in the release folder: Perfect Dark.sh beside the resources folder.";
+#endif
+      labels = {"OK"};
+      break;
+    case State::kRecompLauncher:
+      line1 = "This copy was started by RecompLauncher, which installs new releases itself.";
+      line2 = "Update the game from RecompLauncher.";
       labels = {"OK"};
       break;
     case State::kAvailable:
@@ -11669,10 +12131,16 @@ inline void PerfectDarkUpdateDialog::OnDraw(ImGuiIO& io) {
         labels = {"OK"};
       } else {
         line1 = "Version " + status.latest + " is available. You have " + current + ".";
+#if defined(_WIN32)
         line2 = "The game closes, the update downloads" +
                 (status.size ? fmt::format(" ({:.0f} MB)", status.size / 1048576.0) : std::string()) +
                 " and installs, then you can play. Your saves and settings are kept.";
         labels = {"Update now", "Not now"};
+#else
+        line2 = "Download the Linux release from its page and extract it over this folder. "
+                "Your saves and settings are kept.";
+        labels = {"Open the page", "Not now"};
+#endif
       }
       break;
   }
@@ -11691,9 +12159,14 @@ inline void PerfectDarkUpdateDialog::OnDraw(ImGuiIO& io) {
   bool finish = false;
   if (chosen_ >= 0 && !any_held) {
     if (offer && chosen_ == 0) {
+#if defined(_WIN32)
       if (PerfectDarkApp::RestartIsSafe()) PerfectDarkApp::StartUpdater();
       blocked_ = true;  // asks to quit to the main menu first
       selected_ = 0;
+#else
+      PerfectDarkApp::OpenReleasePage();
+      finish = true;
+#endif
     } else {
       finish = true;
     }

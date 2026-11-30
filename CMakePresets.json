@@ -40,11 +40,40 @@
             "displayName": "Windows AMD64 RelWithDebInfo",
             "inherits": "windows-base",
             "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" }
+        },
+        {
+            "name": "linux-base",
+            "hidden": true,
+            "description": "Clang and Ninja on Linux (experimental): ReXGlue from the rexglue-sdk submodule plus patches/rexglue.patch, Vulkan only, x86-64-v3. Build in Ubuntu 24.04 (or newer) with clang 20; the result needs glibc 2.38+.",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/out/build/${presetName}",
+            "cacheVariables": {
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_CXX_COMPILER": "clang++",
+                "CMAKE_LINKER_TYPE": "LLD",
+                "CMAKE_C_FLAGS": "-march=x86-64-v3",
+                "CMAKE_CXX_FLAGS": "-march=x86-64-v3",
+                "REXSDK_DIR": "${sourceDir}/rexglue-sdk",
+                "REXGLUE_USE_VULKAN": "ON",
+                "REXGLUE_ENABLE_TRACY": "OFF"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            }
+        },
+        {
+            "name": "linux-amd64-release",
+            "displayName": "Linux AMD64 Release",
+            "inherits": "linux-base",
+            "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
         }
     ],
     "buildPresets": [
         { "name": "win-amd64-debug", "configurePreset": "win-amd64-debug" },
         { "name": "win-amd64-release", "configurePreset": "win-amd64-release" },
-        { "name": "win-amd64-relwithdebinfo", "configurePreset": "win-amd64-relwithdebinfo" }
+        { "name": "win-amd64-relwithdebinfo", "configurePreset": "win-amd64-relwithdebinfo" },
+        { "name": "linux-amd64-release", "configurePreset": "linux-amd64-release" }
     ]
 }

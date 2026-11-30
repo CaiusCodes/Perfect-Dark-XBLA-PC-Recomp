@@ -219,6 +219,16 @@ DISPLAY
   without losing the shadows above it. Each is Off, Light, Normal or Heavy,
   both start Off, and changes apply at once.
 
+  Frame Smoothing (Settings > Graphics) shows more pictures a second than the
+  game's 60, for high refresh rate screens: Off, Auto, 2x (up to 120 a second)
+  or 4x (up to 240). The game itself still runs at 60 exactly as before, so
+  gameplay, difficulty and online play are unchanged; the extra pictures are
+  drawn between the game's own frames. Auto matches your screen (nothing below
+  100 Hz), and no setting sends more pictures than your screen can show. It
+  adds a little input delay (about 9 ms at 2x) and uses spare graphics card
+  power: a busy PC shows fewer extra pictures, never a slower game. It starts
+  Off, is off in split-screen, and Vulkan shows up to 2x.
+
   F12 saves a screenshot to resources\userdata\screenshots.
 
   Settings > Graphics > Graphics API picks DirectX 12 or Vulkan. In
@@ -535,6 +545,17 @@ REPORTING A PROBLEM
   The detailed log records every slow frame and what the game was waiting
   on, how the game, the graphics card and the screen kept time, and in
   multiplayer the packet timing to each player.
+
+PLAYING THROUGH RECOMPLAUNCHER
+The release carries recomplauncher.json, so RecompLauncher can set the game up
+from your own package (it runs this folder's setup for you), show a few of its
+settings and back up your saves. Started from RecompLauncher, the game's own
+Check for Updates is off: RecompLauncher installs new releases itself.
+
+THANKS
+parabolee of Retro Foundry, for testing every texture-pack build, the texture
+mapping between the N64 PC port and this version, and the Perfect Dark Plus
+HD texture packs (github.com/retro-foundry/Perfect-Dark-Plus-HD-Textures).
 
 LEGAL
 Perfect Dark, Xbox, Xbox 360 and related names and marks belong to their

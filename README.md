@@ -15,7 +15,7 @@ tip me on [Ko-fi](https://ko-fi.com/caiuscodes).
 
 ## Download & Installation
 
-**[Download the latest release](https://github.com/CaiusCodes/Perfect-Dark-XBLA-PC-Recomp/releases)**
+**[Download the latest release](https://github.com/CaiusCodes/Perfect-Dark-XBLA-PC-Recomp/releases)**: the Windows ZIP, or the Linux / Steam Deck `linux-x86_64.tar.gz` (experimental, see [below](#linux-and-steam-deck-experimental)).
 
 1. Download the latest ZIP and extract it to a folder of your choice.
 2. Run `Perfect Dark.exe`.
@@ -37,6 +37,16 @@ After setup, simply run `Perfect Dark.exe` to play. Your original game package i
 - Your own Perfect Dark XBLA package (Title ID `584109C2`)
 
 Supported packages begin with `4287CC74` (original release) or `8292DB97` (re-release).
+
+### Linux and Steam Deck (experimental)
+
+A native Linux build: no Proton or Wine needed. Tested on the Steam Deck (SteamOS 3.8).
+
+1. Download the `linux-x86_64.tar.gz` and extract it. You get one folder, `Perfect Dark`.
+2. Run `Perfect Dark.sh` (double-click it, or `./"Perfect Dark.sh"` in a terminal). The first time it asks for your package (or finds it next to the script or in Downloads) and imports it; Python 3 is needed for that step.
+3. On the Steam Deck, do this once in desktop mode, then add `Perfect Dark.sh` to Steam as a non-Steam game (no Proton) and play it in Game Mode.
+
+Needs 64-bit Linux with glibc 2.38 or newer (SteamOS 3.6+, current Arch / CachyOS, Fedora 39+, Ubuntu 24.04+) and a Vulkan driver (Mesa; NVIDIA is untested). The `README.txt` inside has the details. The Windows release also runs under Proton, where it picks Vulkan by itself.
 
 ## Features
 
@@ -225,6 +235,29 @@ zipping it audits the folder: forbidden file types, a byte comparison against
 your extracted game, and a scan for personal paths. The version comes from the
 `VERSION` file. Keep the ZIP's name when publishing a release: Check for
 Updates looks for exactly that asset.
+
+### Building on Linux (experimental)
+
+The same steps with the `linux-amd64-release` preset, in Ubuntu 24.04 or newer
+(the release is built in an Ubuntu 24.04 container, so it runs on glibc 2.38+)
+with clang 20, lld 20, CMake, Ninja, Python 3, patchelf and the X11, Wayland,
+Vulkan and audio development packages SDL needs. Extract your package with
+`python3 tools/extract_stfs.py <your package> game`, then:
+
+```sh
+cmake --preset linux-amd64-release
+cmake --build --preset linux-amd64-release --target perfect_dark_codegen
+cmake --preset linux-amd64-release
+cmake --build --preset linux-amd64-release
+tools/make_linux_release.sh out/build/linux-amd64-release
+```
+
+The last step makes `out/release/Perfect-Dark-XBLA-PC-Recomp-v<version>-linux-x86_64.tar.gz`:
+one `Perfect Dark` folder with the launcher script (`Perfect Dark.sh`, which
+imports the player's package with `tools/extract_stfs.py`), README, licences and
+`resources/runtime` (the game, its `.so` files and DXC's `libdxcompiler.so`, all
+found through `$ORIGIN`). It audits the folder too: no game data, no build
+paths, no other library search paths.
 
 ## Licence and Credits
 

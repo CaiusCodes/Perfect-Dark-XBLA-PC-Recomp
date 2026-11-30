@@ -55,6 +55,9 @@ std::string PresenterDeviceName(rex::ui::Presenter* presenter);
 bool Setup(const Renderer& renderer, rex::ui::Presenter* presenter, uint32_t width, uint32_t height,
            const std::vector<uint8_t>& output_spirv, uint32_t constants_size);
 
+// The shared frames in use: 3 (as before frame smoothing) or 6 while it is on (made the first time).
+bool SetFrames(uint32_t n);
+
 // The next shared frame, waiting until the presenter has finished reading it.
 uint32_t NextFrame();
 
