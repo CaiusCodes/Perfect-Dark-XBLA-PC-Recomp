@@ -66,6 +66,16 @@ it is a Linux program.
 The game runs at 60 frames per second. In Game Mode, setting the screen to
 60 Hz in the Quick Access menu (Performance) gives the smoothest motion.
 
+MULTIPLAYER
+-----------
+
+LAN and Direct Connect work as on Windows, and Linux, Steam Deck and Windows
+players can play together, as long as everyone has the same version of the
+game (older versions use other ports and can't see newer ones). The game uses
+UDP ports 21000, 21001 and 3076. If your distribution runs a firewall
+(firewalld, ufw), allow those ports for LAN play. Direct Connect over the
+internet needs the host's router to forward them to the host's computer.
+
 CONTROLS AND SETTINGS
 ---------------------
 

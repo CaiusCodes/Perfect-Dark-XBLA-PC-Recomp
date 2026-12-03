@@ -3386,7 +3386,7 @@ class PerfectDarkApp : public rex::ReXApp {
           ctx.r5.u64 = r5;
         } else {
           netplay::ShowNotice("No game answered at " + last_direct_address_ +
-                              " - check the address, and that the host has UDP 1000, 1001 and 3076 open");
+                              " - check the address, and that the host has UDP 21000, 21001 and 3076 open");
         }
       }
     }

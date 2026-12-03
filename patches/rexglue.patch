@@ -9197,10 +9197,10 @@ index 0f6aa34..751e9df 100644
  REX_EXPORT_STUB(__imp__NetDll_XmlDownloadGetReceivedDataSize);
 diff --git a/src/kernel/xam/xam_netplay.cpp b/src/kernel/xam/xam_netplay.cpp
 new file mode 100644
-index 0000000..3d09612
+index 0000000..de7bbd8
 --- /dev/null
 +++ b/src/kernel/xam/xam_netplay.cpp
-@@ -0,0 +1,2061 @@
+@@ -0,0 +1,2150 @@
 +/**
 + * ReXGlue runtime - Xbox LIVE Private Match over the local network.
 + * See rex/kernel/xam/netplay.h.
@@ -9240,6 +9240,8 @@ index 0000000..3d09612
 +#pragma comment(lib, "iphlpapi.lib")
 +#else
 +#include <arpa/inet.h>
++#include <ifaddrs.h>
++#include <net/if.h>
 +#include <netdb.h>
 +#include <netinet/in.h>
 +#include <sys/select.h>
@@ -9287,7 +9289,11 @@ index 0000000..3d09612
 +constexpr uint16_t kDiscoveryPort = 3076;
 +constexpr uint32_t kQueryMagic = 0x50444D51;   // "PDMQ"
 +constexpr uint32_t kAnswerMagic = 0x50444D41;  // "PDMA"
-+constexpr uint32_t kProtocolVersion = 1;
++// 2: the game's ports below 1024 moved up by 20000 on every platform (xsocket.cpp
++// HostPort), so Linux can play; version 1 copies can't reach them. A search also
++// sends a version 1 query, so an older copy's match can be named in a notice.
++constexpr uint32_t kProtocolVersion = 2;
++constexpr uint32_t kOldProtocolVersion = 1;
 +// Answer: magic, version, XSESSION_INFO, host XUID, host name.
 +constexpr size_t kAnswerSize = 8 + kSessionInfoSize + 8 + 16;
 +// Answer extension for the server browser (older copies stop reading at
@@ -9443,9 +9449,59 @@ index 0000000..3d09612
 +      }
 +    }
 +  }
++#else
++  // Each interface that is up and can broadcast (Wi-Fi and Ethernet both, on a docked Deck).
++  ifaddrs* list = nullptr;
++  if (getifaddrs(&list) != 0) {
++    return result;
++  }
++  for (ifaddrs* i = list; i; i = i->ifa_next) {
++    if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !i->ifa_broadaddr ||
++        !(i->ifa_flags & IFF_UP) || !(i->ifa_flags & IFF_BROADCAST) || (i->ifa_flags & IFF_LOOPBACK)) {
++      continue;
++    }
++    const uint32_t h = ntohl(reinterpret_cast<sockaddr_in*>(i->ifa_addr)->sin_addr.s_addr);
++    const uint32_t broadcast = reinterpret_cast<sockaddr_in*>(i->ifa_broadaddr)->sin_addr.s_addr;
++    if ((h >> 24) == 127 || (h >> 16) == 0xA9FE || broadcast == 0 || broadcast == htonl(INADDR_BROADCAST)) {
++      continue;
++    }
++    if (std::find(result.begin(), result.end(), broadcast) == result.end()) {
++      result.push_back(broadcast);
++    }
++  }
++  freeifaddrs(list);
 +#endif
 +  return result;
 +}
++
++#if !REX_PLATFORM_WIN32
++// This machine's IPv4 addresses from its network interfaces (up, not loopback or link-local),
++// network byte order. Looking up the host name instead finds 127.0.1.1 on distributions that put
++// it in /etc/hosts (Debian, Ubuntu, Mint), which other players can't reach.
++std::vector<uint32_t> InterfaceAddresses() {
++  std::vector<uint32_t> result;
++  ifaddrs* list = nullptr;
++  if (getifaddrs(&list) != 0) {
++    return result;
++  }
++  for (ifaddrs* i = list; i; i = i->ifa_next) {
++    if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !(i->ifa_flags & IFF_UP) ||
++        (i->ifa_flags & IFF_LOOPBACK)) {
++      continue;
++    }
++    const uint32_t ina = reinterpret_cast<sockaddr_in*>(i->ifa_addr)->sin_addr.s_addr;
++    const uint32_t h = ntohl(ina);
++    if ((h >> 24) == 127 || (h >> 16) == 0xA9FE) {
++      continue;
++    }
++    if (std::find(result.begin(), result.end(), ina) == result.end()) {
++      result.push_back(ina);
++    }
++  }
++  freeifaddrs(list);
++  return result;
++}
++#endif
 +
 +void PostNotice(std::string text);
 +
@@ -9799,6 +9855,16 @@ index 0000000..3d09612
 +    } else if (ParseIPv4(REXCVAR_GET(net_address), &configured)) {
 +      id.addresses.push_back(configured);
 +    } else {
++#if !REX_PLATFORM_WIN32
++      for (const uint32_t ina : InterfaceAddresses()) {
++        // Radmin VPN (26.0.0.0/8) first, as below.
++        if ((ntohl(ina) >> 24) == 26) {
++          id.addresses.insert(id.addresses.begin(), ina);
++        } else {
++          id.addresses.push_back(ina);
++        }
++      }
++#endif
 +      char host[256] = {};
 +      addrinfo hints = {};
 +      hints.ai_family = AF_INET;
@@ -10329,6 +10395,10 @@ index 0000000..3d09612
 +  uint8_t query[8];
 +  PutBE32(query, kQueryMagic);
 +  PutBE32(query + 4, kProtocolVersion);
++  uint8_t old_query[8];
++  PutBE32(old_query, kQueryMagic);
++  PutBE32(old_query + 4, kOldProtocolVersion);
++  std::string old_host;  // an older version's match that answered (it can't be joined)
 +  std::vector<Candidate> found;
 +  // Asking hosts directly ends once each has answered.
 +  auto everyone_answered = [&] { return direct && found.size() >= targets.size(); };
@@ -10341,6 +10411,7 @@ index 0000000..3d09612
 +    }
 +    for (uint32_t ina : targets) {
 +      send_to(ina, query, sizeof(query));
++      if (!relay) send_to(ina, old_query, sizeof(old_query));
 +    }
 +    const auto sent_at = std::chrono::steady_clock::now();
 +    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
@@ -10348,6 +10419,18 @@ index 0000000..3d09612
 +      uint8_t answer[kAnswerExtSize + 16];
 +      uint32_t from_ina = 0;
 +      const int received = receive(100, answer, sizeof(answer), &from_ina);
++      if (received >= int(kAnswerSize) && GetBE32(answer) == kAnswerMagic &&
++          GetBE32(answer + 4) == kOldProtocolVersion) {
++        if (old_host.empty()) {
++          char name[17] = {};
++          std::memcpy(name, answer + 16 + kSessionInfoSize, 16);
++          old_host = name[0] ? std::string(name) : FormatIPv4(from_ina);
++          REXKRNL_INFO("[netplay] {}'s match at {} is an older version of the game (protocol {}): it "
++                       "can't be joined",
++                       old_host, FormatIPv4(from_ina), kOldProtocolVersion);
++        }
++        continue;
++      }
 +      if (received < int(kAnswerSize) || GetBE32(answer) != kAnswerMagic ||
 +          GetBE32(answer + 4) != kProtocolVersion) {
 +        continue;
@@ -10400,15 +10483,21 @@ index 0000000..3d09612
 +  std::lock_guard<std::mutex> lock(session_mutex);
 +  if (browse) {
 +    REXKRNL_INFO("[netplay] server browser: {} match(es) on {}", found.size(), where);
++    // An older copy's match isn't listed (it can't be joined): say why it's missing.
++    if (!old_host.empty()) {
++      PostNotice(old_host + "'s game is an older version - both players need the latest version");
++    }
 +    browse_results = std::move(found);
 +    return !browse_results.empty();
 +  }
 +  if (found.empty()) {
 +    seeking = false;
 +    REXKRNL_INFO("[netplay] no Private Match answered on {}", where);
-+    std::string text = direct  ? "No game answered at " + where
-+                       : relay ? std::string("No online match found")
-+                               : std::string("No game found on your network");
++    std::string text = !old_host.empty()
++                           ? old_host + "'s game is an older version - both players need the latest version"
++                       : direct ? "No game answered at " + where
++                       : relay  ? std::string("No online match found")
++                                : std::string("No game found on your network");
 +    if (hosting) {
 +      text += " - friends can join your match instead";
 +    }
@@ -12044,7 +12133,7 @@ index ca7f4e8..a90f9ec 100644
  }
  
 diff --git a/src/system/xsocket.cpp b/src/system/xsocket.cpp
-index 0b44e06..d0c99bf 100644
+index 0b44e06..e50b64c 100644
 --- a/src/system/xsocket.cpp
 +++ b/src/system/xsocket.cpp
 @@ -9,6 +9,8 @@
@@ -12065,7 +12154,7 @@ index 0b44e06..d0c99bf 100644
  
  // Standard socket types used by Xbox API emulation
  #if REX_PLATFORM_WIN32
-@@ -28,9 +32,462 @@
+@@ -28,9 +32,482 @@
  #include <arpa/inet.h>
  #include <netinet/in.h>
  #include <netinet/ip.h>
@@ -12415,6 +12504,26 @@ index 0b44e06..d0c99bf 100644
 +                    "Bind guest sockets that ask for any address to loopback only, so the "
 +                    "game never needs a firewall exception. Turn off for LAN play.");
 +
++// A title's ports below 1024 (Perfect Dark's System Link ports 1000 / 1001) are
++// privileged on Linux: an ordinary program can't bind them (EACCES with the
++// default net.ipv4.ip_unprivileged_port_start = 1024), so LAN and Direct Connect
++// play was impossible there. On every platform the native socket now uses the
++// title's port + kLowPortShift (1000 -> 21000), on both ends: binds and
++// destinations are moved up, received source ports moved back down, so the title
++// only ever sees its own numbers. Both machines must do it (the Private Match
++// protocol version went to 2 with it, xam_netplay.cpp). 20001-21023 is clear of
++// the systems' ephemeral ranges (Linux 32768+, Windows 49152+), the discovery port
++// 3076 and the relay's 30760. The relay's virtual LAN (internet play) binds
++// nothing and keeps the title's numbers.
++constexpr uint16_t kLowPortShift = 20000;
++static uint16_t HostPort(uint16_t title_port) {
++  return title_port != 0 && title_port < 1024 ? uint16_t(title_port + kLowPortShift) : title_port;
++}
++static uint16_t TitlePort(uint16_t host_port) {
++  return host_port > kLowPortShift && host_port < kLowPortShift + 1024 ? uint16_t(host_port - kLowPortShift)
++                                                                       : host_port;
++}
++
 +namespace {
 +
 +// Binds a socket the guest never bound to 127.0.0.1 on an ephemeral port.
@@ -12528,7 +12637,7 @@ index 0b44e06..d0c99bf 100644
  namespace rex::system {
  
  XSocket::XSocket(KernelState* kernel_state) : XObject(kernel_state, kObjectType) {}
-@@ -61,7 +518,23 @@ X_STATUS XSocket::Initialize(AddressFamily af, Type type, Protocol proto) {
+@@ -61,7 +538,23 @@ X_STATUS XSocket::Initialize(AddressFamily af, Type type, Protocol proto) {
  }
  
  X_STATUS XSocket::Close() {
@@ -12552,7 +12661,7 @@ index 0b44e06..d0c99bf 100644
    if (ret != 0) {
      return X_STATUS_UNSUCCESSFUL;
    }
-@@ -91,6 +564,22 @@ X_STATUS XSocket::SetOption(uint32_t level, uint32_t optname, void* optval_ptr,
+@@ -91,6 +584,22 @@ X_STATUS XSocket::SetOption(uint32_t level, uint32_t optname, void* optval_ptr,
  }
  
  X_STATUS XSocket::IOControl(uint32_t cmd, uint8_t* arg_ptr) {
@@ -12575,19 +12684,29 @@ index 0b44e06..d0c99bf 100644
    int ret = rex::net::socket_ioctl(native_handle_, cmd, arg_ptr);
    if (ret < 0) {
      // TODO: Get last error
-@@ -101,6 +590,11 @@ X_STATUS XSocket::IOControl(uint32_t cmd, uint8_t* arg_ptr) {
+@@ -101,7 +610,20 @@ X_STATUS XSocket::IOControl(uint32_t cmd, uint8_t* arg_ptr) {
  }
  
  X_STATUS XSocket::Connect(N_XSOCKADDR* name, int name_len) {
+-  int ret = connect(native_handle_, (sockaddr*)name, name_len);
 +  // An outgoing TCP connect never prompts; a "connected" UDP socket still
 +  // receives, so it is kept local like any other unbound datagram socket.
 +  if (type_ == SOCK_DGRAM) {
 +    KeepUnboundSocketLocal(native_handle_, af_, bound_, bound_port_, "connect");
 +  }
-   int ret = connect(native_handle_, (sockaddr*)name, name_len);
++  // An IPv4 destination below port 1024 is the other machine's moved port (HostPort).
++  N_XSOCKADDR_IN host_name = {};
++  sockaddr* connect_name = reinterpret_cast<sockaddr*>(name);
++  if (name && af_ == AF_INET && name_len >= int(sizeof(N_XSOCKADDR_IN))) {
++    host_name = *reinterpret_cast<N_XSOCKADDR_IN*>(name);
++    host_name.sin_port = HostPort(uint16_t(host_name.sin_port));
++    connect_name = reinterpret_cast<sockaddr*>(&host_name);
++  }
++  int ret = connect(native_handle_, connect_name, name_len);
    if (ret < 0) {
      return X_STATUS_UNSUCCESSFUL;
-@@ -109,9 +603,160 @@ X_STATUS XSocket::Connect(N_XSOCKADDR* name, int name_len) {
+   }
+@@ -109,9 +631,175 @@ X_STATUS XSocket::Connect(N_XSOCKADDR* name, int name_len) {
    return X_STATUS_SUCCESS;
  }
  
@@ -12664,10 +12783,12 @@ index 0b44e06..d0c99bf 100644
 +  name.sin_addr = requested_addr_;
 +  name.sin_port = requested_port_;
 +  ApplyBindRules(&name);
++  name.sin_port = HostPort(uint16_t(requested_port_));  // (the title's port is kept in bound_port_)
 +  if (bind(replacement, reinterpret_cast<sockaddr*>(&name), sizeof(name)) == 0) {
 +    bound_ = true;
-+    bound_port_ = name.sin_port;
-+    REXLOG_INFO("[net] port {} bound again for the online change", uint16_t(name.sin_port));
++    bound_port_ = requested_port_;
++    REXLOG_INFO("[net] port {} bound again for the online change (as {})", uint16_t(requested_port_),
++                uint16_t(name.sin_port));
 +    return true;
 +  }
 +  // Fall back to where it was, so the game is left with a working socket.
@@ -12675,10 +12796,10 @@ index 0b44e06..d0c99bf 100644
 +  N_XSOCKADDR_IN local = {};
 +  local.sin_family = AF_INET;
 +  local.sin_addr = uint32_t(INADDR_LOOPBACK);
-+  local.sin_port = requested_port_;
++  local.sin_port = HostPort(uint16_t(requested_port_));
 +  if (bind(replacement, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == 0) {
 +    bound_ = true;
-+    bound_port_ = local.sin_port;
++    bound_port_ = requested_port_;
 +  } else {
 +    bound_ = false;
 +  }
@@ -12713,6 +12834,7 @@ index 0b44e06..d0c99bf 100644
 +}
 +
  X_STATUS XSocket::Bind(N_XSOCKADDR_IN* name, int name_len) {
+-  int ret = bind(native_handle_, (sockaddr*)name, name_len);
 +  // Binding to "any address" (or a LAN address) is what makes Windows Firewall
 +  // ask the player for network access the first time the game runs. Nothing a
 +  // single-machine session does needs other hosts to reach it, so while
@@ -12742,13 +12864,26 @@ index 0b44e06..d0c99bf 100644
 +    bound_generation_ = NetplayGeneration();
 +  }
 +  ApplyBindRules(name);
-   int ret = bind(native_handle_, (sockaddr*)name, name_len);
++  // The native bind uses a copy with a port below 1024 moved up (HostPort): the
++  // title's own struct keeps its number.
++  N_XSOCKADDR_IN host_name = {};
++  sockaddr* bind_name = reinterpret_cast<sockaddr*>(name);
++  if (name && af_ == AF_INET && name_len >= int(sizeof(N_XSOCKADDR_IN))) {
++    host_name = *name;
++    host_name.sin_port = HostPort(uint16_t(name->sin_port));
++    bind_name = reinterpret_cast<sockaddr*>(&host_name);
++    if (uint16_t(host_name.sin_port) != uint16_t(name->sin_port)) {
++      REXLOG_INFO("[net] port {} bound as {} (ports below 1024 are moved up on every platform)",
++                  uint16_t(name->sin_port), uint16_t(host_name.sin_port));
++    }
++  }
++  int ret = bind(native_handle_, bind_name, name_len);
    if (ret < 0) {
 +    REXLOG_INFO("[net] bind to port {} failed", name ? uint16_t(name->sin_port) : 0);
      return X_STATUS_UNSUCCESSFUL;
    }
  
-@@ -122,6 +767,7 @@ X_STATUS XSocket::Bind(N_XSOCKADDR_IN* name, int name_len) {
+@@ -122,6 +810,7 @@ X_STATUS XSocket::Bind(N_XSOCKADDR_IN* name, int name_len) {
  }
  
  X_STATUS XSocket::Listen(int backlog) {
@@ -12756,7 +12891,7 @@ index 0b44e06..d0c99bf 100644
    int ret = listen(native_handle_, backlog);
    if (ret < 0) {
      return X_STATUS_UNSUCCESSFUL;
-@@ -163,6 +809,7 @@ int XSocket::Recv(uint8_t* buf, uint32_t buf_len, uint32_t flags) {
+@@ -163,6 +852,7 @@ int XSocket::Recv(uint8_t* buf, uint32_t buf_len, uint32_t flags) {
  
  int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_IN* from,
                        uint32_t* from_len) {
@@ -12764,7 +12899,7 @@ index 0b44e06..d0c99bf 100644
    // Pop from secure packets first
    // TODO(DrChat): Enable when I commit XNet
    /*
-@@ -186,14 +833,138 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADD
+@@ -186,14 +876,138 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADD
    }
    */
  
@@ -12831,7 +12966,7 @@ index 0b44e06..d0c99bf 100644
 +      if (from) {
 +        from->sin_family = AF_INET;
 +        from->sin_addr = ntohl(picked.src_ina);
-+        from->sin_port = picked.src_port;
++        from->sin_port = TitlePort(picked.src_port);
 +        std::memset(from->x_sin_zero, 0, sizeof(from->x_sin_zero));
 +      }
 +      if (from_len) *from_len = sizeof(sockaddr_in);
@@ -12900,11 +13035,11 @@ index 0b44e06..d0c99bf 100644
      from->sin_family = nfrom.sin_family;
      from->sin_addr = ntohl(nfrom.sin_addr.s_addr);  // BE <- BE
 -    from->sin_port = nfrom.sin_port;
-+    from->sin_port = ntohs(nfrom.sin_port);  // BE <- BE
++    from->sin_port = TitlePort(ntohs(nfrom.sin_port));  // BE <- BE; a moved port back to the title's
      std::memset(from->x_sin_zero, 0, sizeof(from->x_sin_zero));
    }
  
-@@ -204,12 +975,186 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADD
+@@ -204,12 +1018,186 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADD
    return ret;
  }
  
@@ -13031,8 +13166,8 @@ index 0b44e06..d0c99bf 100644
 +      }
 +    }
 +  }).detach();
- }
- 
++}
++
 +// Returns true when the packet has been taken over by the test link.
 +bool SimHoldPacket(uintptr_t handle, const sockaddr_in& to, const uint8_t* data, uint32_t len) {
 +  const int latency = int(REXCVAR_GET(net_sim_latency));
@@ -13082,8 +13217,8 @@ index 0b44e06..d0c99bf 100644
 +                     [](const SimPacket& a, const SimPacket& b) { return a.due < b.due; });
 +  }
 +  return true;
-+}
-+
+ }
+ 
 +}  // namespace
 +
  int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_IN* to,
@@ -13092,7 +13227,7 @@ index 0b44e06..d0c99bf 100644
    // Send 2 copies of the packet: One to XNet (for network security) and an
    // unencrypted copy for other Xenia hosts.
    // TODO(DrChat): Enable when I commit XNet.
-@@ -221,15 +1166,120 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_
+@@ -221,15 +1209,120 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_
    }
    */
  
@@ -13124,11 +13259,9 @@ index 0b44e06..d0c99bf 100644
 +    nto.sin_addr.s_addr = htonl(uint32_t(to->sin_addr));
      nto.sin_family = to->sin_family;
 -    nto.sin_port = to->sin_port;
-+    nto.sin_port = htons(uint16_t(to->sin_port));
-   }
- 
--  return sendto(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,
--                to ? (sockaddr*)&nto : nullptr, to_len);
++    nto.sin_port = htons(HostPort(uint16_t(to->sin_port)));  // a port below 1024 moved up
++  }
++
 +  int sent;
 +  const auto send_began = std::chrono::steady_clock::now();
 +  std::vector<uint8_t> tagged;
@@ -13157,7 +13290,7 @@ index 0b44e06..d0c99bf 100644
 +      REXLOG_INFO("[pkt] the operating system held this send for {:.1f} ms ({} bytes)", held,
 +                  buf_len);
 +    }
-+  }
+   }
 +  if (to && sent >= 0 && NetStatsOn() && rex::kernel::xam::netplay::Enabled()) {
 +    NoteNetFlow(true, "send", nto.sin_addr.s_addr, ntohs(nto.sin_port), buf_len);
 +  }
@@ -13191,7 +13324,9 @@ index 0b44e06..d0c99bf 100644
 +  }
 +  return sent;
 +}
-+
+ 
+-  return sendto(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,
+-                to ? (sockaddr*)&nto : nullptr, to_len);
 +// Gives the socket a port on the relay's virtual LAN (a free one if the title
 +// never bound it) and has the relay thread queue that port's packets here.
 +void XSocket::RelayEnsurePort() {

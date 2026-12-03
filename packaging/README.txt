@@ -455,7 +455,12 @@ MULTIPLAYER
   same virtual network, one player hosts, the others choose LAN. If a virtual
   network doesn't show the game, use Direct Connect with the host's address
   on it. Direct Connect over the internet needs the host's router to forward
-  UDP ports 1000, 1001 and 3076 to the host's PC.
+  UDP ports 21000, 21001 and 3076 to the host's PC.
+
+  Everyone in a match needs the same version of the game: from this version
+  on the game uses ports 21000 / 21001 instead of 1000 / 1001 (so Linux
+  players can join in), and older versions can't see or join newer ones. The
+  LAN list says when it finds a game from an older version.
 
   While you host, the lobby shows Your Address: this PC's addresses, each
   named by its network (LAN, Wi-Fi, Hamachi, ZeroTier...). Open it and pick
