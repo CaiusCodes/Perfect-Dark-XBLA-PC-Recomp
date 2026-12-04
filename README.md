@@ -242,12 +242,14 @@ The same steps with the `linux-amd64-release` preset, in Ubuntu 24.04 or newer
 (the release is built in an Ubuntu 24.04 container, so it runs on glibc 2.38+)
 with clang 20, lld 20, CMake, Ninja, Python 3, patchelf and the X11, Wayland,
 Vulkan and audio development packages SDL needs. Extract your package with
-`python3 tools/extract_stfs.py <your package> game`, then:
+`python3 tools/extract_stfs.py <your package> game`, then (Ubuntu's clang 20 is
+called `clang-20` / `clang++-20`; drop the two `-D` options where plain `clang` is
+clang 18 or newer):
 
 ```sh
-cmake --preset linux-amd64-release
+cmake --preset linux-amd64-release -DCMAKE_C_COMPILER=clang-20 -DCMAKE_CXX_COMPILER=clang++-20
 cmake --build --preset linux-amd64-release --target perfect_dark_codegen
-cmake --preset linux-amd64-release
+cmake --preset linux-amd64-release -DCMAKE_C_COMPILER=clang-20 -DCMAKE_CXX_COMPILER=clang++-20
 cmake --build --preset linux-amd64-release
 tools/make_linux_release.sh out/build/linux-amd64-release
 ```

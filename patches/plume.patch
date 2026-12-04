@@ -24,7 +24,7 @@ index dcae4e3..8e04e04 100644
      }
  
 diff --git a/plume_vulkan.cpp b/plume_vulkan.cpp
-index 11abda8..5c47007 100644
+index 11abda8..47ea4df 100644
 --- a/plume_vulkan.cpp
 +++ b/plume_vulkan.cpp
 @@ -93,6 +93,14 @@ namespace plume {
@@ -42,7 +42,20 @@ index 11abda8..5c47007 100644
      };
  
      // Common functions.
-@@ -4520,8 +4528,10 @@ namespace plume {
+@@ -2727,7 +2735,11 @@ namespace plume {
+     void VulkanQueryPool::queryResults() {
+ 	    VkResult res = vkGetQueryPoolResults(device->vk, vk, 0, uint32_t(results.size()), sizeof(uint64_t) * results.size(), results.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+         if (res != VK_SUCCESS) {
+-            fprintf(stderr, "vkGetQueryPoolResults failed with error code 0x%X.\n", res);
++            // VK_NOT_READY: the GPU hasn't finished the queries yet (the caller reads without
++            // waiting); the last results stay. Only a real failure is worth a message.
++            if (res != VK_NOT_READY) {
++                fprintf(stderr, "vkGetQueryPoolResults failed with error code 0x%X.\n", res);
++            }
+             return;
+         }
+ 
+@@ -4520,8 +4532,10 @@ namespace plume {
  #   if PLUME_SDL_VULKAN_ENABLED
          // Which surface extension this yields depends on the video driver SDL
          // picked, so the platform choice happens here rather than at compile time.
