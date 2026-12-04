@@ -277,10 +277,17 @@ inline int CompareVersions(std::string a, std::string b) {
 // ---------------------------------------------------------------- HTTP --
 // GET `url` (following redirects) into `body` or, with `file`, into that
 // file. `progress(done, total)` (total 0 if unknown) may return false to stop.
+// `resume_from` (with `file`, written up to there and positioned at its end): asks
+// for the rest only (Range); a server that sends the whole file instead (200) has the
+// file emptied first. `*resumed` = where this answer started (resume_from or 0).
+// done / total count from the file's start.
 #if !defined(_WIN32)
-// Linux: curl (every desktop distribution and SteamOS have it), into `body` only.
+// Linux: curl (every desktop distribution and SteamOS have it), into `body` only (the texture
+// pack downloader runs curl into its file itself: pd_pack_download.cpp).
 inline bool HttpGet(const std::wstring& url, const std::wstring& agent, std::string* body, HANDLE file,
-                    const std::function<bool(uint64_t, uint64_t)>&, std::string& error) {
+                    const std::function<bool(uint64_t, uint64_t)>&, std::string& error,
+                    uint64_t /*resume_from*/ = 0, uint64_t* resumed = nullptr) {
+  if (resumed) *resumed = 0;
   if (file || !body) {
     error = "downloads to a file are not supported here";
     return false;
@@ -304,7 +311,10 @@ inline bool HttpGet(const std::wstring& url, const std::wstring& agent, std::str
 }
 #else
 inline bool HttpGet(const std::wstring& url, const std::wstring& agent, std::string* body, HANDLE file,
-                    const std::function<bool(uint64_t, uint64_t)>& progress, std::string& error) {
+                    const std::function<bool(uint64_t, uint64_t)>& progress, std::string& error,
+                    uint64_t resume_from = 0, uint64_t* resumed = nullptr) {
+  if (resumed) *resumed = 0;
+  if (!file) resume_from = 0;
   URL_COMPONENTS parts = {sizeof(parts)};
   wchar_t host[256] = {}, path[4096] = {};
   parts.lpszHostName = host;
@@ -344,16 +354,29 @@ inline bool HttpGet(const std::wstring& url, const std::wstring& agent, std::str
       error = "could not reach the server";
       break;
     }
-    const wchar_t* headers = L"Accept: application/vnd.github+json, application/octet-stream\r\n";
-    if (!WinHttpSendRequest(request, headers, DWORD(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+    std::wstring headers = L"Accept: application/vnd.github+json, application/octet-stream\r\n";
+    if (resume_from) headers += L"Range: bytes=" + std::to_wstring(resume_from) + L"-\r\n";
+    if (!WinHttpSendRequest(request, headers.c_str(), DWORD(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(request, nullptr)) {
-      error = "could not reach GitHub (no internet connection?)";
+      error = "could not reach GitHub (no internet connection?) (WinHTTP " + std::to_string(GetLastError()) + ")";
       break;
     }
     DWORD status = 0, size = sizeof(status);
     WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
                         &status, &size, WINHTTP_NO_HEADER_INDEX);
-    if (status != 200) {
+    uint64_t start = 0;
+    if (resume_from && status == 206) {
+      start = resume_from;
+    } else if (resume_from && status == 200) {
+      // The whole file again: start over.
+      LARGE_INTEGER zero{};
+      if (!SetFilePointerEx(file, zero, nullptr, FILE_BEGIN) || !SetEndOfFile(file)) {
+        error = "could not write the download (disk full?)";
+        break;
+      }
+    }
+    if (resumed) *resumed = start;
+    if (status != 200 && !(start && status == 206)) {
       error = status == 404   ? "no release was found"
               : status == 403 || status == 429 ? "GitHub is busy (too many checks); try again in an hour"
                                                : "the server answered " + std::to_string(status);
@@ -365,13 +388,14 @@ inline bool HttpGet(const std::wstring& url, const std::wstring& agent, std::str
     if (WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, length,
                             &length_size, WINHTTP_NO_HEADER_INDEX))
       total = _wcstoui64(length, nullptr, 10);
-    uint64_t done = 0;
+    if (total) total += start;
+    uint64_t done = start;
     std::vector<char> chunk(1 << 16);
     ok = true;
     for (;;) {
       DWORD got = 0;
       if (!WinHttpReadData(request, chunk.data(), DWORD(chunk.size()), &got)) {
-        error = "the download was interrupted";
+        error = "the download was interrupted (WinHTTP " + std::to_string(GetLastError()) + ")";
         ok = false;
         break;
       }

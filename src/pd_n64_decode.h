@@ -29,7 +29,23 @@ struct Image {
   uint32_t hires_crc = 0;
   uint8_t gbi_fmt = 0, gbi_siz = 0;
   uint32_t hires_pal[4] = {};
+  // The checksum also reads row padding the game never writes (HiresReadsPadding), so
+  // what it gives in an emulator depends on what PD's texture buffer held before, and
+  // hires_crc (padding as zeros) rarely is a pack's. HIRES-NOTES.md.
+  bool hires_padded = false;
+  // CI textures: the palette checksums for every entry count an emulator can hash
+  // (highest index used + 1 up to the TLUT's 16 / 256), read from the palette as the
+  // game stores it (an odd count reads on into the next entry). The palette has no
+  // padding, so these stay exact when the texture's own checksum can't be recomputed
+  // (pd_texture_packs.cpp matches leftover pictures by them).
+  std::vector<uint32_t> hires_pal_all;
 };
+
+// True when the hi-res checksum of a `w`-texel row at G_IM_SIZ `siz` reads bytes past
+// the row's own data: its byte length isn't a multiple of 4, so the last (unaligned)
+// u32 read takes in alignment bytes. PD aligns rows to 8 bytes without writing those
+// (texdecompress.c tex_align_indices); they keep whatever the stack buffer held.
+bool HiresReadsPadding(int w, int siz);
 
 // The classic hi-res texture checksum: over `h` rows of `pitch` bytes of RDRAM data
 // (big-endian bytes, as the N64 has them), each row's ((w << siz) + 1) / 2 bytes as

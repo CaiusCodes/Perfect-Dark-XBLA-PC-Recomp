@@ -258,8 +258,8 @@ DISPLAY
 
 TEXTURE PACKS AND N64 TEXTURES
   Settings > Graphics > Texture Packs. Work in progress; Plume only. The page
-  has four rows: Texture Pack 1, Texture Pack 2, Import Texture Pack... and
-  Texture Tools.
+  has five rows: Texture Pack 1, Texture Pack 2, Import Texture Pack...,
+  Download Texture Packs... and Texture Tools.
 
   Texture Pack 1 and Texture Pack 2 are the two looks the G key switches
   between, anywhere, on the fly (change the key under Settings > Keyboard &
@@ -311,6 +311,18 @@ TEXTURE PACKS AND N64 TEXTURES
   from what you import; anything else in a pack is ignored, and a .zip that
   would write outside its own folder is refused. Nothing in a pack is ever
   run.
+
+  Download Texture Packs... lists the packs this version of the game may
+  download, each a fixed file of a GitHub release whose files can't be
+  changed (an immutable release), with its size and checksum built into the
+  game. Opening the page doesn't go online. Pressing a pack asks GitHub about
+  that exact release, downloads the file (a dropped connection carries on
+  where it stopped), checks it against the built-in checksum and installs it
+  like an import; then choose it in Texture Pack 1 or 2. Press it again during
+  the download to cancel. Anything that doesn't match exactly is refused and
+  nothing is installed. The game never fetches "the latest" version: a newer
+  pack version comes with a newer game version. If the list is empty, import
+  packs you downloaded yourself with Import Texture Pack....
 
   N64 textures: once the ROM is imported, choose N64 for Texture Pack 1 or 2
   (importing it doesn't change them). N64 mode draws the N64's textures,

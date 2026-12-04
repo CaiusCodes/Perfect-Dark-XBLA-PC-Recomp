@@ -65,6 +65,7 @@
 #include "pd_n64_textures.h"   // N64 textures from the player's N64 ROM
 #include "pd_texture_packs.h"  // texture packs (Settings > Graphics > Texture Packs)
 #include "pd_texture_dump.h"   // Dump Game Textures (same page, Texture Tools)
+#include "pd_pack_download.h"  // Download Texture Packs (pinned, HANDOVER 4ec)
 #include "pd_assets_import.h"  // importing the N64 ROM and texture packs
 #include <rex/input/sdl/sdl_input_driver.h>
 #include <rex/cvar.h>
@@ -6585,6 +6586,10 @@ class PerfectDarkApp : public rex::ReXApp {
   //   import <path>[|<path>...] Import Texture Pack... with these picked (as the picker returns them:
   //                             files, or one folder): identified by content and imported (HANDOVER 4du)
   //   dumpall                   the remastered and (with a ROM) N64 dumps, as Dump All Textures did
+  //   packlist / packrows       Download Texture Packs: list the approved packs / log the rows' text
+  //   packpress <row>           press a pack's row (download it, or cancel its download)
+  //   packcancel / packdrop     cancel the download / drop its connection (it should carry on)
+  //   packpin <repo> <tag> <file> <size> <sha256>   an approved pack for this run only (HANDOVER 4ec)
   //   dumpsource <source>       Dump Game Textures...: Remastered, N64 or an installed pack's name
   //   dumpsources               log the Dump Game Textures list
   //   n64aligntest              the Japanese ROM's id matching tried on the loaded ROM with 8 made-up
@@ -6905,6 +6910,24 @@ class PerfectDarkApp : public rex::ReXApp {
                                                       pd::texpack::PacksFolder(), &name, &pictures, &message);
         REXLOG_INFO("[test] importpack: {}", message);
         if (ok) PackInstalledNow(name);
+      } else if (c.verb == "packlist" || c.verb == "packrows") {
+        pd::packdl::List();
+        std::string all;
+        for (int row = 0; row < kPackRows; ++row)
+          if (const std::string t = PacksRowText(row); !t.empty()) all += (all.empty() ? "" : " | ") + t;
+        REXLOG_INFO("[test] {}: {}", c.verb, all);
+      } else if (c.verb == "packpress") {
+        PacksPress(num(0, 0));
+        REXLOG_INFO("[test] packpress {}: {}", arg(0), PacksRowText(num(0, 0)));
+      } else if (c.verb == "packcancel" || c.verb == "packdrop") {
+        if (c.verb == "packcancel") pd::packdl::Cancel();
+        else pd::packdl::DropConnectionForTest();
+        REXLOG_INFO("[test] {}", c.verb);
+      } else if (c.verb == "packpin") {
+        std::string why;
+        const bool ok = pd::packdl::AddPinForTest(arg(0), arg(1), arg(2), std::strtoull(arg(3).c_str(), nullptr, 10),
+                                                  arg(4), &why);
+        REXLOG_INFO("[test] packpin {}: {}", arg(2), ok ? "added" : "refused (" + why + ")");
       } else if (c.verb == "import") {  // import <path>[|<path>...]: as picked in Import Texture Pack...
         std::string all;
         for (const std::string& a : c.args) all += (all.empty() ? "" : " ") + a;
@@ -9797,14 +9820,15 @@ class PerfectDarkApp : public rex::ReXApp {
   // ROM, a texture pack's folder or .zip, and loose pictures named by texture number), and
   // Texture Tools, a page of its own: the packs folder, the dump folder, and Dump Game
   // Textures... (a list of the texture sources: Remastered, N64 with a ROM, each installed
-  // pack). HANDOVER 4cn, 4dm, 4du. The GitHub downloader (Get Texture Packs, 4dl-4dt) and the
-  // Import N64 ROM row are gone (the user, 4du); packs the downloader installed are ordinary
-  // installed packs.
+  // pack). HANDOVER 4cn, 4dm, 4du. The first GitHub downloader (Get Texture Packs, 4dl-4dt) and
+  // the Import N64 ROM row went in 4du; Download Texture Packs... (pinned packs only, 4ec) came
+  // back after Import Texture Pack....
   //
-  // exp_strings_ (guest): labels 0-7 (kExpTitle..kExpDump, 32 bytes each), the values from
+  // exp_strings_ (guest): labels 0-8 (kExpTitle..kExpDump, 32 bytes each), the values from
   // +384 (Remastered, N64, Off, On, None, 16 each), the listed packs' names from +512 (48 each).
   enum : int {
-    kExpTitle, kExpSlot1, kExpSlot2, kExpImport, kExpTools, kExpOpenFolder, kExpOpenDump, kExpDump, kExpLabelCount
+    kExpTitle, kExpSlot1, kExpSlot2, kExpImport, kExpDownload, kExpTools, kExpOpenFolder, kExpOpenDump, kExpDump,
+    kExpLabelCount
   };
   static_assert(kExpLabelCount * 32 <= 384, "Texture Packs labels overlap the values");
   static constexpr uint32_t kExpValues = 384, kExpPackNames = 512, kExpNameSize = 48;
@@ -9835,6 +9859,7 @@ class PerfectDarkApp : public rex::ReXApp {
     // (our own rows: the same English text in every language, like the game's other PC rows)
     static const char* const kLabels[] = {"Texture Packs\n",          "Texture Pack 1\n",
                                           "Texture Pack 2\n",         "Import Texture Pack...\n",
+                                          "Download Texture Packs...\n",
                                           "Texture Tools\n",          "Open Texture Packs Folder\n",
                                           "Open Texture Dump Folder\n", "Dump Game Textures...\n"};
     static_assert(std::size(kLabels) == kExpLabelCount);
@@ -9906,6 +9931,231 @@ class PerfectDarkApp : public rex::ReXApp {
         break;
     }
     ctx.r3.u64 = ret;
+  }
+
+  // ---- Settings > Graphics > Texture Packs > Download Texture Packs... ------------------
+  // A page of its own (pd_pack_download.h): one press row per approved pack, the packs built
+  // into this game version (pinned: repository, release tag, file, size, SHA-256; HANDOVER
+  // 4ec). Opening it lists them (no network); pressing one checks its release with GitHub
+  // (immutable, the same file, size and checksum), downloads it, checks it against the pinned
+  // SHA-256 and installs it (then it is in both Texture Pack rows; nothing switches on by
+  // itself, 4dr). Its state after its name, live: the size, "Checking release...",
+  // "Downloading 45%", "Checking...", "Installing...", "Preparing...", "Installed",
+  // "Texture Pack 1" / "2" / "1 and 2", "In use", "Update" (an older version is installed), or
+  // why it failed. Press again during a download: cancel. With no approved packs row 0 says so.
+  // Unused rows answer op 24 (hidden). No notices while the page is open (the rows say it all,
+  // 4dm); a download carries on when the page is closed, and one notice says when it is done.
+  // The first, unpinned downloader of this page (4dl-4dt) was removed in 4du.
+  static constexpr int kPackRows = 8;             // rows (packs, or row 0 alone: none approved)
+  static constexpr uint32_t kPackStride = 112;    // one row's text
+  static inline uint32_t packs_strings_ = 0;      // title (32), then rows 0..kPackRows-1
+  static inline uint32_t packs_dialog_ = 0;
+  static inline bool packs_page_open_ = false;
+  // A failed download's row text (asset file -> text) until the pack is pressed again; and a
+  // short-lived note on a row ("one at a time").
+  static inline std::mutex pack_notes_mutex_;
+  static inline std::map<std::string, std::string> pack_row_failed_;
+  static inline std::string pack_row_note_file_, pack_row_note_;
+  static inline std::chrono::steady_clock::time_point pack_row_note_until_{};
+
+  static std::string PackMegaBytes(uint64_t bytes) {
+    if (bytes >= (1000ull << 20)) {
+      char text[32];
+      std::snprintf(text, sizeof(text), "%.1f GB", double(bytes) / double(1ull << 30));
+      return text;
+    }
+    return std::to_string((bytes + (1u << 19)) >> 20) + " MB";
+  }
+
+  // A pack row's state (what follows its name).
+  static std::string PackRowState(const pd::packdl::Status& st, size_t i) {
+    using pd::packdl::State;
+    const pd::packdl::Asset& a = st.assets[i];
+    if (st.current == int(i)) {
+      switch (st.state) {
+        case State::kChecking:
+          return "Checking release...";
+        case State::kDownloading: {
+          const uint64_t total = st.total ? st.total : a.size;
+          const int pct = total ? int(st.done * 100 / total) : 0;
+          return "Downloading " + std::to_string(std::min(pct, 99)) + "%";
+        }
+        case State::kVerifying:
+          return "Checking...";
+        case State::kImporting:
+          return "Installing...";
+        default:
+          break;
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lock(pack_notes_mutex_);
+      if (pack_row_note_file_ == a.file && std::chrono::steady_clock::now() < pack_row_note_until_)
+        return pack_row_note_;
+      if (const auto it = pack_row_failed_.find(a.file); it != pack_row_failed_.end()) return it->second;
+    }
+    // Being applied (its look measured, its pictures prepared): until it is shown (4do).
+    if (const std::string applying = ApplyingPack(); !applying.empty() && applying == a.name)
+      return "Applying textures...";
+    const std::string chosen = pd::texpack::ChosenPack();
+    if (!chosen.empty() && chosen == a.name) return "In use";
+    bool older = false;
+    for (const std::string& p : pd::texpack::ListPacks()) {
+      if (p != a.name) {
+        if (pd::packdl::BaseName(p) == a.base) older = true;
+        continue;
+      }
+      // Installed (4dr): its look measured just after the install ("Preparing..."), then
+      // which Texture Pack row holds it, if one does.
+      if (pd::texpack::GetLookState(p) == pd::texpack::LookState::kMeasuring) return "Preparing...";
+      const bool in1 = pd::texpack::Slot(1) == p, in2 = pd::texpack::Slot(2) == p;
+      if (in1 && in2) return "Texture Pack 1 and 2";
+      if (in1 || in2) return in1 ? "Texture Pack 1" : "Texture Pack 2";
+      return "Installed";
+    }
+    return older ? "Update  " + PackMegaBytes(a.size) : PackMegaBytes(a.size);
+  }
+
+  // Row `row`'s text: the pack in that place, or (none approved) row 0 saying so.
+  static std::string PacksRowText(int row) {
+    const pd::packdl::Status st = pd::packdl::Get();
+    if (st.assets.empty()) return row == 0 ? std::string("No texture packs to download in this version") : std::string();
+    const size_t i = size_t(row);
+    if (i >= st.assets.size()) return std::string();
+    return st.assets[i].shown + "   " + PackRowState(st, i);
+  }
+
+  template <int N>
+  static void PdPacksRowLabel(PPCContext& ctx, uint8_t*) {
+    PerfectDarkApp* app = current_instance_;
+    auto* mem = (app && app->runtime()) ? app->runtime()->memory() : nullptr;
+    if (!mem || !packs_strings_) {
+      ctx.r3.u64 = 0;
+      return;
+    }
+    const uint32_t addr = packs_strings_ + 32 + uint32_t(N) * kPackStride;
+    WriteMenuText(mem, addr, PacksRowText(N), kPackStride);
+    ctx.r3.u64 = addr;
+  }
+  static void PdPacksTitle(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = packs_strings_; }
+
+  // A short-lived text in a pack's row (3 s).
+  static void NoteOnPackRow(const std::string& file, const std::string& text) {
+    std::lock_guard<std::mutex> lock(pack_notes_mutex_);
+    pack_row_note_file_ = file;
+    pack_row_note_ = text;
+    pack_row_note_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  }
+
+  // A press on row `row` of the page (also the test pipe's packpress).
+  static void PacksPress(int row) {
+    const pd::packdl::Status st = pd::packdl::Get();
+    const size_t i = size_t(row);
+    if (i >= st.assets.size()) return;
+    const pd::packdl::Asset& a = st.assets[i];
+    {
+      std::lock_guard<std::mutex> lock(pack_notes_mutex_);
+      pack_row_failed_.erase(a.file);
+    }
+    if (pd::packdl::Busy()) {
+      if (st.current == int(i)) pd::packdl::Cancel();
+      else NoteOnPackRow(a.file, "Wait - one download at a time");
+      return;
+    }
+    // An installed pack: chosen in the Texture Pack rows, not here (4dr).
+    const std::vector<std::string> installed = pd::texpack::ListPacks(true);
+    if (std::find(installed.begin(), installed.end(), a.name) != installed.end()) {
+      NoteOnPackRow(a.file, PlumeRunning() ? "Choose it in Texture Pack 1 or 2" : "Needs the Plume renderer");
+      return;
+    }
+    if (!PlumeRunning()) {
+      NoteOnPackRow(a.file, "Needs the Plume renderer");
+      return;
+    }
+    pd::packdl::StartDownload(int(i));
+  }
+
+  template <int N>
+  static void PdPacksRowHandler(PPCContext& ctx, uint8_t*) {
+    const uint32_t op = ctx.r3.u32;
+    ctx.r3.u64 = 0;
+    if (op == 6) {
+      PacksPress(N);
+    } else if (op == 24 && N > 0) {  // hidden: rows past the last pack (all but row 0 with none)
+      const pd::packdl::Status st = pd::packdl::Get();
+      ctx.r3.u64 = size_t(N) < st.assets.size() ? 0 : 1;
+    }
+  }
+
+  template <std::size_t... I>
+  static void FillPacksThunks(std::index_sequence<I...>, PPCFunc** labels, PPCFunc** handlers) {
+    ((labels[I] = &PdPacksRowLabel<int(I)>, handlers[I] = &PdPacksRowHandler<int(I)>), ...);
+  }
+
+  // Builds the page (once, before the Texture Packs page that opens it).
+  static void BuildPacksPage(rex::memory::Memory* mem, rex::runtime::FunctionDispatcher* fd) {
+    if (packs_dialog_ || !fd) return;
+    constexpr uint32_t kRows = kPackRows;
+    if (!packs_strings_) packs_strings_ = mem->SystemHeapAlloc(32 + kRows * kPackStride);
+    if (!packs_strings_) return;
+    WriteGuestBytes(mem, packs_strings_, "Download Texture Packs\n", 24);
+    PPCFunc* labels[kRows];
+    PPCFunc* handlers[kRows];
+    FillPacksThunks(std::make_index_sequence<kRows>{}, labels, handlers);
+    const uint32_t title = fd->AllocateThunk(&PdPacksTitle, 0);
+    const uint32_t items = mem->SystemHeapAlloc((kRows + 1) * 20 + 24);
+    if (!title || !items) return;
+    for (uint32_t i = 0; i < kRows; ++i) {
+      const uint32_t label = fd->AllocateThunk(labels[i], 0), handler = fd->AllocateThunk(handlers[i], 0);
+      if (!label || !handler) return;
+      const uint32_t words[5] = {0x04000000, 0, label, 0, handler};
+      for (int w = 0; w < 5; ++w) WriteGuestU32(mem, items + i * 20 + uint32_t(w) * 4, words[w]);
+    }
+    const uint32_t term = items + kRows * 20;
+    WriteGuestU32(mem, term, 0x1D000000);
+    for (int w = 1; w < 5; ++w) WriteGuestU32(mem, term + uint32_t(w) * 4, 0);
+    const uint32_t dialog = term + 20;
+    const uint32_t dialog_words[6] = {0x01000000, title, items, 0, 0, 0};
+    for (int w = 0; w < 6; ++w) WriteGuestU32(mem, dialog + uint32_t(w) * 4, dialog_words[w]);
+    packs_dialog_ = dialog;
+    REXLOG_INFO("[menu_patch] Download Texture Packs dialog at 0x{:08X} (items 0x{:08X})", dialog, items);
+  }
+
+  // Each frame: the page opening (the list) and finished work. While the page is open its
+  // rows say everything; a download that ends while it is closed gets one notice.
+  static void TickPackDownload() {
+    PerfectDarkApp* app = current_instance_;
+    auto* mem = (app && app->runtime()) ? app->runtime()->memory() : nullptr;
+    bool on_page = false;
+    if (mem && packs_dialog_) {
+      const uint32_t dlg = ReadGuestU32(mem, kMenuCurDialog);
+      on_page = dlg >= 0x40000000 && dlg < 0xA0000000 && ReadGuestU32(mem, dlg) == packs_dialog_;
+    }
+    if (on_page && !packs_page_open_) {
+      pd::packdl::List();
+      REXLOG_INFO("[packdl] Download Texture Packs opened: {} approved pack(s)", pd::packdl::Get().assets.size());
+    }
+    packs_page_open_ = on_page;
+    const pd::packdl::Status st = pd::packdl::Get();
+    for (const pd::packdl::Result& r : pd::packdl::TakeResults()) {
+      std::string shown;
+      for (const pd::packdl::Asset& a : st.assets)
+        if (a.file == r.file) shown = a.shown;
+      if (shown.empty()) shown = r.pack;
+      if (r.ok && !r.pack.empty()) {
+        PackInstalledNow(r.pack);  // installed only: chosen in the Texture Pack rows (4dr)
+        if (!on_page)
+          rex::kernel::xam::netplay::ShowNotice("Texture pack downloaded: " + shown +
+                                                (PlumeRunning() ? ". Choose it in Texture Pack 1 or 2."
+                                                                : ". Texture packs need the Plume renderer."));
+      } else if (!r.ok && !r.file.empty()) {
+        if (!r.row.empty()) {
+          std::lock_guard<std::mutex> lock(pack_notes_mutex_);
+          pack_row_failed_[r.file] = r.row;
+        }
+        if (!on_page) rex::kernel::xam::netplay::ShowNotice(r.message);
+      }
+    }
   }
 
   // ---- Import Texture Pack... -------------------------------------------------
@@ -10271,12 +10521,15 @@ class PerfectDarkApp : public rex::ReXApp {
   }
 
   // Builds the page (once; PatchVideoOptionsMenu, before its rows), in the order the user
-  // asked for (4du): Texture Pack 1, Texture Pack 2, Import Texture Pack..., Texture Tools;
+  // asked for (4du; Download Texture Packs... added in 4ec): Texture Pack 1, Texture Pack 2,
+  // Import Texture Pack..., Download Texture Packs..., Texture Tools;
   // Texture Tools: Open Texture Packs Folder, Open Texture Dump Folder, Dump Game Textures....
   static void BuildExperimentalPage(rex::memory::Memory* mem, rex::runtime::FunctionDispatcher* fd) {
     if (exp_dialog_ || !fd) return;
     WriteExpStrings(mem);
     if (!exp_strings_) return;
+    BuildPacksPage(mem, fd);
+    if (!packs_dialog_) return;
     const ExpRow tools[] = {
         {0x04000000, 0, &PdExpLabel<kExpOpenFolder>, &PdExpOpenFolderHandler},
         {0x04000000, 0, &PdExpLabel<kExpOpenDump>, &PdExpOpenDumpHandler},
@@ -10289,6 +10542,7 @@ class PerfectDarkApp : public rex::ReXApp {
         {0x0C000000, 0, &PdExpSlotLabel<1>, &PdExpSlotHandler<1>},
         {0x0C000000, 0, &PdExpSlotLabel<2>, &PdExpSlotHandler<2>},
         {0x04000000, 0, &PdExpLabel<kExpImport>, &PdExpImportHandler},
+        {0x04000000, 0x00000004, &PdExpLabel<kExpDownload>, nullptr, packs_dialog_},
         {0x04000000, 0x00000004, &PdExpLabel<kExpTools>, nullptr, tools_dialog},
     };
     exp_dialog_ = BuildRowsPage(mem, fd, &PdExpLabel<kExpTitle>, rows, uint32_t(std::size(rows)), "Texture Packs");
@@ -10297,6 +10551,7 @@ class PerfectDarkApp : public rex::ReXApp {
   // Each frame (UI thread): applies finished imports.
   static void TickExperimental() {
     EnsureTextureSlots();
+    TickPackDownload();
     TickApply();
     TickPackLooks();
     TickPacksToMeasure();

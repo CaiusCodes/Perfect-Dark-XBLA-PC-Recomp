@@ -53,6 +53,12 @@ REXCVAR_DEFINE_BOOL(pd_texture_dump, false, "PerfectDark",
                     "its number in resources\\userdata\\texture-dump");
 REXCVAR_DEFINE_STRING(pd_test_pick, "", "PerfectDark",
                       "Test: a path the Experimental page's Import rows use instead of opening the file picker");
+REXCVAR_DEFINE_BOOL(pd_texture_pack_hires_palette, true, "PerfectDark",
+                    "N64 emulator texture packs: a picture whose texture checksum matches nothing (it can read the "
+                    "game's unwritten row padding, which depends on load history) goes to the paletted texture with "
+                    "its palette checksum, format and size, when that leaves one texture (HIRES-NOTES.md)");
+REXCVAR_DEFINE_BOOL(pd_texture_pack_match_report, false, "PerfectDark",
+                    "Test: log every N64 emulator pack picture matched to a texture, and the ones left out");
 
 namespace pd::texpack {
 
@@ -262,9 +268,37 @@ void LoadReflectMasks(const std::vector<fs::path>& files, Index* index) {
                 "without reflections", index->name, index->reflect_n);
 }
 
+bool JpegSize(const std::vector<uint8_t>& b, uint32_t& w, uint32_t& h);  // (below)
+
+// A picture's size from its header (the first 64 KB; a JPEG with a long header whole).
+// `head` is a buffer the caller reuses.
+bool PictureHeaderSize(std::vector<uint8_t>& head, const fs::path& p, uint32_t& w, uint32_t& h) {
+  std::ifstream f(p, std::ios::binary);
+  if (!f) return false;
+  head.assign(64 << 10, 0);
+  f.read(reinterpret_cast<char*>(head.data()), std::streamsize(head.size()));
+  head.resize(size_t(f.gcount()));
+  if (head.size() >= 24 && head[0] == 0x89 && head[1] == 'P' && std::memcmp(&head[12], "IHDR", 4) == 0) {
+    w = (uint32_t(head[16]) << 24) | (uint32_t(head[17]) << 16) | (uint32_t(head[18]) << 8) | head[19];
+    h = (uint32_t(head[20]) << 24) | (uint32_t(head[21]) << 16) | (uint32_t(head[22]) << 8) | head[23];
+    return w && h;
+  }
+  if (JpegSize(head, w, h)) return true;
+  // Only a JPEG (FF D8) has a header worth reading on for, and only up to a picture's
+  // size: a misnamed file of any size must not be read whole (it would run out of memory).
+  if (head.size() < 2 || head[0] != 0xFF || head[1] != 0xD8) return false;
+  std::error_code ec;
+  const uintmax_t size = fs::file_size(p, ec);
+  if (ec || size <= head.size() || size > (uintmax_t(32) << 20)) return false;
+  std::ifstream all(p, std::ios::binary);
+  head.assign(std::istreambuf_iterator<char>(all), std::istreambuf_iterator<char>());
+  return JpegSize(head, w, h);
+}
+
 std::shared_ptr<Index> BuildIndex(const std::string& name) {
   auto index = std::make_shared<Index>();
   index->name = name;
+  const bool report = REXCVAR_GET(pd_texture_pack_match_report);
   if (name.empty()) return index;
   const fs::path folder = PacksFolder() / Wide(name);
   pd::assets::PackPictures scan = pd::assets::ScanPack(folder);
@@ -338,8 +372,74 @@ std::shared_ptr<Index> BuildIndex(const std::string& name) {
         index->by_id[id] = hires[size_t(best)].second;
         index->n64_only[id] = 1;
         used[size_t(best)] = true;
+        if (report)
+          REXLOG_INFO("[texpack] hires match {} checksum {}", id, Utf8(hires[size_t(best)].second.wstring()));
+      }
+      // Pictures left over whose texture checksum can't be recomputed: an emulator's
+      // checksum reads bytes the game never writes (row padding: texdecompress.c
+      // tex_align_indices skips it, so it holds whatever PD's texture buffer had before),
+      // or a surface's own tile size (reading past the image into the levels the game
+      // makes from that padding). A CI texture's palette checksum stays exact, so such a
+      // picture goes to the texture with that palette checksum, G_IM_FMT / SIZ and a size
+      // the picture is a whole multiple of - and only when no other texture (bank or
+      // in-file) with that palette checksum and format is a different picture, whatever
+      // its size: a picture dumped at a surface's tile size fails the size test for its own
+      // texture, and must not then go to another texture that shares the palette. Checked
+      // on PD Forever's checksum-matched pictures: 1027 right, 0 wrong
+      // (tools/n64/hires_fuzzy.py --validate --nolook); the "no other picture" condition
+      // drops none of its palette matches. HIRES-NOTES.md.
+      const auto* by_palette = pd::n64tex::HiresByPalette();
+      if (by_palette && REXCVAR_GET(pd_texture_pack_hires_palette)) {
+        std::vector<uint8_t> head;
+        for (size_t i = 0; i < hires.size(); ++i) {
+          const pd::assets::HiresName& n = hires[i].first;
+          if (used[i] || !n.has_palette) continue;
+          // Every texture with this palette checksum and format, before any file is read
+          // (most leftover pictures have none: their header is never opened).
+          std::vector<const pd::n64tex::HiresPaletteEntry*> all;
+          const auto range = by_palette->equal_range(n.palette);
+          for (auto it = range.first; it != range.second; ++it) {
+            const pd::n64tex::HiresPaletteEntry& e = it->second;
+            if (e.fmt != n.fmt || e.siz != n.siz) continue;
+            if (std::none_of(all.begin(), all.end(), [&](const auto* c) { return c->id == e.id; }))
+              all.push_back(&e);
+          }
+          if (all.empty()) continue;
+          const pd::n64dec::Image* first = pd::n64tex::Get(all[0]->id);
+          const bool same = first && std::all_of(all.begin(), all.end(), [&](const auto* c) {
+                              const auto* im = pd::n64tex::Get(c->id);
+                              return im && im->w == first->w && im->h == first->h && im->rgba == first->rgba;
+                            });
+          if (!same) {
+            if (report)
+              REXLOG_INFO("[texpack] hires ambiguous ({} textures) {}", all.size(), Utf8(hires[i].second.wstring()));
+            continue;
+          }
+          uint32_t pw = 0, ph = 0;
+          if (!PictureHeaderSize(head, hires[i].second, pw, ph)) continue;
+          std::vector<const pd::n64tex::HiresPaletteEntry*> cands;
+          for (const auto* e : all) {
+            if (!e->w || !e->h || pw % e->w || ph % e->h || pw / e->w != ph / e->h) continue;
+            cands.push_back(e);
+          }
+          if (cands.empty()) continue;
+          for (const auto* c : cands) {
+            const size_t id = size_t(c->id);
+            if (id >= index->by_id.size()) index->by_id.resize(id + 1);
+            if (id >= index->n64_only.size()) index->n64_only.resize(id + 1, 0);
+            if (!index->by_id[id].empty()) continue;
+            index->by_id[id] = hires[i].second;
+            index->n64_only[id] = 1;
+            if (!used[i]) ++index->hires_palette_matched;
+            used[i] = true;
+            if (report) REXLOG_INFO("[texpack] hires match {} palette {}", id, Utf8(hires[i].second.wstring()));
+          }
+        }
       }
       for (bool u : used) index->hires_matched += u ? 1 : 0;
+      if (report)
+        for (size_t i = 0; i < hires.size(); ++i)
+          if (!used[i]) REXLOG_INFO("[texpack] hires unmatched {}", Utf8(hires[i].second.wstring()));
     }
   }
   DropKeptOriginals(index.get());
@@ -412,7 +512,10 @@ void LogChosen(const Index& idx, bool n64) {
                 : index->waiting_for_rom
                     ? "; " + std::to_string(index->hires_files) + " N64 emulator pictures wait for the N64 ROM"
                     : "; N64 emulator pictures: " + std::to_string(index->hires_matched) + " of " +
-                          std::to_string(index->hires_files) + " matched to textures") +
+                          std::to_string(index->hires_files) + " matched to textures" +
+                          (index->hires_palette_matched
+                               ? " (" + std::to_string(index->hires_palette_matched) + " by palette)"
+                               : std::string())) +
                 (index->remastered_pictures
                      ? fmt::format("; {} pictures with -xbla used{}", index->remastered_pictures,
                                    n64 ? " (in the remastered look only, so not now)" : "")
@@ -631,25 +734,7 @@ void MeasureLook(const std::string& name, bool with_rom) {
   const auto t0 = std::chrono::steady_clock::now();
   const std::shared_ptr<const Index> index = IndexFor(name);
   const RemasteredSizeFn rem_size = g_remastered_size.load();
-  // A picture's size from its header (the first 64 KB; a JPEG with a long header whole).
-  const auto picture_size = [](std::vector<uint8_t>& head, const fs::path& p, uint32_t& w, uint32_t& h) {
-    std::ifstream f(p, std::ios::binary);
-    if (!f) return false;
-    head.assign(64 << 10, 0);
-    f.read(reinterpret_cast<char*>(head.data()), std::streamsize(head.size()));
-    head.resize(size_t(f.gcount()));
-    if (head.size() >= 24 && head[0] == 0x89 && head[1] == 'P' && std::memcmp(&head[12], "IHDR", 4) == 0) {
-      w = (uint32_t(head[16]) << 24) | (uint32_t(head[17]) << 16) | (uint32_t(head[18]) << 8) | head[19];
-      h = (uint32_t(head[20]) << 24) | (uint32_t(head[21]) << 16) | (uint32_t(head[22]) << 8) | head[23];
-      return w && h;
-    }
-    if (JpegSize(head, w, h)) return true;
-    std::error_code ec;
-    if (fs::file_size(p, ec) <= head.size() || ec) return false;
-    std::ifstream all(p, std::ios::binary);
-    head.assign(std::istreambuf_iterator<char>(all), std::istreambuf_iterator<char>());
-    return JpegSize(head, w, h);
-  };
+  const auto picture_size = PictureHeaderSize;
   // The ids in turn on a few threads (a cold disk: reading thousands of headers one by one
   // took 12 s for a 4500-picture pack).
   std::atomic<int> used_n64{0}, used_rem{0};

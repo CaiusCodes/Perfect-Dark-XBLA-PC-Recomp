@@ -71,6 +71,19 @@ struct HiresEntry {
   uint32_t palette[4];   // CI only (n64dec::Image::hires_pal), else 0
 };
 const std::unordered_multimap<uint32_t, HiresEntry>* HiresTable();
+// The CI (paletted) bank textures by each of their palette checksums
+// (n64dec::Image::hires_pal_all), for pack pictures whose texture checksum can't be
+// recomputed: it read bytes the game never writes (row padding, n64dec::Image::
+// hires_padded) or that depend on how a surface sets up its tile. The palette checksum
+// stays exact. In-file CI textures are listed too, with w = h = 0: they are never
+// matched this way, only counted as other textures with that palette. Built with
+// HiresTable; nullptr before. HIRES-NOTES.md.
+struct HiresPaletteEntry {
+  int id;
+  uint8_t fmt, siz;  // G_IM_FMT / G_IM_SIZ
+  uint16_t w, h;     // 0 for an in-file texture
+};
+const std::unordered_multimap<uint32_t, HiresPaletteEntry>* HiresByPalette();
 
 // True while the N64 textures are switched on and loaded.
 bool Active();

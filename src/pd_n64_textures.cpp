@@ -592,6 +592,7 @@ bool in_file_hires(int id, uint32_t& crc, HiresEntry& e) {
 
 std::mutex g_hires_mutex;
 std::unique_ptr<std::unordered_multimap<uint32_t, HiresEntry>> g_hires;
+std::unique_ptr<std::unordered_multimap<uint32_t, HiresPaletteEntry>> g_hires_by_palette;
 
 }  // namespace
 
@@ -600,21 +601,40 @@ const std::unordered_multimap<uint32_t, HiresEntry>* HiresTable() {
   std::lock_guard<std::mutex> lock(g_hires_mutex);
   if (g_hires) return g_hires.get();
   auto table = std::make_unique<std::unordered_multimap<uint32_t, HiresEntry>>();
+  auto by_palette = std::make_unique<std::unordered_multimap<uint32_t, HiresPaletteEntry>>();
+  size_t padded_ids = 0;
   for (size_t id = 0; id < g_images.size(); ++id) {
     const n64dec::Image& im = g_images[id];
     if (im.rgba.empty() || !im.hires_crc) continue;
     HiresEntry e{int(id), im.gbi_fmt, im.gbi_siz, {}};
     std::copy(std::begin(im.hires_pal), std::end(im.hires_pal), std::begin(e.palette));
     table->emplace(im.hires_crc, e);
+    padded_ids += im.hires_padded ? 1 : 0;
+    for (const uint32_t p : im.hires_pal_all)
+      by_palette->emplace(p, HiresPaletteEntry{int(id), im.gbi_fmt, im.gbi_siz, im.w, im.h});
   }
   for (const int id : ModelTextureIds()) {
     uint32_t crc = 0;
     HiresEntry e{};
-    if (in_file_hires(id, crc, e)) table->emplace(crc, e);
+    if (!in_file_hires(id, crc, e)) continue;
+    table->emplace(crc, e);
+    // In-file CI textures take part in the palette rule only as other textures with that
+    // palette (size 0: never a candidate), so a leftover picture whose palette an in-file
+    // texture shares is left alone (pd_texture_packs.cpp BuildIndex).
+    for (const uint32_t p : e.palette)
+      if (p) by_palette->emplace(p, HiresPaletteEntry{id, e.fmt, e.siz, 0, 0});
   }
-  REXLOG_INFO("[n64] hi-res pack checksums: {} textures", table->size());
+  REXLOG_INFO("[n64] hi-res pack checksums: {} textures ({} whose checksum reads row padding), {} palette checksums",
+              table->size(), padded_ids, by_palette->size());
   g_hires = std::move(table);
+  g_hires_by_palette = std::move(by_palette);
   return g_hires.get();
+}
+
+const std::unordered_multimap<uint32_t, HiresPaletteEntry>* HiresByPalette() {
+  if (!HiresTable()) return nullptr;
+  std::lock_guard<std::mutex> lock(g_hires_mutex);
+  return g_hires_by_palette.get();
 }
 
 const n64dec::Image* Get(int id) {

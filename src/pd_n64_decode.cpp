@@ -330,6 +330,7 @@ void set_hires(Image& img, int pd_fmt, int w, int h, const std::vector<uint32_t>
   img.gbi_fmt = kGbiFmt[pd_fmt];
   img.gbi_siz = uint8_t(siz);
   img.hires_crc = HiresCrc(rd.data(), rd.size(), w, h, siz, row);
+  img.hires_padded = HiresReadsPadding(w, siz);
   if (pal && ncol) {
     uint32_t cimax = 0;
     for (size_t i = 0; i < size_t(w) * size_t(h); ++i) cimax = std::max(cimax, vals[i]);
@@ -337,6 +338,26 @@ void set_hires(Image& img, int pd_fmt, int w, int h, const std::vector<uint32_t>
     std::copy(pal, pal + std::min<size_t>(ncol, 256), p.begin());
     const size_t counts[4] = {16, 256, std::min<size_t>(ncol, 256), std::min<size_t>(cimax + 1, 256)};
     for (int k = 0; k < 4; ++k) img.hires_pal[k] = HiresPaletteCrc(p.data(), counts[k]);
+    {
+      // The palette as tex_inflate_zlib stores it after the levels: an odd colour count
+      // gets its last entry again; past that, zeros (packs matched: tools/n64/hires_fuzzy.py).
+      std::vector<uint8_t> stored(2 * 258 + 8, 0);
+      const size_t n = std::min<size_t>(ncol, 256);
+      for (size_t i = 0; i < n; ++i) {
+        stored[2 * i] = uint8_t(pal[i] >> 8);
+        stored[2 * i + 1] = uint8_t(pal[i]);
+      }
+      if (n & 1) {
+        stored[2 * n] = stored[2 * n - 2];
+        stored[2 * n + 1] = stored[2 * n - 1];
+      }
+      const size_t top = siz == 0 ? 16 : 256;
+      for (size_t count = std::min<size_t>(cimax + 1, top); count <= top; ++count)
+        img.hires_pal_all.push_back(HiresCrc(stored.data(), stored.size(), int(count), 1, 2, count * 2));
+      if (n < cimax + 1 || n > top) img.hires_pal_all.push_back(HiresCrc(stored.data(), stored.size(), int(n), 1, 2, n * 2));
+      std::sort(img.hires_pal_all.begin(), img.hires_pal_all.end());
+      img.hires_pal_all.erase(std::unique(img.hires_pal_all.begin(), img.hires_pal_all.end()), img.hires_pal_all.end());
+    }
   }
 }
 
@@ -745,6 +766,17 @@ uint32_t HiresCrc(const uint8_t* data, size_t size, int w, int h, int siz, size_
     start += pitch;
   }
   return crc;
+}
+
+bool HiresReadsPadding(int w, int siz) {
+  if (w <= 0 || siz < 0 || siz > 3) return false;
+  // HiresCrc reads u32s at x = bpl - 4, bpl - 8, ... 0 on RDRAM kept as host-order words:
+  // RDRAM byte a sits at host offset a ^ 3, so the read at x covers RDRAM bytes (x + k) ^ 3.
+  const int used = siz == 3 ? w * 4 : ((w << siz) + 1) >> 1;
+  for (int x = used - 4; x >= 0; x -= 4)
+    for (int k = 0; k < 4; ++k)
+      if (((x + k) ^ 3) >= used) return true;
+  return false;
 }
 
 uint32_t HiresPaletteCrc(const uint16_t* palette, size_t count) {

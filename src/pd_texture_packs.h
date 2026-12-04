@@ -46,6 +46,9 @@ struct Index {
   // aren't matched: the index is rebuilt once it is (RebuildIfWaiting).
   bool waiting_for_rom = false;
   int hires_files = 0, hires_matched = 0;
+  // Of hires_matched: pictures whose texture checksum matched nothing, matched instead by
+  // palette checksum, format and size to a paletted texture (BuildIndex, HIRES-NOTES.md).
+  int hires_palette_matched = 0;
   // PC-port per-model pictures (pd_assets_import.h ModelPicture), matched to the
   // in-file texture ids through the ROM's file names; they wait for it like the
   // emulator pictures.

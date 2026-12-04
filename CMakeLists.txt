@@ -44,6 +44,7 @@ set(PERFECTDARK_SOURCES
     src/pd_n64_rooms.cpp
     src/pd_n64_stars.cpp
     src/pd_assets_import.cpp
+    src/pd_pack_download.cpp
     src/pd_texture_packs.cpp
     src/pd_texture_dump.cpp
     src/pd_guarded_read.cpp  # (empty on Windows: __try there)
