@@ -56,6 +56,13 @@ bool PdAimSensitivityFactor(uint32_t weapon, double* factor);
 void PdLegacyLook(uint8_t* base, uint32_t sp, uint32_t controller);
 bool PdLockSightOn();
 uint32_t PdSmokePoolSize(uint32_t count);
+// pd_dabs.cpp
+bool PdBodiesStayThisFrame();
+bool PdBodiesStayCorpseHook();
+void PdStartArmedTick();
+void PdStartArmedPlayerSpawn();
+uint32_t PdStartArmedRightHand(uint32_t default_weapon);
+void PdStartArmedBotSpawn(uint32_t chr);
 
 namespace {
 // The calling guest thread's full context and guest memory, for a hook that needs
@@ -94,6 +101,7 @@ void PdHookLegalScreenCompare(PPCRegister& r11, PPCCRRegister& cr6, PPCXERRegist
 bool PdHookOsGetCount(PPCRegister& r9, PPCRegister& r10, PPCRegister& r11) {
   uint8_t* base = HookBase();
   PdNoteGameFrame(base);
+  PdStartArmedTick();  // pd_dabs.cpp: the setup's Start Armed bit, on the game thread
   if (!PdSmoothGameClock()) return false;
   r9.s64 = -2107310080;  // 0x82650000
   r11.u64 = PdOsCountStep(r11.u32);
@@ -389,4 +397,33 @@ void PdHookN64ModelRwDataXlu(PPCRegister& r3, PPCRegister& r11) {
 // id * 52. In N64 mode an id Plume draws from the ROM counts as loaded.
 void PdHookN64TextureLoaded(PPCRegister& r9, PPCRegister& r10) {
   if (r9.s32 != 1 && r9.s32 != 3 && PdN64TextureDrawable(int(r10.u32 / 52))) r9.s64 = 1;
+}
+
+// ---- Dabs list: Bodies Stay, Start Armed (src/pd_dabs.cpp) ------------------------
+
+// chra_tick_bg's count of the dead (0x82131DD0): a dead spawned chr is not counted
+// towards the "more than 10: fade one" cap while Bodies Stay is on.
+bool PdHookBodiesStaySpawned() {
+  return PdBodiesStayThisFrame();
+}
+
+// chra_tick_bg's corpse budget (0x82131E9C, the `beq` past it when nobody dead is on
+// screen): skipped while Bodies Stay is on. The test pipe's kills run here first.
+bool PdHookBodiesStayCorpses() {
+  return PdBodiesStayCorpseHook();
+}
+
+// player_spawn, multiplayer (0x820FB3A4): Start Armed's weapon and ammo.
+void PdHookStartArmedPlayer() {
+  PdStartArmedPlayerSpawn();
+}
+
+// player_spawn's right-hand equip (0x820FB3C0): r4 = the weapon.
+void PdHookStartArmedRightHand(PPCRegister& r4) {
+  r4.u64 = PdStartArmedRightHand(r4.u32);
+}
+
+// bot_spawn's end (0x820C29C8): r31 = the chr.
+void PdHookStartArmedBot(PPCRegister& r31) {
+  PdStartArmedBotSpawn(r31.u32);
 }

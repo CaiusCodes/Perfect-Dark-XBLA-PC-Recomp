@@ -118,6 +118,14 @@ REXCVAR_DECLARE(bool, pd_n64_explosions);
 REXCVAR_DECLARE(double, pd_shine);
 REXCVAR_DECLARE(bool, pd_view_bob);
 REXCVAR_DECLARE(bool, pd_light_capture);
+REXCVAR_DECLARE(bool, pd_bodies_stay);
+// pd_dabs.cpp: Bodies Stay and Start Armed (DABS-NOTES.md)
+bool PdStartArmedMenuGet();
+void PdStartArmedMenuSet(bool on);
+void PdDabsRequestKills(int count, int mode);
+void PdDabsTestScratch(uint32_t address);
+void PdDabsLogChrs(const char* tag);
+void PdDabsLookAt(const std::string& which, float extra_deg, bool mirror);
 #include <rex/logging/api.h>
 #include <rex/logging/macros.h>
 #include <rex/rex_app.h>
@@ -727,6 +735,63 @@ class PerfectDarkApp : public rex::ReXApp {
     paths.user_data_root = user_data_path;
     paths.cache_root = user_data_path / "cache";
     if (release_layout) paths.config_path = user_data_path / "perfect_dark.toml";
+    ApplySteamDeckDefaults();
+  }
+
+  // ---- Steam Deck defaults (HANDOVER 4ea) -----------------------------------
+  // "Steam Deck LCD" / "Steam Deck OLED" / "Steam Deck", or empty. Native Linux reads the board's
+  // DMI name; under Proton the same file through Wine's Z: drive (Z: = /), or Steam's SteamDeck=1.
+  static std::string SteamDeckModel() {
+    static const std::string model = [] {
+      const auto read = [](const std::filesystem::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        while (!text.empty() && (text.back() == '\n' || text.back() == ' ')) text.pop_back();
+        return text;
+      };
+#if defined(_WIN32)
+      if (!RunningUnderWine()) return std::string();
+      const std::filesystem::path dmi = L"Z:\\sys\\class\\dmi\\id";
+#else
+      const std::filesystem::path dmi = "/sys/class/dmi/id";
+#endif
+      const std::string vendor = read(dmi / "board_vendor");
+      const std::string board = read(dmi / "board_name");
+      if (vendor == "Valve" && board == "Jupiter") return std::string("Steam Deck LCD");
+      if (vendor == "Valve" && board == "Galileo") return std::string("Steam Deck OLED");
+      const char* steam_deck = std::getenv("SteamDeck");
+      if (steam_deck && std::string_view(steam_deck) == "1") return std::string("Steam Deck");
+      return std::string();
+    }();
+    return model;
+  }
+
+  // On a Steam Deck the right stick defaults to response 1.2 (pd_stick_response_right = 12): the
+  // user's feel test on the Deck, where 1.0 turned too quickly near the centre. The registry's
+  // default is changed as well as the value, so 12 is not written to the settings file, "Restore
+  // Default" gives 12, and a player who picks 1.0 gets 10 written and kept. This runs before the
+  // settings file is read, so a value in the file or on the command line still wins.
+  static inline bool deck_stick_default_ = false;
+  static void ApplySteamDeckDefaults() {
+    if (SteamDeckModel().empty()) return;
+    constexpr std::string_view kName = "pd_stick_response_right";
+#if defined(_WIN32)
+    const bool on_command_line = std::wstring_view(GetCommandLineW()).find(L"pd_stick_response_right") !=
+                                 std::wstring_view::npos;
+#else
+    bool on_command_line = false;
+    for (const std::string& arg : pd_linux::CommandLine()) {
+      if (arg.find(kName) != std::string::npos) on_command_line = true;
+    }
+#endif
+    for (rex::cvar::FlagEntry& entry : rex::cvar::GetRegistry()) {
+      if (entry.name != kName) continue;
+      const bool at_default = entry.getter() == entry.default_value;
+      entry.default_value = "12";
+      if (at_default && !on_command_line) entry.setter(entry.default_value);
+      deck_stick_default_ = true;
+      break;
+    }
   }
 
   std::string GetWindowTitle() const override { return "Perfect Dark"; }
@@ -4029,6 +4094,9 @@ class PerfectDarkApp : public rex::ReXApp {
                 "response: right {:.1f}, left {:.1f} (1.0 is the game's own)",
                 int(REXCVAR_GET(pd_deadzone_right)), int(REXCVAR_GET(pd_deadzone_left)), kDeadZoneOriginal,
                 REXCVAR_GET(pd_stick_response_right) / 10.0, REXCVAR_GET(pd_stick_response_left) / 10.0);
+    if (deck_stick_default_) {
+      REXLOG_INFO("[input] {}: the right stick's response defaults to 1.2 here", SteamDeckModel());
+    }
   }
 
   // Labels, 32 bytes each in deadzone_strings_: the dead zones at +0 / +32, the
@@ -6758,6 +6826,11 @@ class PerfectDarkApp : public rex::ReXApp {
         } else {
           REXLOG_INFO("[test] shot {}: no frame", arg(0));
         }
+      } else if (c.verb == "orword") {  // orword <addr> <mask>: a guest u32 |= mask, both hex (stage flags)
+        const uint32_t addr = uint32_t(std::strtoul(arg(0).c_str(), nullptr, 16));
+        const uint32_t mask = uint32_t(std::strtoul(arg(1).c_str(), nullptr, 16));
+        WriteGuestU32(mem, addr, ReadGuestU32(mem, addr) | mask);
+        REXLOG_INFO("[test] orword {:08X} |= {:08X} -> {:08X}", addr, mask, ReadGuestU32(mem, addr));
       } else if (c.verb == "poke") {  // poke <addr> <value>: a guest u32, both hex (cheat masks)
         const uint32_t addr = uint32_t(std::strtoul(arg(0).c_str(), nullptr, 16));
         const uint32_t value = uint32_t(std::strtoul(arg(1).c_str(), nullptr, 16));
@@ -7105,6 +7178,47 @@ class PerfectDarkApp : public rex::ReXApp {
           if (!p || (want != p && want + "\n" != p)) continue;
           REXLOG_INFO("[test] retext {:04X}: {}", tid, OverrideText(mem, tid, (text + "\n").c_str()) ? "done" : "failed");
         }
+      } else if (c.verb == "killchrs") {  // killchrs <n> [bots|player]: the n nearest living guards (or simulants,
+        // or this player) die from an explosion's damage, on the game thread (Bodies Stay / Start Armed tests)
+        static uint32_t scratch = 0;
+        if (!scratch) {
+          scratch = mem->SystemHeapAlloc(32);
+          PdDabsTestScratch(scratch);
+        }
+        const int mode = arg(1) == "bots"      ? 1
+                         : arg(1) == "player"  ? 2
+                         : arg(1) == "visible" ? 3
+                         : arg(1) == "seen"    ? 4
+                         : arg(1) == "spawned" ? 5
+                                               : 0;
+        PdDabsRequestKills(num(0, 1), mode);
+        REXLOG_INFO("[test] killchrs {} {}", num(0, 1), arg(1));
+      } else if (c.verb == "chrs") {  // chrs <tag>: how many chrs are alive, dead, fading (Bodies Stay tests)
+        PdDabsLogChrs(arg(0).c_str());
+      } else if (c.verb == "lookat") {  // lookat <chrnum|near|last> [deg]: face a chr (+deg more) (Bodies Stay shots)
+        PdDabsLookAt(arg(0), c.args.size() > 1 ? float(std::atof(arg(1).c_str())) : 0.0f, arg(2) == "mirror");
+      } else if (c.verb == "text") {  // text <hex tid> ...: each id's loaded string, bytes escaped
+        for (const auto& a : c.args) {
+          const uint32_t tid = uint32_t(std::strtoul(a.c_str(), nullptr, 16));
+          const uint32_t ptr = GuestTextAddress(mem, tid);
+          const auto* p = ptr ? mem->TranslateVirtual<const uint8_t*>(ptr) : nullptr;
+          std::string s;
+          for (int k = 0; p && k < 80 && p[k]; ++k) {
+            s += p[k] >= 0x20 && p[k] < 0x7F ? std::string(1, char(p[k])) : fmt::format("\\x{:02X}", p[k]);
+          }
+          REXLOG_INFO("[test] text {:04X}: {}", tid, s);
+        }
+      } else if (c.verb == "findword") {  // findword <hex u32>: where the word is in the game image, with 6 words around
+        const uint32_t want = uint32_t(std::strtoul(arg(0).c_str(), nullptr, 16));
+        int found = 0;
+        for (uint32_t a = 0x82000000; a < 0x826E0000 && found < 64; a += 4) {
+          if (ReadGuestU32(mem, a) != want) continue;
+          std::string around;
+          for (int k = -4; k < 2; ++k) around += fmt::format(" {:08X}", ReadGuestU32(mem, a + uint32_t(k * 4)));
+          REXLOG_INFO("[test] word {:08X}:{}", a, around);
+          ++found;
+        }
+        REXLOG_INFO("[test] findword {}: {} found", arg(0), found);
       } else if (c.verb == "findmem") {  // findmem <ascii>: where the bytes are in the game image (0x82000000-0x82660000)
         const std::string word = arg(0);
         const auto* img = mem->TranslateVirtual<const uint8_t*>(0x82000000);
@@ -8151,6 +8265,7 @@ class PerfectDarkApp : public rex::ReXApp {
     RemoveDeadConsoleRows();
     ArrangeControlsMenus();
     AddLanguageRow();
+    AddStartArmedRows();
     REXLOG_INFO("[menu_patch] done - now open Settings > Video");
   }
 
@@ -10730,6 +10845,115 @@ class PerfectDarkApp : public rex::ReXApp {
     PdTwoStateHandler(ctx, kStrOff, kStrOn, &GetPcCameraBob, &SetPcCameraBob);
   }
 
+  // Bodies Stay (pd_bodies_stay, src/pd_dabs.cpp): Off/On after Camera Bob and Screen Split.
+  static inline uint32_t bodies_stay_label_ = 0;  // guest: "Bodies Stay"
+  static void PdLabelBodiesStay(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = bodies_stay_label_; }
+  static bool GetPcBodiesStay() { return REXCVAR_GET(pd_bodies_stay); }
+  static void SetPcBodiesStay(bool enabled) {
+    if (rex::cvar::SetFlagByName("pd_bodies_stay", enabled ? "true" : "false")) SavePcSettings();
+  }
+  static void PdBodiesStayMenuHandler(PPCContext& ctx, uint8_t*) {
+    PdTwoStateHandler(ctx, kStrOff, kStrOn, &GetPcBodiesStay, &SetPcBodiesStay);
+  }
+
+  // Start Armed (pd_start_armed, src/pd_dabs.cpp): a checkbox on the Combat Simulator's
+  // Options pages (one per scenario), after the game's own Auto-Respawn row (the stock
+  // option handler 0x821D5668 with bit 0x00200000). Type 0x09: op 8 asks the state, op 6
+  // sets it from the word at r5. On a PC that joined someone else's match it shows the
+  // host's choice and cannot be changed.
+  static constexpr uint32_t kMpOptionHandler = 0x821D5668;
+  static constexpr uint32_t kMpOptionAutoRespawn = 0x00200000;
+  static inline uint32_t start_armed_label_ = 0;  // guest: "Start Armed"
+  static void PdLabelStartArmed(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = start_armed_label_; }
+  static void PdStartArmedCheckbox(PPCContext& ctx, uint8_t*) {
+    PerfectDarkApp* app = current_instance_;
+    auto* mem = (app && app->runtime()) ? app->runtime()->memory() : nullptr;
+    const uint32_t op = ctx.r3.u32;
+    if (op == 8) {
+      ctx.r3.u64 = PdStartArmedMenuGet() ? 1 : 0;
+      return;
+    }
+    if (op == 6 && mem && ctx.r5.u32) {
+      const bool on = ReadGuestU32(mem, ctx.r5.u32) != 0;
+      if (on != PdStartArmedMenuGet()) {
+        PdStartArmedMenuSet(on);
+        SavePcSettings();
+      }
+    }
+    ctx.r3.u64 = 0;
+  }
+
+  // (The match setup's Start Armed bit follows the setting once a game frame, on the game
+  // thread: PdStartArmedTick, called from the osGetCount hook.)
+
+  static void AddStartArmedRows() {
+    PerfectDarkApp* app = current_instance_;
+    if (!app || !app->runtime() || !app->runtime()->memory()) return;
+    auto* mem = app->runtime()->memory();
+    auto* fd = app->runtime()->function_dispatcher();
+    if (!fd) return;
+    constexpr uint32_t kTypeEnd = 0x1D;
+    constexpr uint32_t kImageStart = 0x82000000, kImageEnd = 0x826E0000;
+    start_armed_label_ = mem->SystemHeapAlloc(16);
+    const uint32_t label = start_armed_label_ ? fd->AllocateThunk(&PdLabelStartArmed, 0) : 0;
+    const uint32_t handler = label ? fd->AllocateThunk(&PdStartArmedCheckbox, 0) : 0;
+    if (!handler) {
+      REXLOG_INFO("[menu_patch] FAILED to set up the Start Armed row");
+      return;
+    }
+    WriteGuestBytes(mem, start_armed_label_, "Start Armed\n", 13);
+    auto type_of = [&](uint32_t row) { return ReadGuestU32(mem, row) >> 24; };
+    // Every Auto-Respawn row; its array runs from the row after the previous end row.
+    std::map<uint32_t, uint32_t> arrays;  // array start -> the Auto-Respawn row
+    for (uint32_t a = kImageStart; a + 20 <= kImageEnd; a += 4) {
+      if (ReadGuestU32(mem, a + 16) != kMpOptionHandler || ReadGuestU32(mem, a + 12) != kMpOptionAutoRespawn ||
+          type_of(a) != 0x09) {
+        continue;
+      }
+      uint32_t start = a;
+      for (int k = 0; k < 24; ++k) {
+        const uint32_t t = type_of(start - 20);
+        if (t == 0 || t >= kTypeEnd) break;
+        start -= 20;
+      }
+      arrays[start] = a;
+    }
+    std::map<uint32_t, uint32_t> relocated;
+    int dialogs = 0;
+    for (const auto& [start, row] : arrays) {
+      int count = 0;
+      while (count < 32 && type_of(start + uint32_t(count) * 20) != kTypeEnd && type_of(start + uint32_t(count) * 20) != 0) {
+        ++count;
+      }
+      if (count >= 32) continue;
+      const uint32_t dest = mem->SystemHeapAlloc(uint32_t(count + 2) * 20);
+      if (!dest) continue;
+      uint32_t out = dest;
+      for (int i = 0; i < count; ++i, out += 20) {
+        const uint32_t src = start + uint32_t(i) * 20;
+        CopyMenuItem(mem, src, out);
+        if (src == row) {
+          out += 20;
+          WriteGuestU32(mem, out + 0, 0x09000000);
+          WriteGuestU32(mem, out + 4, ReadGuestU32(mem, row + 4));
+          WriteGuestU32(mem, out + 8, label);
+          WriteGuestU32(mem, out + 12, 0);
+          WriteGuestU32(mem, out + 16, handler);
+        }
+      }
+      WriteMenuEnd(mem, out);
+      relocated[start] = dest;
+    }
+    // The dialogs: {type 0x01..., title, items, ...}.
+    for (uint32_t a = kImageStart; a + 12 <= kImageEnd; a += 4) {
+      const auto it = relocated.find(ReadGuestU32(mem, a + 8));
+      if (it == relocated.end() || (ReadGuestU32(mem, a) >> 24) != 0x01) continue;
+      WriteGuestU32(mem, a + 8, it->second);
+      ++dialogs;
+    }
+    REXLOG_INFO("[menu_patch] Start Armed row: {} option list(s), {} dialog(s)", relocated.size(), dialogs);
+  }
+
   // The game falls back to English for anything but 2-6 (sub_8226CA60).
   static bool GameTextIsEnglish() { return running_language_ < 2 || running_language_ > 6; }
 
@@ -10821,11 +11045,16 @@ class PerfectDarkApp : public rex::ReXApp {
     camera_bob_label_ = mem->SystemHeapAlloc(16);
     const uint32_t bob_label = fd->AllocateThunk(&PdLabelCameraBob, 0);
     const uint32_t bob_handler = fd->AllocateThunk(&PdCameraBobMenuHandler, 0);
-    if (!language_strings_ || !label || !handler || !camera_bob_label_ || !bob_label || !bob_handler) {
+    bodies_stay_label_ = mem->SystemHeapAlloc(16);
+    const uint32_t bodies_label = fd->AllocateThunk(&PdLabelBodiesStay, 0);
+    const uint32_t bodies_handler = fd->AllocateThunk(&PdBodiesStayMenuHandler, 0);
+    if (!language_strings_ || !label || !handler || !camera_bob_label_ || !bob_label || !bob_handler ||
+        !bodies_stay_label_ || !bodies_label || !bodies_handler) {
       REXLOG_INFO("[menu_patch] FAILED to set up the Language and Camera Bob rows");
       return;
     }
     WriteGuestBytes(mem, camera_bob_label_, "Camera Bob\n", 12);
+    WriteGuestBytes(mem, bodies_stay_label_, "Bodies Stay\n", 13);
     // Screen Split after Camera Bob, when the Video Options patch found it.
     uint32_t split_label = 0;
     if (screen_split_found_) {
@@ -10859,7 +11088,7 @@ class PerfectDarkApp : public rex::ReXApp {
             ++count;
           }
           if (count >= 24 || last_checkbox < 0) continue;
-          const uint32_t dest = mem->SystemHeapAlloc(uint32_t(count + 4) * 20);
+          const uint32_t dest = mem->SystemHeapAlloc(uint32_t(count + 5) * 20);
           if (!dest) continue;
           uint32_t out = dest;
           auto spinner = [&](uint32_t at, uint32_t row_label, uint32_t row_handler) {
@@ -10881,6 +11110,8 @@ class PerfectDarkApp : public rex::ReXApp {
                 for (int w = 0; w < 5; ++w) WriteGuestU32(mem, out + uint32_t(w) * 4, screen_split_item_[w]);
                 WriteGuestU32(mem, out + 8, split_label);
               }
+              out += 20;
+              spinner(out, bodies_label, bodies_handler);
             }
           }
           WriteMenuEnd(mem, out);

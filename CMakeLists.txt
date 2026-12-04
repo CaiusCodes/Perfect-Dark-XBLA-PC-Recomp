@@ -48,6 +48,7 @@ set(PERFECTDARK_SOURCES
     src/pd_texture_packs.cpp
     src/pd_texture_dump.cpp
     src/pd_guarded_read.cpp  # (empty on Windows: __try there)
+    src/pd_dabs.cpp
 )
 if(NOT WIN32)
     # Pictures (JPEG in packs, PNG screenshots and dumps), which Windows does with WIC.

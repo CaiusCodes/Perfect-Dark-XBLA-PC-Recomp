@@ -436,3 +436,41 @@ address = 0x82266224
 name = "PdHookN64TextureLoaded"
 registers = ["r9", "r10"]
 after_instruction = true
+
+# ---- Dabs list: Bodies Stay, Start Armed (src/pd_dabs.cpp, DABS-NOTES.md, HANDOVER 4ee) ----
+
+# chra_tick_bg (sub_82131AB0), its count of the dead: with Bodies Stay on, a dead spawned
+# chr (hidden2 & 0x80) is not listed for the "more than 10 spawned bodies: fade one" cap:
+# on to the loop's next chr.
+[[midasm_hook]]
+address = 0x82131DD0
+name = "PdHookBodiesStaySpawned"
+jump_address_on_true = 0x82131E44
+
+# The same function's corpse budget (bodies on screen past 5 minus the living fade; with 2
+# or more on screen, or 5 or more off screen, a random one is marked to vanish): with Bodies
+# Stay on, straight to the function's end. Also where the test pipe's kills are done (the
+# game thread, once a frame).
+[[midasm_hook]]
+address = 0x82131E9C
+name = "PdHookBodiesStayCorpses"
+jump_address_on_true = 0x82132054
+
+# player_spawn (sub_820FAD60), a multiplayer spawn that is not the counter-operative's,
+# before the hands are equipped: Start Armed gives the match's first weapon and its ammo...
+[[midasm_hook]]
+address = 0x820FB3A4
+name = "PdHookStartArmedPlayer"
+
+# ...and the right hand is equipped with it (bgun_equip_weapon2(HAND_RIGHT, r4), r4 = the
+# default weapon: unarmed).
+[[midasm_hook]]
+address = 0x820FB3C0
+name = "PdHookStartArmedRightHand"
+registers = ["r4"]
+
+# bot_spawn's end (sub_820C2890, r31 = the chr): a simulant gets the first weapon too.
+[[midasm_hook]]
+address = 0x820C29C8
+name = "PdHookStartArmedBot"
+registers = ["r31"]
