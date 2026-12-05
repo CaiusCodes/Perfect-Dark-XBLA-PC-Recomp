@@ -153,6 +153,8 @@ two pages of PC options for it:
                         it counts) and Right / Left Stick Response (higher is
                         slower near the centre for precise aiming; full tilt is
                         unchanged). "Original" plays as the game always did.
+                        On a Steam Deck the Right Stick Response starts at
+                        1.2; your own choice is kept.
   Advanced Control      from Rare's 2010 Xbox 360 update: Legacy (left stick moves
                         and turns, right stick strafes and looks up and down;
                         holding Aim, the left stick aims),
@@ -230,6 +232,13 @@ DISPLAY
   Off, is off in split-screen, and Vulkan shows up to 2x.
 
   F12 saves a screenshot to resources\userdata\screenshots.
+
+  Bodies Stay (Settings > Display Interface, Off or On, starts Off) keeps the
+  bodies of the guards you defeat in the solo missions and co-op, instead of
+  letting them fade once you look away. When a level is about to run out of
+  room for the guards it sends in later (an alarm's reinforcements, say), the
+  body you have not seen for longest fades out of view, so they still all
+  arrive. The Combat Simulator and network play are unchanged.
 
   Settings > Graphics > Graphics API picks DirectX 12 or Vulkan. In
   resources\userdata\perfect_dark.toml the same setting is
@@ -457,6 +466,12 @@ MULTIPLAYER
     LAN / Direct Connect             up to 8 players
     Combat Simulator                 up to 12 in a match, players and bots
     Co-Operative / Counter-Operative 2 players
+
+  Start Armed (Combat Simulator > Advanced Setup > Options, a checkbox after
+  Auto-Respawn, starts off): everyone, simulants included, starts and respawns
+  holding the match's first weapon with a crate's worth of its ammo. In a
+  network match the host's choice counts for everyone. Challenges are not
+  changed by it.
 
   Nothing touches the network until you host or choose LAN or Direct Connect;
   that is when Windows Firewall asks. Allow it on private and public

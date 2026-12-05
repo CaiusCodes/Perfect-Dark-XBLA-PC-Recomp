@@ -1,6 +1,6 @@
 # Perfect Dark XBLA PC Recomp
 
-A native Windows PC port of **Perfect Dark (2010)**, the Xbox 360 remaster by Rare and 4J Studios, built using [ReXGlue](https://github.com/rexglue/rexglue-sdk) static recompilation. Play at **up to 4K and 60 FPS**, with keyboard and mouse support, enhanced graphics, and LAN / Virtual LAN multiplayer. Import your own N64 ROM and you can **switch between the remastered and the original N64 graphics on the fly** with a single key. No emulator required.
+A native PC port (Windows, plus Linux and Steam Deck) of **Perfect Dark (2010)**, the Xbox 360 remaster by Rare and 4J Studios, built using [ReXGlue](https://github.com/rexglue/rexglue-sdk) static recompilation. Play at **up to 4K and 60 FPS**, with keyboard and mouse support, enhanced graphics, and LAN / Virtual LAN multiplayer. Import your own N64 ROM and you can **switch between the remastered and the original N64 graphics on the fly** with a single key. No emulator required.
 
 **Free and open-source**.
 
@@ -58,6 +58,7 @@ Needs 64-bit Linux with glibc 2.38 or newer (SteamOS 3.6+, current Arch / CachyO
 - **Render Scale:** 1x, 2x or 3x
 - **AMD FSR 1** upscaling and adjustable sharpness
 - **V-Sync**, Vivid Colours, Black Level and Camera Bob settings
+- **Frame Smoothing** for 120–240 Hz screens: extra in-between pictures for smoother motion, while the game itself still runs at 60
 - **Switch graphics on the fly** between two looks with **G** or D-pad Down: the remaster, the original N64 look (with your own N64 ROM) or an HD texture pack (see below)
 
 Most graphics settings apply instantly; Render Scale and Graphics API restart the game.
@@ -67,11 +68,13 @@ Most graphics settings apply instantly; Render Scale and Graphics API restart th
 - Full **keyboard and mouse** support, including raw mouse input, a Mouse Sensitivity slider and rebindable keys
 - The mouse steers the CamSpy, the hoverbike and the Slayer's guided rocket
 - On-screen tips show your keyboard keys when no controller is connected
-- **Xbox controller** support, with **Stick Settings**: adjustable dead zones and response curves for each stick, for finer aiming
+- **Xbox controller** support, with **Stick Settings**: adjustable dead zones and response curves for each stick, for finer aiming (on a Steam Deck the right stick starts at 1.2)
 - **Advanced Control** options from Rare's 2010 Xbox 360 update: Legacy, Southpaw, Swap Triggers, Secondary Fire Reset, Lock Sight and Aim Sensitivity
 - Explosions last as long as on the N64, as in Rare's 2010 update
 - Native PC settings menus
 - Optional Auto-Aim
+- **Bodies Stay** (optional): defeated guards stay where they fell in the solo missions and co-op
+- **Start Armed** (optional, Combat Simulator): everyone spawns holding the match's first weapon
 - Skip cutscenes using mouse or controller
 - Unlock all cheats, missions and multiplayer content during setup
 - Five languages: English, French, German, Italian and Spanish
@@ -84,6 +87,7 @@ Most graphics settings apply instantly; Render Scale and Graphics API restart th
 Everything is under **Settings → Graphics → Texture Packs**:
 
 - **Texture Pack 1 / Texture Pack 2**: each can be Remastered, N64 or any texture pack you have installed. Press **G** (or D-pad Down on a controller during play) to switch between the two on the fly, at any time, with no restart. **G** can be rebound under **Settings → Keyboard & Mouse → Switch Graphics**.
+- **Download Texture Packs...**: download the Perfect Dark Plus HD packs from inside the game. Only exact pack versions approved for this game version can be downloaded, each checked against a checksum built into the game.
 - **Import Texture Pack...**: one file picker for your own N64 Perfect Dark ROM (PAL or NTSC-U, any byte order), a texture pack's `.zip` or folder, or pictures named by texture number. Imports are checked for safety, and a pack is never installed twice.
 - **N64 mode** draws the N64's textures, characters, guns, props, level rooms, skies, star fields and water from your ROM; the HUD, fonts and menus keep their current look. It only changes what you see, so in a network match each player can use either look.
 - **HD texture packs** made for the N64 PC port load as they are, including the [Perfect Dark Plus HD](https://github.com/retro-foundry/Perfect-Dark-Plus-HD-Textures) packs (download one there and import its `.zip`). N64 emulator HD packs (Rice / GLideN64 hi-res naming) work too.
@@ -102,7 +106,8 @@ Everything is under **Settings → Graphics → Texture Packs**:
 
 - **Up to 8 players** in Combat Simulator (up to 12 with Simulants)
 - **2-player Co-Operative** and Counter-Operative modes
-- LAN and Virtual LAN connections
+- LAN and Virtual LAN connections, and Direct Connect by address
+- **Windows, Linux and Steam Deck play together** (everyone needs the same version; Direct Connect over the internet needs UDP ports 21000, 21001 and 3076 forwarded to the host)
 - Compatible with Radmin VPN, ZeroTier, Tailscale and Hamachi
 - Multiplayer music synchronised across connected players
 
@@ -145,7 +150,7 @@ For detailed changes and bug fixes, see the [release notes](https://github.com/C
 
 ## Known Limitations
 
-- Windows only.
+- The Linux build is experimental: NVIDIA graphics and distributions other than SteamOS and CachyOS are untested. On Linux, Check for Updates opens the releases page instead of updating in place.
 - Some multiplayer configurations.
 - Vulkan has not been fully tested on AMD and Intel GPUs.
 - N64 mode is tested with the PAL and NTSC-U (1.0 and 1.1) ROMs; the Japanese ROM is accepted but untested, and with it only the N64 textures are drawn.

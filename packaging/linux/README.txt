@@ -66,6 +66,10 @@ it is a Linux program.
 The game runs at 60 frames per second. In Game Mode, setting the screen to
 60 Hz in the Quick Access menu (Performance) gives the smoothest motion.
 
+On the Deck the right stick's response starts at 1.2 (Settings > Gamepad
+Controls > Control Options > Stick Settings), for finer aiming near the
+centre. Your own choice there is kept.
+
 MULTIPLAYER
 -----------
 
