@@ -144,13 +144,15 @@ Check for new versions through **Help & Options → Settings → Check for Updat
 
 If a newer version is available, choose **Update now**: the update is downloaded, verified against the checksum GitHub publishes and installed, without touching your imported game files, saves or settings. The game only goes online when you check.
 
-Alternatively, download the latest ZIP from GitHub Releases and extract it over your existing installation.
+On Linux the same works too (or run `./"Perfect Dark.sh" --update`); it needs Python 3, like the first import.
+
+Alternatively, download the latest ZIP (or Linux tarball) from GitHub Releases and extract it over your existing installation.
 
 For detailed changes and bug fixes, see the [release notes](https://github.com/CaiusCodes/Perfect-Dark-XBLA-PC-Recomp/releases).
 
 ## Known Limitations
 
-- The Linux build is experimental: NVIDIA graphics and distributions other than SteamOS and CachyOS are untested. On Linux, Check for Updates opens the releases page instead of updating in place.
+- The Linux build is experimental: NVIDIA graphics and distributions other than SteamOS and CachyOS are untested.
 - Some multiplayer configurations.
 - Vulkan has not been fully tested on AMD and Intel GPUs.
 - N64 mode is tested with the PAL and NTSC-U (1.0 and 1.1) ROMs; the Japanese ROM is accepted but untested, and with it only the N64 textures are drawn.

@@ -3,7 +3,8 @@
 #   Perfect-Dark-XBLA-PC-Recomp-v<VERSION>-linux-x86_64.tar.gz holding one folder
 #   "Perfect Dark/" = "Perfect Dark.sh" (launcher: imports the player's own package on first
 #   run), README.txt, licenses/, resources/runtime/ (the game, its .so files, the shader
-#   compiler, the default settings, the pipeline list, extract_stfs.py).
+#   compiler, the default settings, the pipeline list, extract_stfs.py, pd_update.py,
+#   version.txt).
 # Run after the Linux build (cmake --build <build dir>).
 # Usage: tools/make_linux_release.sh [build dir] [version]
 #        (defaults: out/build/linux, the VERSION file)
@@ -36,6 +37,10 @@ for f in "$BUILD"/*.so; do install -m 644 "$f" "$RUNTIME/"; done
 command -v patchelf >/dev/null 2>&1 || { echo "patchelf not found: install it" >&2; exit 1; }
 for f in "$RUNTIME/Perfect Dark" "$RUNTIME"/*.so; do patchelf --set-rpath '$ORIGIN' "$f"; done
 install -m 644 "$ROOT/tools/extract_stfs.py" "$RUNTIME/"
+# Check for Updates > Update now and "Perfect Dark.sh --update" (download, checksum, install);
+# version.txt tells it which version this folder holds.
+install -m 644 "$ROOT/tools/pd_update.py" "$RUNTIME/"
+printf '%s\n' "$VERSION" > "$RUNTIME/version.txt"
 install -m 644 "$PKG/perfect_dark.toml" "$RUNTIME/perfect_dark.toml"
 install -m 644 "$PKG/native_pipelines.bin" "$RUNTIME/"
 mkdir -p "$RUNTIME/logs"

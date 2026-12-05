@@ -27,7 +27,7 @@ data from it into this folder. After that the package is not needed any more.
 Requirements:
   64-bit Linux with glibc 2.38 or newer (SteamOS 3.6+, current Arch / CachyOS,
   Fedora 39+, Ubuntu 24.04+), a Vulkan graphics driver (Mesa; NVIDIA is not
-  tested), and Python 3 for the first-time import.
+  tested), and Python 3 for the first-time import and for updates.
 
 FIRST-TIME SETUP
 ----------------
@@ -100,9 +100,18 @@ use your desktop's file picker (kdialog on KDE and the Steam Deck's desktop,
 zenity elsewhere). You can also put a pack's folder into
 resources/texture-packs yourself.
 
-Check for Updates (Help & Options) tells you when a new version is out and
-opens its download page; extract the new Linux download over this folder.
-Your saves and settings are kept.
+
+UPDATES
+-------
+
+In the game, Help & Options > Settings > Check for Updates asks GitHub for a
+newer release. Update now closes the game, downloads the Linux release, checks
+it against GitHub's checksum, installs it and starts the game again (a window
+shows the progress when zenity is installed, as on SteamOS). Only the program
+files are replaced; your imported game data, saves, settings and texture packs
+stay. The same from a terminal:
+  ./"Perfect Dark.sh" --update
+Or download the new release and extract it over this folder.
 
 YOUR DATA
 ---------

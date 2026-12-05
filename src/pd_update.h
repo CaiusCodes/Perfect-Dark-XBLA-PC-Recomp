@@ -38,6 +38,13 @@ namespace pd::update {
 inline const wchar_t* const kReleasesApi =
     L"https://api.github.com/repos/CaiusCodes/Perfect-Dark-XBLA-PC-Recomp/releases/latest";
 inline const char* const kZipPrefix = "Perfect-Dark-XBLA-PC-Recomp-v";
+// The release's download for this build: the Windows ZIP, or the Linux tarball (whose own
+// installer is resources/runtime/pd_update.py, run by "Perfect Dark.sh --update").
+#if defined(_WIN32)
+inline const char* const kAssetSuffix = ".zip";
+#else
+inline const char* const kAssetSuffix = "-linux-x86_64.tar.gz";
+#endif
 
 #if defined(_WIN32)
 inline std::wstring Widen(const std::string& s) {
@@ -294,9 +301,13 @@ inline bool HttpGet(const std::wstring& url, const std::wstring& agent, std::str
   }
   std::string out;
   int code = -1;
+  // HTTPS only, as on Windows; plain http only for this PC (a test server through PD_UPDATE_API).
+  const std::string address = Narrow(url);
+  const bool local = (address.rfind("http://127.0.0.1:", 0) == 0 || address.rfind("http://127.0.0.1/", 0) == 0) &&
+                     address.find('@') == std::string::npos;
   if (!pd_linux::Run({"curl", "--silent", "--show-error", "--fail", "--location", "--max-time", "30",
-                      "--proto", "=https", "--user-agent", Narrow(agent), "--header",
-                      "Accept: application/vnd.github+json", Narrow(url)},
+                      "--proto", local ? "=http" : "=https", "--proto-redir", local ? "=http" : "=https",
+                      "--user-agent", Narrow(agent), "--header", "Accept: application/vnd.github+json", address},
                      &out, &code)) {
     error = "curl is not installed";
     return false;
@@ -454,7 +465,7 @@ inline bool IsSha256(const std::string& s) {
   return true;
 }
 
-// The latest release: its version and its ZIP with the ZIP's SHA-256.
+// The latest release: its version and its download (ZIP, or the Linux tarball) with its SHA-256.
 inline bool LatestRelease(Release& out, const std::wstring& agent, std::string& error) {
   std::string body;
   if (!HttpGet(ApiUrl(), agent, &body, nullptr, {}, error)) return false;
@@ -472,7 +483,7 @@ inline bool LatestRelease(Release& out, const std::wstring& agent, std::string& 
     return false;
   }
   const Json* assets = root.Get("assets");
-  const std::string want = kZipPrefix + out.version + ".zip";
+  const std::string want = kZipPrefix + out.version + kAssetSuffix;
   std::string sha_url;
   if (assets && assets->type == Json::kArray) {
     for (const Json& a : assets->items) {

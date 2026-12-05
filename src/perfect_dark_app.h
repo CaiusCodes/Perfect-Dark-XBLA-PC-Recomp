@@ -6247,8 +6247,8 @@ class PerfectDarkApp : public rex::ReXApp {
     if (_wcsicmp(runtime.filename().c_str(), L"runtime") != 0) return {};
     const std::filesystem::path launcher = runtime.parent_path().parent_path() / L"Perfect Dark.exe";
 #else
-    // (Linux: the release's launcher script. Updates are downloaded by the player, from the
-    // page the update box opens.)
+    // (Linux: the release's launcher script, whose --update installs a release with
+    // resources/runtime/pd_update.py.)
     const std::filesystem::path runtime = pd_paths::ExeFolder();
     if (runtime.filename() != "runtime") return {};
     const std::filesystem::path launcher = runtime.parent_path().parent_path() / "Perfect Dark.sh";
@@ -6291,10 +6291,39 @@ class PerfectDarkApp : public rex::ReXApp {
 
 #if !defined(_WIN32)
   // Linux: the release's page in the browser (the player downloads the Linux release there and
-  // extracts it over this folder; the game keeps running).
+  // extracts it over this folder; the game keeps running). Only where the release cannot update
+  // itself (no python3, or a folder without pd_update.py).
   static void OpenReleasePage() {
     const char* const kPage = "https://github.com/CaiusCodes/Perfect-Dark-XBLA-PC-Recomp/releases/latest";
     REXLOG_INFO("[update] opening the release page: {}", pd_linux::Open(kPage) ? "done" : "xdg-open is missing");
+  }
+
+  // Whether Update now can install here: the release's installer beside the game and Python 3
+  // to run it (the release already needs Python 3 to import the package).
+  static bool CanSelfUpdate() {
+    std::error_code ec;
+    return !LauncherPath().empty() && std::filesystem::is_regular_file(pd_paths::ExeFolder() / "pd_update.py", ec) &&
+           pd_linux::HaveProgram("python3");
+  }
+
+  // Starts "Perfect Dark.sh --update" and ends the game (as RestartGame does). The script shows
+  // the download's progress, installs the release (tools/pd_update.py: only the program files,
+  // never assets or userdata) and starts the game again. It stays in the game's process tree, so
+  // Steam still counts the game as running. This run's own options (Steam's launch options) go
+  // along, so the game starts again with them. Returns only if the script could not be started.
+  static void StartUpdater() {
+    const std::filesystem::path script = LauncherPath();
+    std::vector<std::string> args = {script.string(), "--update"};
+    const std::vector<std::string> own = pd_linux::CommandLine();
+    for (size_t i = 1; i < own.size(); ++i) args.push_back(own[i]);
+    if (script.empty() || !pd_linux::StartDetached(args, script.parent_path())) {
+      REXLOG_ERROR("[update] could not start {} --update", script.string());
+      OpenReleasePage();
+      return;
+    }
+    REXLOG_INFO("[update] closing the game for Perfect Dark.sh --update");
+    rex::FlushLogging();
+    _exit(0);
   }
 #else
   // Opens the launcher's update window and ends the game (as RestartGame does).
@@ -12626,9 +12655,16 @@ inline void PerfectDarkUpdateDialog::OnDraw(ImGuiIO& io) {
                 " and installs, then you can play. Your saves and settings are kept.";
         labels = {"Update now", "Not now"};
 #else
-        line2 = "Download the Linux release from its page and extract it over this folder. "
-                "Your saves and settings are kept.";
-        labels = {"Open the page", "Not now"};
+        if (PerfectDarkApp::CanSelfUpdate()) {
+          line2 = "The game closes, the update downloads" +
+                  (status.size ? fmt::format(" ({:.0f} MB)", status.size / 1048576.0) : std::string()) +
+                  " and installs, then the game starts again. Your saves and settings are kept.";
+          labels = {"Update now", "Not now"};
+        } else {
+          line2 = "Download the Linux release from its page and extract it over this folder. "
+                  "Your saves and settings are kept.";
+          labels = {"Open the page", "Not now"};
+        }
 #endif
       }
       break;
@@ -12653,8 +12689,18 @@ inline void PerfectDarkUpdateDialog::OnDraw(ImGuiIO& io) {
       blocked_ = true;  // asks to quit to the main menu first
       selected_ = 0;
 #else
-      PerfectDarkApp::OpenReleasePage();
-      finish = true;
+      if (!PerfectDarkApp::CanSelfUpdate()) {
+        PerfectDarkApp::OpenReleasePage();
+        finish = true;
+      } else {
+        if (PerfectDarkApp::RestartIsSafe()) PerfectDarkApp::StartUpdater();  // returns on failure only
+        if (PerfectDarkApp::RestartIsSafe()) {
+          finish = true;  // could not start the script: the page opened instead
+        } else {
+          blocked_ = true;  // asks to quit to the main menu first
+          selected_ = 0;
+        }
+      }
 #endif
     } else {
       finish = true;

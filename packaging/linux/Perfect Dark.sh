@@ -8,6 +8,8 @@
 #   ./Perfect\ Dark.sh                      start (import first if needed)
 #   ./Perfect\ Dark.sh --setup [package]    import again (from <package>, or pick one)
 #   ./Perfect\ Dark.sh --package <package>  import from <package> if needed, then start
+#   ./Perfect\ Dark.sh --update             install the latest release from GitHub (the game's
+#                                           Check for Updates > Update now), then start
 #
 # Steam Deck / Steam: add this file as a non-Steam game. No Proton is needed.
 
@@ -104,20 +106,89 @@ import_package() {
   echo "$TITLE: game data imported." >&2
 }
 
-setup=0 package=""
+# --update: download, check and install the latest release (resources/runtime/pd_update.py,
+# which replaces only the program files: never resources/assets, resources/userdata or
+# resources/texture-packs), with a progress window when zenity is there, then start the game,
+# updated or not. The game's Check for Updates > Update now starts this and closes itself.
+run_update() {
+  if [ "${RECOMPLAUNCHER:-0}" != 0 ] && [ -n "${RECOMPLAUNCHER:-}" ]; then
+    say error "RecompLauncher keeps Perfect Dark up to date. Check for updates there."
+    return 1
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    say error "Updating needs Python 3 (python3), which was not found."
+    return 1
+  fi
+  if [ ! -f "$RUNTIME/pd_update.py" ]; then
+    say error "resources/runtime/pd_update.py is missing. Download the new release and extract it over this folder."
+    return 1
+  fi
+  exec 9>"$RES/.update.lock"
+  if command -v flock >/dev/null 2>&1 && ! flock -n 9; then
+    say error "An update is already running."
+    exec 9>&-
+    return 1
+  fi
+  local result log
+  result="$(mktemp)" || { exec 9>&-; return 1; }
+  mkdir -p "$RUNTIME/logs"; log="$RUNTIME/logs/update.log"
+  echo "== $(date) update from v$(cat "$RUNTIME/version.txt" 2>/dev/null)" >> "$log"
+  python3 "$RUNTIME/pd_update.py" install "$HERE" > "$result" 2>> "$log" &
+  local pid=$!
+  if command -v zenity >/dev/null 2>&1 && have_desktop; then
+    # Only this feeder ends if the window is closed; the install itself carries on.
+    while kill -0 "$pid" 2>/dev/null; do
+      grep '^progress ' "$result" | tail -n 1 | sed -E 's/^progress ([0-9]+) (.*)$/\1\n# \2/'
+      sleep 0.3
+    done | zenity --progress --title="$TITLE" --text="Updating Perfect Dark..." --percentage=0 \
+             --auto-close --no-cancel --width=420 2>/dev/null
+  else
+    echo "$TITLE: updating..." >&2
+  fi
+  wait "$pid"
+  grep -v '^progress ' "$result" >> "$log"
+  local outcome
+  outcome="$(grep -E '^(done|current|error) ' "$result" | tail -n 1)"
+  rm -f "$result"
+  exec 9>&-
+  case "$outcome" in
+    done*) echo "$TITLE: updated to v${outcome#done }." >&2 ;;
+    current*) say msgbox "Perfect Dark is up to date (v${outcome#current })." ;;
+    error*) say error "The update did not work: ${outcome#error }.\nThe game starts as it was." ;;
+    *) say error "The update did not work (details: resources/runtime/logs/update.log).\nThe game starts as it was." ;;
+  esac
+  return 0
+}
+
+setup=0 package="" update=0
 args=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --setup) setup=1; if [ $# -gt 1 ] && [ "${2#--}" = "$2" ]; then package="$2"; shift; fi ;;
     --package) package="${2:-}"; shift ;;
+    --update) update=1 ;;
     *) args+=("$1") ;;
   esac
   shift
 done
 
+# An update cut off half-way (power loss, killed): put the old program files back.
+if [ "$update" = 0 ] && [ -d "$RES/.update" ] && command -v python3 >/dev/null 2>&1 &&
+   [ -f "$RUNTIME/pd_update.py" ]; then
+  if ! command -v flock >/dev/null 2>&1 || flock -n "$RES/.update.lock" true 2>/dev/null; then
+    python3 "$RUNTIME/pd_update.py" recover "$HERE" >&2
+  fi
+fi
+
 if [ ! -x "$GAME" ]; then
   say error "resources/runtime/Perfect Dark is missing. Extract the whole download again."
   exit 1
+fi
+
+if [ "$update" = 1 ]; then
+  run_update
+  # Start the game through the (possibly new) launcher script, without --update.
+  exec "$HERE/Perfect Dark.sh" ${args[@]+"${args[@]}"}
 fi
 
 if [ "$setup" = 1 ] || [ ! -f "$ASSETS/$MARKER" ]; then
