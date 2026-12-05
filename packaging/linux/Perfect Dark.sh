@@ -109,7 +109,8 @@ import_package() {
 # --update: download, check and install the latest release (resources/runtime/pd_update.py,
 # which replaces only the program files: never resources/assets, resources/userdata or
 # resources/texture-packs), with a progress window when zenity is there, then start the game,
-# updated or not. The game's Check for Updates > Update now starts this and closes itself.
+# updated or not. The game's Check for Updates > Update now turns itself into this (the same
+# process, so whatever started the game sees no exit) and this turns back into the game.
 run_update() {
   if [ "${RECOMPLAUNCHER:-0}" != 0 ] && [ -n "${RECOMPLAUNCHER:-}" ]; then
     say error "RecompLauncher keeps Perfect Dark up to date. Check for updates there."

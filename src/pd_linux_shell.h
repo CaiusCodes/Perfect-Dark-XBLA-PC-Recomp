@@ -10,8 +10,12 @@
 #include <SDL3/SDL_clipboard.h>
 #include <SDL3/SDL_messagebox.h>
 
+#include <dirent.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <spawn.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -96,6 +100,37 @@ inline bool StartDetached(const std::vector<std::string>& args, const std::files
     }
   }).detach();
   return true;
+}
+
+// Turns this process into `args` (args[0] a path): the same process id carries on as the new
+// program, so whatever started the game (Steam, a desktop's launcher, a systemd unit) sees no
+// exit and cannot end it. The game's own files (GPU, sound, sockets, logs) close at the switch:
+// they are only marked close-on-exec here, so nothing closes under the game's other threads
+// before it. Signals start out as usual. Returns only if the switch failed (errno says why).
+inline void ReplaceProcess(const std::vector<std::string>& args) {
+  if (args.empty()) return;
+  constexpr unsigned kCloseRangeCloexec = 1u << 2;  // CLOSE_RANGE_CLOEXEC (Linux 5.11)
+  bool marked = false;
+#if defined(SYS_close_range)
+  marked = syscall(SYS_close_range, 3u, ~0u, kCloseRangeCloexec) == 0;
+#endif
+  if (!marked) {
+    if (DIR* dir = opendir("/proc/self/fd")) {
+      while (dirent* entry = readdir(dir)) {
+        const int fd = std::atoi(entry->d_name);
+        if (fd >= 3) fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC);
+      }
+      closedir(dir);
+    }
+  }
+  sigset_t none;
+  sigemptyset(&none);
+  pthread_sigmask(SIG_SETMASK, &none, nullptr);
+  signal(SIGPIPE, SIG_DFL);
+  std::vector<char*> argv;
+  for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+  argv.push_back(nullptr);
+  execv(argv[0], argv.data());
 }
 
 inline bool HaveProgram(const char* name) {

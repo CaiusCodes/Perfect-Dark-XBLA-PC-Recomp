@@ -6306,24 +6306,23 @@ class PerfectDarkApp : public rex::ReXApp {
            pd_linux::HaveProgram("python3");
   }
 
-  // Starts "Perfect Dark.sh --update" and ends the game (as RestartGame does). The script shows
-  // the download's progress, installs the release (tools/pd_update.py: only the program files,
-  // never assets or userdata) and starts the game again. It stays in the game's process tree, so
-  // Steam still counts the game as running. This run's own options (Steam's launch options) go
-  // along, so the game starts again with them. Returns only if the script could not be started.
+  // The game becomes "Perfect Dark.sh --update" (the same process: pd_linux::ReplaceProcess), which
+  // shows the download's progress, installs the release (tools/pd_update.py: only the program
+  // files, never assets or userdata) and becomes the game again. Whatever started the game sees no
+  // exit, so it can't end the install half-way (a systemd unit killed a separately started updater
+  // when the game exited; HANDOVER 4ef) and Steam counts the game as running throughout. This
+  // run's own options (Steam's launch options) go along. Returns only if the switch failed.
   static void StartUpdater() {
     const std::filesystem::path script = LauncherPath();
+    if (script.empty()) return;
     std::vector<std::string> args = {script.string(), "--update"};
     const std::vector<std::string> own = pd_linux::CommandLine();
     for (size_t i = 1; i < own.size(); ++i) args.push_back(own[i]);
-    if (script.empty() || !pd_linux::StartDetached(args, script.parent_path())) {
-      REXLOG_ERROR("[update] could not start {} --update", script.string());
-      OpenReleasePage();
-      return;
-    }
-    REXLOG_INFO("[update] closing the game for Perfect Dark.sh --update");
+    REXLOG_INFO("[update] the game becomes Perfect Dark.sh --update");
     rex::FlushLogging();
-    _exit(0);
+    pd_linux::ReplaceProcess(args);
+    REXLOG_ERROR("[update] could not start {} --update (errno {})", script.string(), errno);
+    OpenReleasePage();
   }
 #else
   // Opens the launcher's update window and ends the game (as RestartGame does).
