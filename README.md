@@ -104,7 +104,7 @@ No N64 game data is included: N64 mode only reads the ROM you import, and textur
 
 1. Download the Windows ZIP or the Linux `linux-x86_64.tar.gz` from the [latest release](https://github.com/CaiusCodes/Perfect-Dark-XBLA-PC-Recomp/releases/latest) and extract the **Perfect Dark** folder anywhere you can write to (on Windows, not Program Files).
 2. Run `Perfect Dark.exe` on Windows or `Perfect Dark.sh` on Linux.
-3. Select your Xbox 360 Perfect Dark package. On Windows, drag it into the setup window or choose **Browse Package**. On Linux, a package next to the script or in Downloads is found automatically; otherwise a window asks for it.
+3. Select your Xbox 360 Perfect Dark package. On Windows, drag it into the setup window or choose **Browse Package**. On Linux, a package next to the script or in Downloads is found automatically; otherwise a window asks for it. A folder you extracted the package's files to with another tool works too.
 4. On Windows, choose your options (fullscreen, desktop shortcut, unlocks, Auto-Aim, language and saves folder) and click **Play**. On Linux the game starts once the import is done.
 
 The first launch imports the game from your package. It only happens once, and the package isn't needed afterwards.

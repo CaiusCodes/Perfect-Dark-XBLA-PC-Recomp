@@ -37,9 +37,10 @@ FIRST-TIME SETUP
 2. Open "Perfect Dark.exe". The first time, the setup window opens.
 3. If your package was found it is checked and imported straight away.
    Otherwise drag the package file or the folder holding it onto the window,
-   or click "Browse Package". The launcher checks it first and tells you if
-   it is the wrong file or an unsupported version; the import starts as soon
-   as it is accepted. You can cancel it at any time.
+   or click "Browse Package". A folder you extracted the package's files
+   to with another tool works too. The launcher checks it first and tells
+   you if it is the wrong file or an unsupported version; the import starts
+   as soon as it is accepted. You can cancel it at any time.
 4. Tick any extras you want (all optional, all off unless ticked):
      Start in fullscreen, Create desktop shortcut, All cheats unlocked,
      100% story completion, Unlock all multiplayer content, Auto-Aim on.
@@ -580,9 +581,10 @@ REPORTING A PROBLEM
 
 PLAYING THROUGH RECOMPLAUNCHER
 The release carries recomplauncher.json, so RecompLauncher can set the game up
-from your own package (it runs this folder's setup for you), show a few of its
-settings and back up your saves. Started from RecompLauncher, the game's own
-Check for Updates is off: RecompLauncher installs new releases itself.
+from your own package or a folder you extracted it to (it runs this folder's
+setup for you), show a few of its settings and back up your saves. Started
+from RecompLauncher, the game's own Check for Updates is off: RecompLauncher
+installs new releases itself.
 
 THANKS
 parabolee of Retro Foundry, for testing every texture-pack build, the texture

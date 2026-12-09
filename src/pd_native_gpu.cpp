@@ -91,6 +91,7 @@
 #if PD_NATIVE_D3D12
 #include <d3dcompiler.h>
 #include <dxgi1_4.h>
+#include <dwmapi.h>  // (DWM_TIMING_INFO; the function is looked up at run time)
 #endif
 #include <filesystem>
 #include <fstream>
@@ -238,10 +239,20 @@ REXCVAR_DEFINE_INT32(pd_frame_smoothing, 0, "PerfectDark",
     .range(0, 4);
 REXCVAR_DEFINE_DOUBLE(gpu_native_interp_alpha, 0.0, "GPU",
                       "Frame interpolation test: if above 0, every in-between frame is this far towards the "
-                      "newer frame (1 = the newer's matrices: a replay that should match it); 0 = evenly spaced");
+                      "newer frame (1 = the newer's matrices: a replay that should match it); below 0, that many "
+                      "frames further back than the last (what is blended shows plainly); 0 = evenly spaced");
 REXCVAR_DEFINE_INT32(gpu_native_interp_debug, 0, "GPU",
                      "Frame interpolation test: 1 = show only the in-between frames (screenshots see them), "
-                     "2 = log every pairing decision of the next frame, 3 = a line per frame (pairs, cuts)");
+                     "2 = log every pairing decision of the next frame, 3 = a line per frame (pairs, cuts), "
+                     "4 = 3 and a line per draw that jumped (not blended), every frame");
+REXCVAR_DEFINE_BOOL(gpu_native_interp_vertices, true, "GPU",
+                    "Frame interpolation test: blend the positions of draws whose vertices the CPU transformed "
+                    "(PD's rooms, sky and most props); off = they stay where the newer frame has them");
+REXCVAR_DEFINE_BOOL(gpu_native_interp_screen_paced, false, "GPU",
+                    "Frame smoothing test (Direct3D 12): a picture for each refresh of the screen, presented at "
+                    "the middle of it and blended to its own moment - for screens that aren't a multiple of 60 Hz "
+                    "(100, 144, 165 Hz); off = 2-4 evenly spaced pictures a game frame, which such a screen shows "
+                    "unevenly (some for two refreshes, some for none)");
 REXCVAR_DEFINE_BOOL(gpu_native_interp_uncapped, false, "GPU",
                     "Frame interpolation test: 2x-4x make that many pictures even if the screen can't show "
                     "them (normally at most 1.2 pictures a screen refresh)");
@@ -402,6 +413,7 @@ struct HostShader {
   std::vector<Element> inputs;                  // vertex shaders: from the microcode
   std::vector<uint8_t> container;               // vertex shaders: for re-parsing live microcode
   uint32_t cb_bytes = 4096;                     // constant-buffer bytes the shader reads (<hash>.cbsize)
+  uint64_t regs[4] = {~0ull, ~0ull, ~0ull, ~0ull};  // vertex shaders: the float registers its constant table declares
   std::unordered_map<uint16_t, uint32_t> strides;  // fetch slot -> stride in bytes
   uint64_t hash = 0;
   bool missing = false;
@@ -938,6 +950,18 @@ struct InterpDraw {
   uint32_t bytes = 0;         // the constant block's size (what the shader reads)
   std::vector<float> c;       // the block, little-endian floats as uploaded
   uint64_t push[3] = {};      // Vulkan: the draw's push constants (vertex, pixel, shared constant addresses)
+  uint64_t vdata = 0;         // its vertices' content hash (0: UP or rectangles)
+  uint64_t regs[4] = {~0ull, ~0ull, ~0ull, ~0ull};  // the float registers its vertex shader declares (HostShader::regs)
+  // Its vertices as decoded, when they were decoded this frame: data that keeps changing. PD draws
+  // its rooms, sky and most props with positions the CPU has already transformed (on screen, no
+  // matrix in the constants), so blending the constants can't move them: their positions are
+  // blended instead (interp_vertex_change, interp_replay). Empty when the vertices were cached
+  // (unchanged) or have no float position.
+  std::vector<uint8_t> verts;
+  uint32_t vstride = 0, vpos = 0, vpos_n = 0;  // bytes a vertex, the position's offset in it, its floats (3-4)
+  uint32_t vb_op = UINT32_MAX;  // index in g_rec.ops of its setVertexBuffers
+  bool vblend = false;          // (pairing) its positions are blended with its partner's
+  bool declares(uint32_t r) const { return r < 256 && ((regs[r >> 6] >> (r & 63)) & 1); }
 };
 struct Interp {
   bool on = false;                     // this frame is being recorded for it (pd_frame_smoothing)
@@ -946,6 +970,9 @@ struct Interp {
   bool prev_ok = false;
   InterpDraw next;                     // filled by native_draw for the draw being set up
   bool next_pending = false;
+  // This frame's copies of vertices by content: a later draw of the same vertices (a second pass, a
+  // vertex-cache hit, nothing decoded) takes the copy - the cur draw that has it.
+  std::unordered_map<uint64_t, uint32_t> vsrc;
   static constexpr uint32_t kSubMax = 3;  // in-between frames per game frame (at most 4 pictures)
   uint32_t subs = 1;
   std::unique_ptr<RenderCommandList> lists[kFrames][kSubMax];
@@ -954,6 +981,8 @@ struct Interp {
   std::vector<std::pair<uint32_t, uint32_t>> pairs;  // this frame's draw -> the last frame's, to blend
   std::unique_ptr<RenderBuffer> consts;  // blended constant blocks, kFrames x kSubMax parts (upload heap)
   uint8_t* consts_ptr = nullptr;
+  std::unique_ptr<RenderBuffer> verts;   // blended vertices (InterpDraw::verts), the same parts (upload heap)
+  uint8_t* verts_ptr = nullptr;
   uint64_t last_cut = UINT64_MAX - 1;  // g.frames at the last cut
   double last_frame_ms = 0, frame_interval_ms = 0;  // when the last frame was presented, and the interval
   uint64_t held = 0;                   // frames without blended pictures because the game was loading or late
@@ -979,9 +1008,14 @@ struct Interp {
   double vblank_ms = 0;                // when Swap's vblank came (the real frame is shown half a frame later)
   // Statistics (every 600 frames).
   uint64_t frames = 0, shown = 0, cuts = 0, bad = 0, draws = 0, paired = 0, blended = 0, jumped = 0;
+  uint64_t vblended = 0, vstuck = 0;   // pairs whose vertices were blended, and new ones that couldn't be
+  uint64_t voverflow = 0;              // pictures whose blended vertices didn't all fit kInterpVerts
+  uint64_t vswapped = 0, vno_op = 0;   // draws replayed with blended vertices; vblend draws without a vertex-buffer op
+  bool dump_replay = false;            // (debug 2: the next replay logs its first blended vertices)
   double replay_ms = 0;
 } g_interp;
 constexpr uint64_t kInterpConsts = 4ull << 20;  // per frame slot and in-between frame
+constexpr uint64_t kInterpVerts = 4ull << 20;   // the same, for blended vertices (Defection: ~0.2 MB a frame)
 
 // Presents at set moments on a thread of its own while frame interpolation is on (all of them:
 // present_to_presenter is not called from two threads): the game thread queues a frame's
@@ -1069,9 +1103,20 @@ void present_at(double at, uint32_t k) {
 }
 // A new frame is here: pictures still waiting for their turn are stale - dropped, so the game thread
 // never waits for the presenter (at 4 pictures a slower screen can't take them all).
-void present_drop_stale() {
+void present_drop_stale(double late_ms = -1.0) {
   std::lock_guard<std::mutex> lock(g_pq.mutex);
   const size_t keep = g_pq.busy && !g_pq.items.empty() ? 1 : 0;
+  // (Screen-paced pictures: the last frame's still to come are on time - its window ends where this
+  // frame's begins - so only those over a refresh late go.)
+  if (late_ms >= 0.0) {
+    const double now = now_ms();
+    while (g_pq.items.size() > keep && g_pq.items[keep].at < now - late_ms) {
+      --g_pq.in_use[g_pq.items[keep].k];
+      g_pq.items.erase(g_pq.items.begin() + keep);
+      ++g_pq.dropped;
+    }
+    return;
+  }
   while (g_pq.items.size() > keep) {
     --g_pq.in_use[g_pq.items.back().k];
     g_pq.items.pop_back();
@@ -2114,6 +2159,38 @@ bool container_bytes(uint32_t object, bool vertex, std::vector<uint8_t>& out) {
 }
 
 
+// The float registers (c0-c255) a shader's constant table declares, as a mask: the container's
+// D3DXSHADER_CONSTANTTABLE (at the offset in its header's fifth word; XenosRecomp's
+// constant_table.h), which lists the constants the compiled shader uses. Frame Smoothing looks
+// only at these: the game uploads a whole block per draw, and a register the shader doesn't
+// declare holds whatever an earlier draw left there - Defection's room shader (A417354D6000769D)
+// declares c0, c1 and c250 and nothing else, yet its c2-c9 "turned" whenever the gun or a model
+// drawn before it moved (2026-12-08). False (mask left all set) when the table can't be read.
+bool declared_float_regs(const std::vector<uint8_t>& blob, uint64_t (&mask)[4], std::string* names = nullptr) {
+  auto be32 = [&](size_t o) { return __builtin_bswap32(*reinterpret_cast<const uint32_t*>(&blob[o])); };
+  auto be16 = [&](size_t o) { return uint16_t(blob[o] << 8 | blob[o + 1]); };
+  if (blob.size() < 36) return false;
+  const size_t table = size_t(be32(16)) + 4;  // (past the table container's own size word)
+  if (table + 28 > blob.size()) return false;
+  const uint32_t count = be32(table + 12), info = be32(table + 16);
+  if (count > 1024 || table + size_t(info) + size_t(count) * 20 > blob.size()) return false;
+  uint64_t m[4] = {};
+  for (uint32_t i = 0; i < count; ++i) {
+    const size_t c = table + info + size_t(i) * 20;
+    if (be16(c + 4) != 2) continue;  // RegisterSet::Float4
+    const uint32_t reg = be16(c + 6), n = be16(c + 8);
+    for (uint32_t r = reg; r < reg + n && r < 256; ++r) m[r >> 6] |= 1ull << (r & 63);
+    if (names) {
+      const size_t at = table + be32(c);
+      std::string name;
+      for (size_t j = at; j < blob.size() && blob[j] && name.size() < 40; ++j) name += char(blob[j]);
+      *names += fmt::format(" {} c{}{}", name, reg, n > 1 ? fmt::format("+{}", n) : "");
+    }
+  }
+  std::memcpy(mask, m, sizeof(m));
+  return true;
+}
+
 // Vertex shaders registered with XGRegisterVertexShader carry their own vertex
 // fetch: each vertex element (usage, index, microcode address) points at a
 // vfetch instruction giving the fetch constant slot, offset, stride and format
@@ -2236,7 +2313,15 @@ RenderShader* host_shader(uint32_t object, bool vertex) {
   // container is filled in, and becomes valid a few frames later.
   if (!container_bytes(object, vertex, blob)) return nullptr;
   hs.hash = fnv1a(blob.data(), blob.size());
-  if (vertex) { parse_vertex_inputs(blob, hs); hs.container = blob; }
+  if (vertex) {
+    parse_vertex_inputs(blob, hs);
+    hs.container = blob;
+    std::string names;
+    if (!declared_float_regs(blob, hs.regs, &names))
+      REXKRNL_WARN("PDNATIVE vs {:016X}: no constant table read (Frame Smoothing looks at every register)", hs.hash);
+    else if (REXCVAR_GET(gpu_native_interp_debug))
+      REXKRNL_INFO("PDNATIVE vs {:016X} declares{}", hs.hash, names);
+  }
   // From the cache (native_shaders); a shader not there yet is translated now
   // (usually already started when the game created it, see request_translation)
   // and this draw waits for it, so nothing is drawn with pieces missing.
@@ -4576,6 +4661,7 @@ void begin_frame() {
     REXKRNL_INFO("[texpack] the look's pictures sorted in {:.1f} ms", ms);
   if (g_interp.on) {
     g_interp.cur.clear();
+    g_interp.vsrc.clear();
     g_interp.next_pending = false;
   }
   g.cmd->begin();
@@ -5625,6 +5711,29 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
     g_interp.next.count = count;
     g_interp.next.tex0 = g_textures[0];
     g_interp.next.up = up_data != 0;
+    g_interp.next.vdata = content;
+    std::memcpy(g_interp.next.regs, g.shaders[vs_obj].regs, sizeof(g_interp.next.regs));
+    if (!up_data && !rects && vcount)
+      for (size_t e = 0; e < els.size(); ++e) {
+        if (els[e].usage != 0 || els[e].index != 0) continue;  // the position
+        // (float3, or float4: a record - x y z w, as the CPU's transform leaves it)
+        if ((hfmts[e].kind == HostKind::kF32 && hfmts[e].size == 12) ||
+            (hfmts[e].kind == HostKind::kRecord && hfmts[e].format == RenderFormat::R32G32B32A32_FLOAT)) {
+          if (!hit) {  // (decoded this frame: in the ring at voff)
+            g_interp.next.verts.assign(g.upload_ptr + voff, g.upload_ptr + voff + vbytes);
+            g_interp.vsrc[content] = uint32_t(g_interp.cur.size());  // (where this draw's record goes)
+          } else if (const auto it = g_interp.vsrc.find(content); it != g_interp.vsrc.end() &&
+                     it->second < g_interp.cur.size() && g_interp.cur[it->second].vdata == content &&
+                     g_interp.cur[it->second].verts.size() == vbytes && g_interp.cur[it->second].vstride == host_stride &&
+                     g_interp.cur[it->second].vpos == hoffsets[e]) {
+            g_interp.next.verts = g_interp.cur[it->second].verts;  // (the same vertices, drawn again)
+          }  // (else a cache hit on an earlier frame's: the last frame's partner's copy, in the pairing)
+          g_interp.next.vstride = host_stride;
+          g_interp.next.vpos = hoffsets[e];
+          g_interp.next.vpos_n = hfmts[e].size / 4;
+        }
+        break;
+      }
     uint32_t vph = 0x811C9DC5u;  // (FNV-1a over the viewport's x, y, width, height as the game set them)
     for (uint32_t i = 0; i < 4; ++i) vph = (vph ^ g32(dev + kDevViewport + i * 4)) * 0x01000193u;
     g_interp.next.vp = vph;
@@ -5632,6 +5741,7 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
     g_interp.next.vp_area = vw > 0 && vh > 0 ? std::min(1.0f, vw * vh / float(kGuestW * kGuestH)) : 1.0f;
     g_interp.next_pending = true;
   }
+  const size_t interp_at = g_interp.cur.size();  // (where set_common_state puts this draw's, if recorded)
   set_common_state(dev);
   g_interp.next_pending = false;
   if (tracing()) {
@@ -5789,6 +5899,8 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
     }
   }
   g.cmd->setPipeline(pipe);
+  if (g_interp.on && g.cmd == &g_rec && g_rec.rec && g_interp.cur.size() == interp_at + 1)
+    g_interp.cur.back().vb_op = uint32_t(g_rec.ops.size());  // (the op the next call records)
   g.cmd->setVertexBuffers(0, views.data(), uint32_t(views.size()), slots.data());
   const bool narrow = vcount + rects < 0xFFFF;
   RenderIndexBufferView ib(iref, icount * (narrow ? 2 : 4), narrow ? RenderFormat::R16_UINT : RenderFormat::R32_UINT);
@@ -5924,24 +6036,141 @@ uint64_t interp_key(const InterpDraw& d) {
   return d.up ? ~k : k;  // (UP draws never pair with the others)
 }
 
+// Whether two draws' kept vertices (InterpDraw::verts) have the same layout and count.
+inline bool interp_same_verts(const InterpDraw& a, const InterpDraw& b) {
+  return !a.verts.empty() && a.verts.size() == b.verts.size() && a.vstride == b.vstride && a.vpos == b.vpos &&
+         a.vpos_n == b.vpos_n;
+}
+
 // How far apart two draws' matrices are: the first 9 registers (c0-c8: the camera's projection and
-// the model-view rows), whose translations dominate. For draws that share a key.
+// the model-view rows), whose translations dominate, those the shader declares; for CPU-transformed
+// draws (their constants alike) also their first vertices' places. For draws that share a key.
 float interp_distance(const InterpDraw& a, const InterpDraw& b) {
   if (a.c.size() != b.c.size()) return std::numeric_limits<float>::infinity();
   const size_t n = std::min<size_t>(a.c.size(), 36);
   float d2 = 0;
   for (size_t j = 0; j < n; ++j) {
+    if (!b.declares(uint32_t(j / 4))) continue;
     const float d = b.c[j] - a.c[j];
     if (std::isfinite(d)) d2 += d * d;
   }
+  if (interp_same_verts(a, b)) {
+    float pa[4] = {}, pb[4] = {};
+    std::memcpy(pa, &a.verts[a.vpos], a.vpos_n * 4);
+    std::memcpy(pb, &b.verts[b.vpos], b.vpos_n * 4);
+    for (uint32_t k = 0; k < b.vpos_n; ++k) {
+      const float d = pb[k] - pa[k];
+      if (std::isfinite(d)) d2 += d * d;
+    }
+  } else if (!a.verts.empty() && !b.verts.empty()) {
+    // Vertices of another count or layout: a partner of last resort. (Their constants alike, two quads
+    // of one texture otherwise paired crosswise - nothing to blend - when the right pairs' vertices
+    // had moved a little and these were nearer by nothing at all.)
+    d2 += 1e20f;
+  }
   return d2;
+}
+
+// How register r changed from a draw's last-frame block a to this frame's b (GoldenEye's judder bug,
+// 2026-12-08: turning alone must never look like a jump).
+//  Turn: its rows (xyz) changed by more than half their length - about 30 degrees in a frame.
+//  Step: a translation (the w of a 3x4 model-view matrix's rows) stepped over 300 units and over half
+//        the draw's distance from the camera there: the length of the translations around it (this
+//        register's neighbours hold its matrix's other rows), the larger of the two frames'. (The
+//        rule before compared steps with 300 units alone; the rooms' c5 - where the room's origin is
+//        on screen - swings by its distance times the turn, over 300 units a frame in a fast turn far
+//        from the origin, and every fast turn became a cut.)
+//  Snap: all four lanes 0 in one frame and not in the other - not a matrix row (a flag, or a
+//        register the draw leaves as the last draw set it): the replay takes the newer, no jump.
+struct RegChange {
+  enum Kind { Same, Blend, Turn, Step, Snap, Bad } kind = Same;
+  float d = 0, m = 0, dw = 0;  // the rows' change and length (xyz), the w step
+};
+inline bool interp_row_zero(const float* p) { return p[0] == 0.0f && p[1] == 0.0f && p[2] == 0.0f && p[3] == 0.0f; }
+RegChange interp_reg_change(const InterpDraw& a, const InterpDraw& b, uint32_t r, uint32_t regs) {
+  RegChange rc;
+  const float* pa = &a.c[r * 4];
+  const float* pb = &b.c[r * 4];
+  float d2 = 0, ma = 0, mb = 0;
+  for (int c = 0; c < 3; ++c) {
+    const float d = pb[c] - pa[c];
+    d2 += d * d;
+    ma += pa[c] * pa[c];
+    mb += pb[c] * pb[c];
+  }
+  rc.d = std::sqrt(d2);
+  rc.m = std::sqrt(std::max(ma, mb));
+  rc.dw = std::fabs(pb[3] - pa[3]);
+  if (!(rc.d > 0 || rc.dw > 0)) return rc;  // Same (or NaN lanes, below)
+  if (!std::isfinite(rc.d) || !std::isfinite(rc.dw)) { rc.kind = RegChange::Bad; return rc; }  // (garbage lanes: the newer)
+  if (interp_row_zero(pa) != interp_row_zero(pb)) { rc.kind = RegChange::Snap; return rc; }
+  if (rc.d > 0.5f * rc.m && rc.d > 0.05f) { rc.kind = RegChange::Turn; return rc; }
+  if (rc.dw > 300.0f) {
+    float na = 0, nb = 0;
+    for (uint32_t q = r >= 2 ? r - 2 : 0; q <= r + 2 && q < regs; ++q) {
+      if (!b.declares(q)) continue;
+      na += a.c[q * 4 + 3] * a.c[q * 4 + 3];
+      nb += b.c[q * 4 + 3] * b.c[q * 4 + 3];
+    }
+    if (rc.dw > 0.5f * std::sqrt(std::max(na, nb))) { rc.kind = RegChange::Step; return rc; }
+  }
+  rc.kind = RegChange::Blend;
+  return rc;
+}
+
+// How a paired draw's vertices changed (InterpDraw::verts). Their positions are clip coordinates
+// (x y z w, the CPU's transform done), so the same thing a frame later differs by about the turn
+// (radians) times its size, or by the step over its distance: a Jump is an RMS change over half
+// their RMS size - a turn of ~30 degrees or a step over half the distance, the matrix rules' Turn
+// and Step for vertices. Stuck: new vertices that can't be blended (another layout, or no copy of
+// the last frame's): drawn as recorded, as before.
+enum class VertChange { None, Blend, Jump, Stuck };
+VertChange interp_vertex_change(const InterpDraw& a, const InterpDraw& b, float* rms = nullptr) {
+  if (a.vdata == b.vdata) return VertChange::None;
+  if (!interp_same_verts(a, b)) return VertChange::Stuck;
+  const size_t n = b.verts.size() / b.vstride;
+  double d2 = 0, m2 = 0;
+  for (size_t v = 0; v < n; ++v) {
+    float pa[4], pb[4];
+    std::memcpy(pa, &a.verts[v * b.vstride + b.vpos], b.vpos_n * 4);
+    std::memcpy(pb, &b.verts[v * b.vstride + b.vpos], b.vpos_n * 4);
+    double dd = 0, ma = 0, mb = 0;
+    for (uint32_t k = 0; k < b.vpos_n; ++k) {
+      dd += double(pb[k] - pa[k]) * (pb[k] - pa[k]);
+      ma += double(pa[k]) * pa[k];
+      mb += double(pb[k]) * pb[k];
+    }
+    d2 += dd;
+    m2 += std::max(ma, mb);
+  }
+  if (!std::isfinite(d2) || !std::isfinite(m2)) return VertChange::Stuck;
+  if (rms) *rms = m2 > 0 ? float(std::sqrt(d2 / m2)) : 0.0f;
+  return d2 > 0.25 * m2 ? VertChange::Jump : VertChange::Blend;
+}
+
+// Whether two draws that share a key can be the same thing a frame apart: none of their camera
+// and first model-view rows (c2-c8, those the shader declares) jumped, nor their vertices. Draws of
+// one key in different places (a decal or a light fitting in several rooms) that turning brings
+// into and out of view would otherwise pair with each other once their own partners are gone - a
+// jump each, and enough of them in a fast turn made the frame a cut. Left unpaired instead: drawn
+// as recorded, as before, but not a cut's sign.
+bool interp_compatible(const InterpDraw& a, const InterpDraw& b) {
+  if (a.c.size() != b.c.size()) return false;
+  const uint32_t regs = uint32_t(b.c.size() / 4);
+  for (uint32_t r = 2; r < regs && r < 9; ++r) {
+    if (!b.declares(r)) continue;
+    const RegChange::Kind k = interp_reg_change(a, b, r, regs).kind;
+    if (k == RegChange::Turn || k == RegChange::Step) return false;
+  }
+  return interp_vertex_change(a, b) != VertChange::Jump;
 }
 
 // Each of this frame's draws' partner in the last frame (UINT32_MAX: none), by key. A key's only draw
 // pairs with the last frame's only one; when several draws share a key (one guard type, a
 // simulant skin, pickups, glass), they pair by the nearest matrices (greedy: the closest pairs
 // first), not by draw order - one of them culled or added earlier in the order would otherwise
-// shift every later one onto another's partner and blend two guards into a ghost between them.
+// shift every later one onto another's partner and blend two guards into a ghost between them -
+// and only if their matrices could be one thing's a frame apart (interp_compatible).
 // (Over 64 x 64 draws in a key: draw order, as before.) Reused buffers: no allocation a frame.
 void interp_match(std::vector<uint32_t>& partner) {
   Interp& I = g_interp;
@@ -5978,6 +6207,7 @@ void interp_match(std::vector<uint32_t>& partner) {
       for (const auto& [d, ai, bi] : cand) {
         if (!left) break;
         if (taken[ai] || partner[bi] != UINT32_MAX || !std::isfinite(d)) continue;
+        if (!interp_compatible(I.prev[ai], I.cur[bi])) continue;  // (another of the key's, elsewhere)
         taken[ai] = 1;
         partner[bi] = ai;
         --left;
@@ -5989,9 +6219,9 @@ void interp_match(std::vector<uint32_t>& partner) {
 }
 
 // Pairs this frame's draws with the last frame's (interp_match) into g_interp.pairs: the pairs
-// whose vertex constants differ and didn't jump. A register whose rows turned more than about
-// 30 degrees or whose translation moved more than 300 units makes the draw a jump (drawn as recorded);
-// false when most pairs jumped (a cut: the frame is shown as it is) or nothing paired.
+// whose vertex constants differ and didn't jump: a register that turned or stepped
+// (interp_reg_change) makes the draw a jump, drawn as recorded. False when a quarter of the pairs
+// jumped (a cut: the frame is shown as it is), most draws have no partner, or nothing paired.
 bool interp_pair_frame();
 bool interp_pair() {  // (timed: the game thread's pairing time counts in its budget, interp_budget_subs)
   const double t0 = now_ms();
@@ -6007,15 +6237,27 @@ bool interp_pair_frame() {
   static std::vector<uint32_t> partner;
   interp_match(partner);
   uint32_t paired = 0, jumped = 0;
+  uint32_t jumps_turn = 0, jumps_step = 0, jumps_vert = 0;  // (by which rule, for debug 3)
+  uint32_t vblend_n = 0, vstuck_n = 0;  // pairs with their vertices blended, with new ones that can't be
   float max_turn = 0, max_move = 0;  // (the largest row change and translation step, for debug 3)
-  const bool dbg = REXCVAR_GET(gpu_native_interp_debug) == 2;
-  if (dbg) rex::cvar::SetFlagByName("gpu_native_interp_debug", "0");  // (one frame)
+  const int32_t debug = REXCVAR_GET(gpu_native_interp_debug);
+  const bool dbg = debug == 2 || debug == 4;  // a line per draw (4: jumped ones only, every frame)
+  if (debug == 2) rex::cvar::SetFlagByName("gpu_native_interp_debug", "0");  // (one frame)
+  I.dump_replay = debug == 2;
+  // Debug 3 and 4 also count what the rule before 2026-12-08 would have said (any step over 300 units).
+  const bool dbg3 = debug == 3 || debug == 4;
+  uint32_t old_jumped = 0, new_vertices = 0;  // (pairs whose vertex data changed: moved by the CPU, not by constants)
+  static uint64_t old_last_cut = UINT64_MAX - 1;
+  static std::vector<std::string> unpaired_lines;  // (debug 4: logged if the frame is a cut)
+  unpaired_lines.clear();
   for (uint32_t i = 0; i < I.cur.size(); ++i) {
     const InterpDraw& b = I.cur[i];
     auto unpaired = [&](const char* why) {
-      if (dbg)
-        REXKRNL_INFO("PDNATIVE interp draw {} vs {:016X} ps {:016X} prim {} n {} tex {:08X}: {}", i, b.vs, b.ps, b.prim,
-                     b.count, b.tex0, why);
+      if (debug == 2 || debug == 4) {
+        std::string line = fmt::format("PDNATIVE interp draw {}{} vs {:016X} ps {:016X} prim {} n {} tex {:08X}: {}", i,
+                                       b.up ? " (UP)" : "", b.vs, b.ps, b.prim, b.count, b.tex0, why);
+        if (debug == 2) REXKRNL_INFO("{}", line); else unpaired_lines.push_back(std::move(line));
+      }
     };
     // UP draws (vertices given with the draw: the HUD, text, sprites, corona tests) pair too, among
     // themselves: the HUD's constants don't change (nothing to blend), while world-space sprites and
@@ -6026,31 +6268,73 @@ bool interp_pair_frame() {
     const InterpDraw& a = I.prev[ai];
     if (a.bytes != b.bytes || a.c.size() != b.c.size()) { unpaired("constants of another size"); continue; }
     ++paired;
-    bool jump = false, differs = false;
+    const bool vchanged = a.vdata != b.vdata;
+    if (vchanged) ++new_vertices;
+    // The same vertices as the last frame (a vertex-cache hit: nothing decoded, no copy): its copy,
+    // for the next frame to blend from when they move (not needed this frame: unchanged).
+    if (!vchanged && b.verts.empty() && !a.verts.empty() && a.vstride == b.vstride && a.vpos == b.vpos &&
+        a.vpos_n == b.vpos_n)
+      I.cur[i].verts = std::move(I.prev[ai].verts);
+    bool jump = false, old_jump = false, differs = false;
     const uint32_t regs = b.bytes / 16;
-    for (uint32_t r = 0; r < regs && !jump; ++r) {
-      const float* pa = &a.c[r * 4];
-      const float* pb = &b.c[r * 4];
-      float d2 = 0, ma = 0, mb = 0;
-      for (int c = 0; c < 3; ++c) {
-        const float d = pb[c] - pa[c];
-        d2 += d * d;
-        ma += pa[c] * pa[c];
-        mb += pb[c] * pb[c];
+    std::string why_jump;  // (debug 2: the register and the rule)
+    for (uint32_t r = 0; r < regs && !(jump && (old_jump || !dbg3)); ++r) {
+      const bool declared = b.declares(r);  // (one it doesn't: whatever an earlier draw left there)
+      if (!declared && !dbg3) continue;
+      const RegChange rc = interp_reg_change(a, b, r, regs);
+      if (rc.kind == RegChange::Same) continue;
+      if (dbg3 && rc.kind != RegChange::Bad && ((rc.d > 0.5f * rc.m && rc.d > 0.05f) || rc.d > 300.0f || rc.dw > 300.0f))
+        old_jump = true;  // (the rule before 2026-12-08: every register)
+      if (!declared) continue;
+      differs = true;
+      if (rc.kind == RegChange::Bad) continue;  // (garbage lanes: taken from the newer)
+      if (!jump && (rc.kind == RegChange::Turn || rc.kind == RegChange::Step)) {
+        jump = true;
+        if (rc.kind == RegChange::Turn) ++jumps_turn; else ++jumps_step;
+        if (dbg) {
+          const float* pa = &a.c[r * 4];
+          const float* pb = &b.c[r * 4];
+          why_jump = fmt::format(" c{} by {}: d {:.1f} m {:.1f} dw {:.1f} ({:.2f} {:.2f} {:.2f} {:.2f} -> {:.2f} {:.2f} {:.2f} {:.2f})",
+                                 r, rc.kind == RegChange::Turn ? "turn" : "step", rc.d, rc.m, rc.dw, pa[0], pa[1], pa[2],
+                                 pa[3], pb[0], pb[1], pb[2], pb[3]);
+        }
       }
-      const float d = std::sqrt(d2), m = std::sqrt(std::max(ma, mb)), dw = std::fabs(pb[3] - pa[3]);
-      if (d > 0 || dw > 0) differs = true;
-      if (!std::isfinite(d) || !std::isfinite(dw)) continue;  // (garbage lanes: taken from the newer)
-      if ((d > 0.5f * m && d > 0.05f) || d > 300.0f || dw > 300.0f) jump = true;
-      if (m > 1e-6f) max_turn = std::max(max_turn, d / m);
-      max_move = std::max(max_move, dw);
+      if (rc.kind != RegChange::Snap) {
+        if (rc.m > 1e-6f) max_turn = std::max(max_turn, rc.d / rc.m);
+        max_move = std::max(max_move, rc.dw);
+      }
     }
-    if (dbg)
-      REXKRNL_INFO("PDNATIVE interp draw {} vs {:016X} ps {:016X} prim {} n {} tex {:08X}: paired with {}, {} regs,{}", i,
-                   b.vs, b.ps, b.prim, b.count, b.tex0, ai, regs, jump ? " JUMP" : differs ? " blended" : " same");
+    if (old_jump) ++old_jumped;
+    // CPU-transformed draws: their positions (InterpDraw::verts).
+    float vrms = 0;
+    const VertChange vc = jump ? VertChange::None : interp_vertex_change(a, b, &vrms);
+    if (vc == VertChange::Jump) {
+      jump = true;
+      ++jumps_vert;
+      if (dbg) why_jump = fmt::format(" vertices moved {:.2f} of their size", vrms);
+    } else if (vc == VertChange::Blend) {
+      I.cur[i].vblend = true;
+      ++vblend_n;
+    } else if (vc == VertChange::Stuck) {
+      ++vstuck_n;
+    }
+    if (debug == 2 || (debug == 4 && jump))
+      REXKRNL_INFO("PDNATIVE interp draw {}{} vs {:016X} ps {:016X} prim {} n {} tex {:08X}: paired with {}, {} regs,{}{}{}", i,
+                   b.up ? " (UP)" : "", b.vs, b.ps, b.prim, b.count, b.tex0, ai, regs,
+                   jump ? " JUMP" : (differs || vc == VertChange::Blend) ? " blended" : " same",
+                   vc == VertChange::Blend ? fmt::format(" (vertices, moved {:.3f})", vrms)
+                   : vc == VertChange::Stuck ? fmt::format(" (new vertices, not blendable: {})",
+                                                           a.verts.empty() && b.verts.empty() ? "neither copied"
+                                                           : a.verts.empty() ? "the last frame's not copied"
+                                                           : b.verts.empty() ? "this frame's not copied"
+                                                                             : "another layout")
+                                             : std::string(),
+                   why_jump);
     if (jump) { ++jumped; continue; }
-    if (differs) I.pairs.emplace_back(i, ai);
+    if (differs || vc == VertChange::Blend) I.pairs.emplace_back(i, ai);
   }
+  I.vblended += vblend_n;
+  I.vstuck += vstuck_n;
   I.draws += I.cur.size();
   I.paired += paired;
   I.blended += I.pairs.size();
@@ -6063,10 +6347,18 @@ bool interp_pair_frame() {
   const bool after_cut = I.last_cut + 1 == g.frames;
   const bool cut = paired == 0 || jumped * 4 > paired || paired * 2 < solid || (after_cut && jumped * 10 > paired);
   if (cut) I.last_cut = g.frames;
-  if (REXCVAR_GET(gpu_native_interp_debug) == 3)
-    REXKRNL_INFO("PDNATIVE interp frame {}: {} draws ({} not UP), {} paired, {} jumped, {} blended; largest row change "
-                 "{:.3f}, step {:.1f}{}", g.frames + 1, I.cur.size(), solid, paired, jumped, I.pairs.size(), max_turn,
-                 max_move, cut ? ": CUT" : "");
+  if (debug == 4 && cut)
+    for (const std::string& line : unpaired_lines) REXKRNL_INFO("{}", line);
+  if (dbg3) {
+    const bool old_cut = paired == 0 || old_jumped * 4 > paired || paired * 2 < solid ||
+                         (old_last_cut + 1 == g.frames && old_jumped * 10 > paired);
+    if (old_cut) old_last_cut = g.frames;
+    REXKRNL_INFO("PDNATIVE interp frame {}: {} draws ({} not UP), {} paired, {} jumped (turn {}, step {}, vertices {}), "
+                 "{} blended; largest row change {:.3f}, step {:.1f}; {} with new vertices ({} blended, {} not "
+                 "blendable); old rule {} jumped{}{}", g.frames + 1, I.cur.size(), solid, paired, jumped, jumps_turn,
+                 jumps_step, jumps_vert, I.pairs.size(), max_turn, max_move, new_vertices, vblend_n, vstuck_n,
+                 old_jumped, old_cut ? " CUT" : "", cut ? ": CUT" : "");
+  }
   if (cut) {
     ++I.cuts;
     return false;
@@ -6120,14 +6412,61 @@ bool interp_replay(uint32_t sub, float alpha, uint32_t k, uint32_t* k_out = null
     g.queue->waitForCommandFence(I.fences[s][sub].get());
     I.pending[s][sub] = false;
   }
-  // Op -> its blended block's offset, and (Vulkan) its draw for the other two addresses; reused.
-  static std::vector<uint64_t> at_op;
-  static std::vector<uint32_t> op_draw;
+  // Op -> its blended block's offset, and (Vulkan) its draw for the other two addresses; the same
+  // for blended vertices (a setVertexBuffers op -> its draw's blended copy). Reused.
+  static std::vector<uint64_t> at_op, vat_op;
+  static std::vector<uint32_t> op_draw, vop_draw;
   at_op.assign(g_rec.ops.size(), UINT64_MAX);
   op_draw.resize(g_rec.ops.size());
+  vat_op.assign(g_rec.ops.size(), UINT64_MAX);
+  vop_draw.resize(g_rec.ops.size());
+  const uint64_t vpart = (uint64_t(g.slot) * Interp::kSubMax + sub) * kInterpVerts;
+  uint64_t vat = 0;
   for (const auto& [bi, ai] : I.pairs) {
     const InterpDraw& a = I.prev[ai];
     const InterpDraw& b = I.cur[bi];
+    // CPU-transformed draws: a copy of the newer vertices with their positions blended. A vertex that
+    // moved over half its size (a particle reborn elsewhere in the same slot) keeps the newer place.
+    if (b.vblend && b.vb_op >= vat_op.size()) ++I.vno_op;
+    if (b.vblend && I.verts_ptr && b.vb_op < vat_op.size() && REXCVAR_GET(gpu_native_interp_vertices)) {
+      vat = (vat + 15) & ~15ull;
+      if (vat + b.verts.size() <= kInterpVerts) {
+        uint8_t* vout = I.verts_ptr + vpart + vat;
+        std::memcpy(vout, b.verts.data(), b.verts.size());
+        const size_t n = b.verts.size() / b.vstride;
+        for (size_t v = 0; v < n; ++v) {
+          const size_t o = v * b.vstride + b.vpos;
+          float pa[4], pb[4];
+          std::memcpy(pa, &a.verts[o], b.vpos_n * 4);
+          std::memcpy(pb, &b.verts[o], b.vpos_n * 4);
+          float dd = 0, ma = 0, mb = 0;
+          for (uint32_t k = 0; k < b.vpos_n; ++k) {
+            dd += (pb[k] - pa[k]) * (pb[k] - pa[k]);
+            ma += pa[k] * pa[k];
+            mb += pb[k] * pb[k];
+          }
+          if (!(dd <= 0.25f * std::max(ma, mb))) continue;  // (or NaN: the newer)
+          float po[4];
+          for (uint32_t k = 0; k < b.vpos_n; ++k) po[k] = pa[k] + (pb[k] - pa[k]) * alpha;
+          std::memcpy(vout + o, po, b.vpos_n * 4);
+          if (I.dump_replay && v == 0)
+            REXKRNL_INFO("PDNATIVE interp replay draw {} (op {}, {} vertices, stride {}, position at {}): vertex 0 "
+                         "{:.3f} {:.3f} {:.3f} {:.3f} -> {:.3f} {:.3f} {:.3f} {:.3f}, drawn at {:.3f} {:.3f} {:.3f} {:.3f} (alpha {:.4f})",
+                         bi, b.vb_op, n, b.vstride, b.vpos, pa[0], pa[1], pa[2], b.vpos_n > 3 ? pa[3] : 1.0f, pb[0], pb[1],
+                         pb[2], b.vpos_n > 3 ? pb[3] : 1.0f, po[0], po[1], po[2], b.vpos_n > 3 ? po[3] : 1.0f, alpha);
+        }
+        vat_op[b.vb_op] = vpart + vat;
+        vop_draw[b.vb_op] = bi;
+        vat += b.verts.size();
+      } else {
+        static bool logged = false;
+        if (!logged) {
+          REXKRNL_WARN("PDNATIVE frame smoothing: blended vertices fill its {} MB part; the rest step", kInterpVerts >> 20);
+          logged = true;
+        }
+        ++I.voverflow;
+      }
+    }
     at = (at + 255) & ~255ull;
     if (at + b.bytes > kInterpConsts) {  // (the rest are drawn as recorded: ~1000 skinned draws or more)
       static bool logged = false;
@@ -6144,7 +6483,9 @@ bool interp_replay(uint32_t sub, float alpha, uint32_t k, uint32_t* k_out = null
     // CPU time at 4 pictures fell from ~4.7 to ~1 ms a frame).
     std::memcpy(out, b.c.data(), b.c.size() * 4);
     for (size_t r = 0; r + 4 <= b.c.size(); r += 4) {
+      if (!b.declares(uint32_t(r / 4))) continue;  // (not read by the shader)
       if (std::memcmp(&a.c[r], &b.c[r], 16) == 0) continue;
+      if (interp_row_zero(&a.c[r]) != interp_row_zero(&b.c[r])) continue;  // (not a matrix row: the newer, RegChange::Snap)
       for (size_t j = r; j < r + 4; ++j) {
         const float x = a.c[j], y = b.c[j];
         if (std::isfinite(x) && std::isfinite(y) && std::fabs(x) < 1e7f && std::fabs(y) < 1e7f) out[j] = x + (y - x) * alpha;
@@ -6160,6 +6501,14 @@ bool interp_replay(uint32_t sub, float alpha, uint32_t k, uint32_t* k_out = null
   l->begin();
   if (sub == 0) interp_keep_resolves(l, true);
   for (uint32_t i = 0; i < g_rec.ops.size(); ++i) {
+    if (vat_op[i] != UINT64_MAX) {  // the blended vertices in place of the draw's own
+      const InterpDraw& d = I.cur[vop_draw[i]];
+      const RenderVertexBufferView view(RenderBufferReference(I.verts.get(), vat_op[i]), uint32_t(d.verts.size()));
+      const RenderInputSlot slot(0, d.vstride);
+      l->setVertexBuffers(0, &view, 1, &slot);
+      ++I.vswapped;
+      continue;
+    }
     const uint64_t off = at_op[i];
     if (off == UINT64_MAX) {
       g_rec.ops[i](l);
@@ -6309,6 +6658,9 @@ bool interp_ensure() {
   I.consts = g.device->createBuffer(RenderBufferDesc::UploadBuffer(kInterpConsts * kFrames * Interp::kSubMax,
       g_vulkan ? RenderBufferFlag::DEVICE_ADDRESSABLE : RenderBufferFlag::NONE));
   I.consts_ptr = I.consts ? static_cast<uint8_t*>(I.consts->map()) : nullptr;
+  I.verts = g.device->createBuffer(RenderBufferDesc::UploadBuffer(kInterpVerts * kFrames * Interp::kSubMax));
+  I.verts_ptr = I.verts ? static_cast<uint8_t*>(I.verts->map()) : nullptr;
+  if (!I.verts_ptr) REXKRNL_WARN("PDNATIVE frame smoothing: no buffer for blended vertices; CPU-transformed draws step");
   if (!made || !I.consts_ptr || (!g_vulkan && !make_shared_frames(Native::Out::kOutMax))) {
     I.failed = true;
     REXKRNL_WARN("PDNATIVE frame smoothing: could not make its buffers; staying off");
@@ -6329,14 +6681,19 @@ void interp_frame_done() {
   I.prev_ok = true;
   if (++I.frames % 600 == 0) {
     REXKRNL_INFO("PDNATIVE interp: {} of {} frames had a blended frame ({} cuts, {} not replayable, {} held: loading or late, {} GPU busy, {} split-screen, {} pictures trimmed to the CPU budget); draws {} "
-                 "a frame, {:.1f}% paired, {:.1f}% blended, {:.1f}% jumped; replay {:.2f} ms a frame on the CPU, pairing {:.3f} ms{}",
+                 "a frame, {:.1f}% paired, {:.1f}% blended ({:.1f} a frame by their vertices, {:.1f} with new vertices not "
+                 "blendable), {:.1f}% jumped; replay {:.2f} ms a frame on the CPU, pairing {:.3f} ms{}",
                  I.shown, 600, I.cuts, I.bad, I.held, I.busy, I.split, I.trimmed, I.draws / 600, I.draws ? 100.0 * I.paired / I.draws : 0.0,
-                 I.draws ? 100.0 * I.blended / I.draws : 0.0, I.draws ? 100.0 * I.jumped / I.draws : 0.0,
+                 I.draws ? 100.0 * I.blended / I.draws : 0.0, I.vblended / 600.0, I.vstuck / 600.0,
+                 I.draws ? 100.0 * I.jumped / I.draws : 0.0,
                  I.shown ? I.replay_ms / I.shown : 0.0, I.pair_sum / 600.0,
                  (I.overflow ? fmt::format(", {} pictures over the constants part", I.overflow) : std::string()) +
+                     (I.voverflow ? fmt::format(", {} over the vertices part", I.voverflow) : std::string()) +
+                     fmt::format(", {:.1f} draws a picture replayed with blended vertices{}", I.shown ? double(I.vswapped) / I.shown : 0.0,
+                                 I.vno_op ? fmt::format(" ({} without their vertex op)", I.vno_op) : std::string()) +
                      (I.feedback ? fmt::format(", {} frames read the last frame's picture (kept real)", I.feedback) : std::string()));
     I.shown = I.cuts = I.bad = I.held = I.busy = I.split = I.trimmed = I.draws = I.paired = I.blended = I.jumped = 0;
-    I.overflow = I.feedback = 0;
+    I.overflow = I.feedback = I.vblended = I.vstuck = I.voverflow = I.vswapped = I.vno_op = 0;
     I.replay_ms = I.pair_sum = 0;
   }
 }
@@ -6354,6 +6711,69 @@ uint32_t interp_budget_subs() {
   while (subs > 0 && I.work_ms + I.pair_ms + I.per_sub_ms * subs > 11.0) --subs;
   I.trimmed += I.subs - subs;
   return subs;
+}
+
+// Screen-paced pictures (gpu_native_interp_screen_paced, a test): the moments of this frame's
+// pictures, one per refresh of the screen, each half a refresh before it (the presenter's copy and the
+// present have that long, and a moment a little early or late still lands on the same refresh), from
+// `start` (the in-between frames ready) to a game frame later; each blended (moment - start) / frame
+// of the way from the last frame to this one, so what is shown moves at an even pace whatever the
+// screen's rate. (Never past this frame: a picture at the end of the window is this frame, so it is
+// shown up to a frame after it was ready - half a frame later than the 2-picture time grid.) False:
+// no timing from DWM, or it is another screen's rate, or more pictures than in-between frames.
+struct ScreenGrid {
+  uint32_t n = 0;
+  double at[Interp::kSubMax];
+  float alpha[Interp::kSubMax];
+  double refresh_ms = 0;
+};
+bool interp_screen_grid(double start, ScreenGrid& sg) {
+#if PD_NATIVE_D3D12
+  if (!REXCVAR_GET(gpu_native_interp_screen_paced)) return false;
+  using Fn = HRESULT(WINAPI*)(HWND, DWM_TIMING_INFO*);
+  static const Fn get = [] {
+    const HMODULE m = LoadLibraryW(L"dwmapi.dll");
+    return m ? reinterpret_cast<Fn>(GetProcAddress(m, "DwmGetCompositionTimingInfo")) : nullptr;
+  }();
+  static double qpc_ms = 0;
+  if (!qpc_ms) {
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    qpc_ms = 1000.0 / double(f.QuadPart);
+  }
+  DWM_TIMING_INFO ti{};
+  ti.cbSize = sizeof(ti);
+  if (!get || FAILED(get(nullptr, &ti)) || !ti.qpcRefreshPeriod || !ti.qpcVBlank) return false;
+  const double d = double(ti.qpcRefreshPeriod) * qpc_ms, vblank = double(ti.qpcVBlank) * qpc_ms;
+  const double hz = 1000.0 / d, screen = display_refresh_hz();
+  static double logged_hz = 0;
+  if (std::fabs(hz - logged_hz) > 0.5) {
+    REXKRNL_INFO("PDNATIVE frame smoothing paced by the screen: DWM's refresh {:.2f} Hz (the game's screen {} Hz){}", hz,
+                 screen, std::fabs(hz - screen) > 0.02 * screen ? ": another screen's - not used" : "");
+    logged_hz = hz;
+  }
+  if (std::fabs(hz - screen) > 0.02 * screen) return false;
+  const double period = 1000.0 / 60.0;
+  if (d * Interp::kSubMax < period) return false;  // (180 Hz and up: the time grid)
+  const double first = vblank - d * 0.5;  // (a moment: half a refresh before a vblank; 0.7 measured the same)
+  // From the refresh after the last frame's last picture (start jitters by a little: a moment near the
+  // windows' border must be neither shown twice nor left out).
+  static double last_at = 0;
+  const double from = last_at > 0 && start - last_at < 2 * period ? last_at + d * 0.5 : start;
+  for (double at = first + std::ceil((from - first) / d) * d; at < start + period; at += d) {
+    if (sg.n == Interp::kSubMax) return false;
+    sg.at[sg.n] = at;
+    sg.alpha[sg.n] = float(std::clamp((at - start) / period, 0.0, 1.0));
+    ++sg.n;
+  }
+  sg.refresh_ms = d;
+  if (sg.n) last_at = sg.at[sg.n - 1];
+  return sg.n > 0;
+#else
+  (void)start;
+  (void)sg;
+  return false;
+#endif
 }
 
 // Split-screen views this frame draws: viewports of at most 60% of the screen (a half or a quarter)
@@ -6445,6 +6865,8 @@ void present_frame() {
   uint32_t interp_k[Interp::kSubMax] = {};     // (Direct3D 12: their shared frames)
   uint32_t real_k = 0;                         // (Direct3D 12: the real frame's)
   bool via_thread = false;                     // (Direct3D 12: presented through the present thread)
+  ScreenGrid sg;                               // (Direct3D 12: screen-paced pictures' moments, a test)
+  bool screen_paced = false;
   uint32_t vk_frame = UINT32_MAX;  // Vulkan: the shared frame written
   const double p0 = now_ms();
   double p1 = p0, p2 = p0, p3 = p0;
@@ -6466,7 +6888,7 @@ void present_frame() {
       const double fixed = REXCVAR_GET(gpu_native_interp_alpha);
       const uint32_t subs = interp_budget_subs();
       for (uint32_t sub = 0; sub < subs; ++sub) {
-        const float alpha = fixed > 0.0 ? float(std::min(fixed, 1.0)) : float(sub + 1) / float(subs + 1);
+        const float alpha = fixed != 0.0 ? float(std::min(fixed, 1.0)) : float(sub + 1) / float(subs + 1);
         const double t_sub = now_ms();
         if (!interp_replay(sub, alpha, 0, &vk_interp_k[sub])) break;
         g_interp.per_sub_ms += (now_ms() - t_sub - g_interp.per_sub_ms) * 0.05;
@@ -6481,7 +6903,12 @@ void present_frame() {
     // frames written are ones nothing queued or showing uses (the game thread never waits for the
     // presenter). Smoothing off: as before it.
     via_thread = present_via_thread();
-    if (via_thread) present_drop_stale();
+    // (From 4.5 ms after the vblank: the real frame's GPU work and the in-between frames' are done by
+    // then. At 2 ms, whenever the drift between the game's 60 Hz and the screen's rate brought a refresh's
+    // moment just after it - every 10-15 s - its picture wasn't drawn in time for the compositor and the
+    // screen showed the one before twice, then dropped one: bursts of 10-25 of each, measured.)
+    screen_paced = via_thread && g_interp.on && interp_screen_grid(g_interp.vblank_ms + 4.5, sg);
+    if (via_thread) present_drop_stale(screen_paced ? sg.refresh_ms : -1.0);
     const uint32_t k = via_thread ? free_frame(g.out.next, 0) : g.out.next;
     uint32_t taken = 1u << k;
     real_k = k;
@@ -6505,11 +6932,15 @@ void present_frame() {
     // (Not while the game is paused - g_Vars lvupdate240, 0x82648C2C, is 0 - when nothing moves.)
     if (have_image && g_interp.on && !interp_held && g_interp.subs > 0 && !g_rec.bad && !g_rec.ops.empty() &&
         g32(0x82648C2Cu) != 0 && interp_pair()) {
-      // The in-between frames, evenly spaced (or all at gpu_native_interp_alpha, a test).
+      // The in-between frames, evenly spaced (or all at gpu_native_interp_alpha, a test; or one for each
+      // of the screen's refreshes in this frame, interp_screen_grid).
       const double fixed = REXCVAR_GET(gpu_native_interp_alpha);
+      if (screen_paced) g_interp.subs = sg.n;  // (budgeted like the time grid's)
       const uint32_t subs = interp_budget_subs();
       for (uint32_t sub = 0; sub < subs; ++sub) {
-        const float alpha = fixed > 0.0 ? float(std::min(fixed, 1.0)) : float(sub + 1) / float(subs + 1);
+        const float alpha = fixed != 0.0   ? float(std::min(fixed, 1.0))
+                            : screen_paced ? sg.alpha[sub]
+                                           : float(sub + 1) / float(subs + 1);
         const double t_sub = now_ms();
         const uint32_t kk = free_frame((k + 1 + sub) % g.out.count, taken);
         taken |= 1u << kk;
@@ -6563,27 +6994,45 @@ void present_frame() {
     pace_present();
     // (The Xenos vsync worker keeps reporting vblanks to the presenter's pacing,
     // unlike GoldenEye's port, which had to report them from here.)
-    if (g.out.vk && interp_made) {  // as below, through the hand-off's worker
-      const uint32_t n = interp_made_n + 1;
-      const double period = 1000.0 / 60.0, start = g_interp.vblank_ms + (n > 2 ? 3.0 : 1.0);
-      for (uint32_t i = 0; i < interp_made_n; ++i)
-        present_to_presenter_vk(vk_interp_k[i], g_interp.fences[g.slot][i].get(), start + period * i / n);
-      if (REXCVAR_GET(gpu_native_interp_debug) != 1) present_to_presenter_vk(vk_frame, nullptr, start + period * interp_made_n / n);
+    //
+    // Frame smoothing's time grid: a slot for each picture wanted a game frame, evenly spaced from a
+    // little after the vblank this Swap waited for (so the in-between frames' replays, about 0.4 ms of
+    // CPU each, then the GPU, are done by their moment: 1 ms at 2 pictures, 3 ms at 3-4); the real
+    // frame's slot is (n - 1) / n of a frame after the first. Each slot shows the picture nearest its
+    // moment - the in-between frames, made (j + 1) / (m + 1) of the way, then the real one - so a frame
+    // with fewer pictures than slots (a cut, a pause, a menu, loading, GPU busy, trimmed) shows them on
+    // every slot all the same: before 2026-12-08 such a frame was presented once, at once, and the
+    // screen showed it for 2-4 slots (a VRR screen dropped to 60 Hz for it; GoldenEye's judder bug).
+    const uint32_t slots = g_interp.on ? std::max(g_interp.subs, interp_made_n) + 1 : 1;
+    const uint32_t m = interp_made_n;
+    const double period = 1000.0 / 60.0, start = g_interp.vblank_ms + (slots > 2 ? 3.0 : 1.0);
+    const bool only_blended = interp_made && REXCVAR_GET(gpu_native_interp_debug) == 1;  // (a test: no real frame)
+    const auto picture = [&](uint32_t i) {  // slot i's picture: 0 to m - 1 an in-between frame, m the real one
+      const int j = int((2 * (i + 1) * (m + 1) + slots) / (2 * slots)) - 1;
+      return uint32_t(std::clamp(j, 0, int(m)));
+    };
+    if (g.out.vk && g_interp.on) {  // as below, through the hand-off's worker
+      for (uint32_t i = 0; i < slots; ++i) {
+        const uint32_t j = picture(i);
+        if (j == m && only_blended) continue;
+        present_to_presenter_vk(j < m ? vk_interp_k[j] : vk_frame, j < m ? g_interp.fences[g.slot][j].get() : nullptr,
+                                start + period * i / slots);
+      }
     } else if (g.out.vk) {
       present_to_presenter_vk(vk_frame);
-    } else if (via_thread) {
-      // On the present thread: the blended frames evenly spaced from the vblank this Swap waited
-      // for, then the real one (n - 1) / n of a frame after it.
-      const uint32_t k = real_k;
-      const uint32_t n = interp_made_n + 1;
-      const double period = 1000.0 / 60.0;
-      // The schedule starts a little after the vblank, so the in-between frames' replays (about 0.4 ms
-      // of CPU each, then the GPU) are done by their moment: 1 ms at 2 pictures, 3 ms at 3-4.
-      const double start = g_interp.vblank_ms + (n > 2 ? 3.0 : 1.0);
-      for (uint32_t i = 0; i < interp_made_n; ++i) present_at(start + period * i / n, interp_k[i]);
-      if (!interp_made || REXCVAR_GET(gpu_native_interp_debug) != 1)
-        present_at(interp_made ? start + period * interp_made_n / n : 0.0, k);
-      g.out.next = ((interp_made_n ? interp_k[interp_made_n - 1] : k) + 1) % g.out.count;
+    } else if (via_thread && screen_paced) {  // a picture for each refresh: its in-between frame (or the real one)
+      for (uint32_t i = 0; i < sg.n; ++i) {
+        if (only_blended && i >= m) continue;
+        present_at(sg.at[i], i < m ? interp_k[i] : real_k);
+      }
+      g.out.next = ((interp_made_n ? interp_k[interp_made_n - 1] : real_k) + 1) % g.out.count;
+    } else if (via_thread) {  // on the present thread (once smoothing is off and it's drained: as before)
+      for (uint32_t i = 0; i < slots; ++i) {
+        const uint32_t j = picture(i);
+        if (j == m && only_blended) continue;
+        present_at(slots > 1 ? start + period * i / slots : 0.0, j < m ? interp_k[j] : real_k);
+      }
+      g.out.next = ((interp_made_n ? interp_k[interp_made_n - 1] : real_k) + 1) % g.out.count;
     } else {
       present_to_presenter(g.out.next);
       g.out.next = (g.out.next + 1) % g.out.ring;  // (3, as before frame smoothing)

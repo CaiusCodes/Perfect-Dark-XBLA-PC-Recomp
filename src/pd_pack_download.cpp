@@ -54,7 +54,18 @@ struct Pin {
 constexpr const char* kPackRepo = "retro-foundry/Perfect-Dark-Plus-HD-Textures";
 const std::vector<Pin>& Pins() {
   static const std::vector<Pin> pins = {
-      // (none yet: Parabolee's packs go in once their releases are immutable)
+      // Perfect Dark Plus HD Beta_Release_v0.11b (Parabolee, published 2026-12-08; GitHub lists it
+      // "immutable": true, checked 2026-12-09; issue #29).
+      {kPackRepo, "Beta_Release_v0.11b", "PD.Ultimate.Plus.HD.v0.11b.zip", 468174805,
+       "969cdab686a97e1e2465f6143de532064bc83953de46979e77073414911044ce"},
+      {kPackRepo, "Beta_Release_v0.11b", "PD.Forever.Plus.HD.v0.11b.zip", 301861155,
+       "18a78fc2d468ce4cd6e6dadfac58e52e537cca3bc5ca82f468cf1c60e41785a1"},
+      {kPackRepo, "Beta_Release_v0.11b", "PD.Forever.Plus.HD.Quest.Standalone.v0.11b.zip", 103869985,
+       "15b2e8578dc89f26f19fd1bc176a8ddabf391b79636e60cd197b7106a2cbcdc8"},
+      {kPackRepo, "Beta_Release_v0.11b", "XBLA.Plus.HD.v0.11b.zip", 445860285,
+       "cebab514f3151768735e5a3ee0e1517617a358555de7a51e6909ed7fe84f493f"},
+      {kPackRepo, "Beta_Release_v0.11b", "XBLA.Plus.HD.Quest.Standalone.v0.11b.zip", 138367992,
+       "4be130d988a8b29b304d37cd6de30630ef7d9323df78c9ad766c89d392506804"},
   };
   return pins;
 }

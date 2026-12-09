@@ -41,6 +41,8 @@ FIRST-TIME SETUP
    ./"Perfect Dark.sh"). If the package was not found, a window asks you to
    pick it. You can also name it yourself:
      ./"Perfect Dark.sh" --package /path/to/4287CC74C591DB37B577DAEA43BB6E51692D7A8E58
+   (the package file, a folder holding it, or a folder you extracted the
+   package's files to with another tool: it is checked the same way).
 3. The import takes a minute, then the game starts. From then on the script
    starts the game straight away.
 
@@ -112,6 +114,15 @@ files are replaced; your imported game data, saves, settings and texture packs
 stay. The same from a terminal:
   ./"Perfect Dark.sh" --update
 Or download the new release and extract it over this folder.
+
+PLAYING THROUGH RECOMPLAUNCHER
+------------------------------
+
+The release carries recomplauncher.json, so RecompLauncher can set the game up
+from your own package or a folder you extracted it to (it runs this folder's
+setup for you, without a window), show a few of its settings and back up your
+saves. Started from RecompLauncher, the game's own Check for Updates is off:
+RecompLauncher installs new releases itself.
 
 YOUR DATA
 ---------

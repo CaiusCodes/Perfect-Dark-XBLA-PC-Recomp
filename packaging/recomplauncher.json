@@ -5,7 +5,8 @@
   "inputs": [
     {
       "id": "game",
-      "label": "Your Perfect Dark Xbox LIVE Arcade package (title 584109C2): the file in 584109C2\\000D0000\\ named 4287CC74... (version 1.3) or 8292DB97... (version 1.4), or a folder that holds it.",
+      "label": "Your Perfect Dark Xbox LIVE Arcade package (title 584109C2)",
+      "help": "The file in 584109C2\\000D0000\\ named 4287CC74... (version 1.3) or 8292DB97... (version 1.4), copied from your own Xbox 360. It has no file type: it isn't an .iso. A folder that holds it, or a folder you extracted it to, works too.",
       "formats": [
         { "type": "file" },
         { "type": "folder" }
@@ -13,7 +14,7 @@
     }
   ],
   "prepare": {
-    "program": ["Perfect Dark.exe"],
+    "program": ["Perfect Dark.exe", "Perfect Dark.sh"],
     "args": ["--setup", "--unattended", "--package={input:game}"],
     "label": "Importing the game data from your package",
     "done": [
@@ -23,7 +24,7 @@
     "keeps_copy": true
   },
   "start": {
-    "program": ["resources/runtime/Perfect Dark.exe"]
+    "program": ["resources/runtime/Perfect Dark.exe", "Perfect Dark.sh"]
   },
   "config": [
     {
@@ -85,9 +86,10 @@
     {
       "id": "graphics_api",
       "label": "Graphics API",
+      "help": "Automatic is DirectX 12 on Windows and Vulkan through Proton. The Linux build always draws with Vulkan.",
       "group": "Graphics",
       "choices": [
-        { "label": "Automatic (DirectX 12)", "set": { "gpu_native_api": "\"auto\"" } },
+        { "label": "Automatic", "set": { "gpu_native_api": "\"auto\"" } },
         { "label": "DirectX 12", "set": { "gpu_native_api": "\"d3d12\"" } },
         { "label": "Vulkan", "set": { "gpu_native_api": "\"vulkan\"" } }
       ],
@@ -133,6 +135,7 @@
     "reason": "Not tested with this port's renderer yet. The game has its own Vivid Colours, Black Level, Sharpness and FSR settings under Settings > Graphics."
   },
   "system": {
-    "windows": { "version": "10" }
+    "windows": { "version": "10" },
+    "linux": { "glibc": "2.38" }
   }
 }

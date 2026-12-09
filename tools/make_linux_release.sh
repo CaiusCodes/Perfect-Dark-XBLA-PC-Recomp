@@ -4,7 +4,7 @@
 #   "Perfect Dark/" = "Perfect Dark.sh" (launcher: imports the player's own package on first
 #   run), README.txt, licenses/, resources/runtime/ (the game, its .so files, the shader
 #   compiler, the default settings, the pipeline list, extract_stfs.py, pd_update.py,
-#   version.txt).
+#   version.txt), recomplauncher.json (RecompLauncher).
 # Run after the Linux build (cmake --build <build dir>).
 # Usage: tools/make_linux_release.sh [build dir] [version]
 #        (defaults: out/build/linux, the VERSION file)
@@ -27,6 +27,9 @@ mkdir -p "$RUNTIME" "$STAGE/licenses"
 
 install -m 755 "$PKG/linux/Perfect Dark.sh" "$STAGE/Perfect Dark.sh"
 sed "s/@VERSION@/$VERSION/g" "$PKG/linux/README.txt" > "$STAGE/README.txt"
+# RecompLauncher's manifest (issue #31), as in the Windows ZIP: on Linux its setup step runs
+# "Perfect Dark.sh --setup --unattended --package=<path>" and it starts "Perfect Dark.sh".
+install -m 644 "$PKG/recomplauncher.json" "$STAGE/recomplauncher.json"
 cp "$PKG"/licenses/*.txt "$STAGE/licenses/"
 # (Windows-only parts' licences: the D3D12 allocator and DXIL are not in this build.)
 rm -f "$STAGE/licenses/LICENSE-D3D12MemoryAllocator.txt" "$STAGE/licenses/LICENSE-DXIL.txt"
