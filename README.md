@@ -27,7 +27,7 @@ Free and open-source.
 - **Render scale:** 1x, 2x or 3x the Xbox's 1280 x 720
 - **Upscaling and sharpening:** AMD FSR 1 upscaling and adjustable sharpness (AMD CAS)
 - **Frame rate:** 60 FPS with improved frame pacing, V-Sync and an FPS counter
-- **Frame Smoothing:** extra in-between pictures for smoother motion on 120-240 Hz screens, while the game itself still runs at 60
+- **Frame Smoothing:** extra in-between pictures for smoother motion on 120-240 Hz screens, while the game itself still runs at 60 (up to 2x on Vulkan)
 - **Picture options:** Vivid Colours, Black Level and Camera Bob
 - **Graphics switch:** swap between two looks on the fly with **G** or D-pad Down: the remaster, the original N64 look or an HD texture pack
 - **Instant settings:** most graphics settings apply at once; Render Scale and Graphics API restart the game
@@ -118,7 +118,7 @@ Playing on a Steam Deck? See [Steam Deck setup](docs/steam-deck.md).
 ### System Requirements
 
 - **Windows:** Windows 10 or 11 (64-bit) with a DirectX 12 or Vulkan compatible graphics card
-- **Linux (experimental):** 64-bit with glibc 2.38 or newer (SteamOS 3.6+, current Arch / CachyOS, Fedora 39+, Ubuntu 24.04+), a Vulkan driver and Python 3 for the import and updates
+- **Linux (experimental):** 64-bit with glibc 2.38 or newer (SteamOS 3.6+, current Arch / CachyOS, Fedora 39+, Ubuntu 24.04+), a Vulkan driver, Python 3 for the import and updates, and curl for updates and texture pack downloads
 - **CPU:** a processor with AVX2 (Intel Core 4th generation, AMD Ryzen or newer)
 - **Game:** your own Perfect Dark XBLA package (Title ID `584109C2`). Supported packages start with `4287CC74` (original release) or `8292DB97` (re-release)
 

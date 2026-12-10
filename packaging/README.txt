@@ -63,8 +63,8 @@ From then on, opening "Perfect Dark.exe" starts the game straight away.
 Hold Shift while opening it to get the setup window back.
 The launcher only reads your package; it never changes, moves or deletes it,
 and it is not needed again. Nothing is installed outside this folder and no
-administrator rights are needed. It does not download anything and does
-not contact Xbox LIVE.
+administrator rights are needed. Setup downloads nothing and does not
+contact Xbox LIVE.
 
 WHERE THINGS LIVE
 -----------------
@@ -332,7 +332,7 @@ TEXTURE PACKS AND N64 TEXTURES
   the download to cancel. Anything that doesn't match exactly is refused and
   nothing is installed. The game never fetches "the latest" version: a newer
   pack version comes with a newer game version. If the list is empty, import
-  packs you downloaded yourself with Import Texture Pack....
+  packs you downloaded yourself with Import Texture Pack...
 
   N64 textures: once the ROM is imported, choose N64 for Texture Pack 1 or 2
   (importing it doesn't change them). N64 mode draws the N64's textures,
@@ -348,8 +348,9 @@ TEXTURE PACKS AND N64 TEXTURES
   Remastered (or N64) and press G.
 
   Packs made for the N64 PC port and Dabs Mod (ext_tex packs, such as the
-  Perfect Dark Plus HD packs from github.com/retro-foundry/Perfect-Dark-Plus-
-  HD-Textures: download them there, then import the .zip) work as they are:
+  Perfect Dark Plus HD packs from
+  github.com/retro-foundry/Perfect-Dark-Plus-HD-Textures: download them
+  there, then import the .zip) work as they are:
   pictures named by texture number in hexadecimal ("00C6.png", "000f.jpg"),
   PNG or JPEG. Pictures in the pack's own folder are drawn over the N64
   textures and, where they fit, over the remastered ones; pictures in its
@@ -515,7 +516,8 @@ MULTIPLAYER
   the game.
 
   Optional settings in resources\userdata\perfect_dark.toml:
-    net_player_name    the name other players see (default: your Windows name)
+    net_player_name    the name other players see (default: a random name
+                       such as "Agent Bob", picked once)
     net_address        the IP address this PC uses (default: automatic)
 
 

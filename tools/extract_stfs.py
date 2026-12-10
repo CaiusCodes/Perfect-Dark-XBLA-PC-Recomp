@@ -100,10 +100,13 @@ class Stfs:
                     continue
                 if any(c < 0x20 or c > 0x7E for c in e[:name_len]):
                     continue
+                name = e[:name_len].decode("ascii")
+                if "/" in name or "\\" in name or name in (".", ".."):
+                    raise SystemExit(f"The package holds an unusable file name ({name!r}): it is damaged.")
                 path_ind = (e[0x32] << 8) | e[0x33]
                 entries.append({
                     "index": len(entries),
-                    "name": e[:name_len].decode("ascii"),
+                    "name": name,
                     "dir": bool(e[0x28] & 0x80),
                     "consecutive": bool(e[0x28] & 0x40),
                     "blocks": int24le(e[0x29:0x2C]),
@@ -121,7 +124,11 @@ class Stfs:
 def relative_path(entry, dirs):
     parts = [entry["name"]]
     p = entry["parent"]
+    seen = set()
     while p != -1 and p in dirs:
+        if p in seen or len(parts) > 32:
+            raise SystemExit("The package's folder table is damaged.")
+        seen.add(p)
         parts.insert(0, dirs[p]["name"])
         p = dirs[p]["parent"]
     return os.path.join(*parts)
@@ -140,17 +147,22 @@ def main(argv):
         out = None if list_only else args[1]
         if out:
             os.makedirs(out, exist_ok=True)
+            out_real = os.path.realpath(out)
         for e in entries:
             rel = relative_path(e, dirs)
             if e["dir"]:
                 print(f"  DIR:  {rel}")
                 if out:
+                    if not os.path.realpath(os.path.join(out, rel)).startswith(out_real + os.sep):
+                        raise SystemExit(f"The package holds an unusable file name ({rel!r}): it is damaged.")
                     os.makedirs(os.path.join(out, rel), exist_ok=True)
                 continue
             print(f"  FILE: {rel} ({e['size']} bytes)")
             if not out:
                 continue
             dest = os.path.join(out, rel)
+            if not os.path.realpath(dest).startswith(out_real + os.sep):
+                raise SystemExit(f"The package holds an unusable file name ({rel!r}): it is damaged.")
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             with open(dest, "wb") as o:
                 remaining, block, done = e["size"], e["first"], 0
@@ -158,7 +170,6 @@ def main(argv):
                     f.seek(stfs.block_to_address(block))
                     data = f.read(min(remaining, 0x1000))
                     if not data:
-                        print(f"warning: read past end for {rel}", file=sys.stderr)
                         break
                     o.write(data)
                     remaining -= len(data)
@@ -169,9 +180,11 @@ def main(argv):
                         else:
                             block = stfs.next_block(block)
                             if block == -1:
-                                print(f"warning: block chain ended early for {rel}",
-                                      file=sys.stderr)
                                 break
+            if remaining > 0:
+                raise SystemExit(f"The package ends early: {rel} is incomplete "
+                                 f"({e['size'] - remaining} of {e['size']} bytes). "
+                                 "Copy the package again and retry.")
         if out:
             print(f"\nExtraction complete to: {out}")
 

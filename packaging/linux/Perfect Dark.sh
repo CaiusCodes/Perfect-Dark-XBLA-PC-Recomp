@@ -52,7 +52,10 @@ say() {  # message box when a desktop is there, else the terminal; unattended: o
   if command -v kdialog >/dev/null 2>&1 && have_desktop; then
     kdialog --title "$TITLE" "--$kind" "$text" 2>/dev/null && return
   elif command -v zenity >/dev/null 2>&1 && have_desktop; then
-    zenity --title="$TITLE" "--$kind" --no-wrap --text="$text" 2>/dev/null && return
+    # (zenity has --info, not --msgbox; plain text, as a path or "<your package>" is no markup)
+    local zkind="$kind"
+    [ "$zkind" = msgbox ] && zkind=info
+    zenity --title="$TITLE" "--$zkind" --no-wrap --no-markup --text="$text" 2>/dev/null && return
   fi
   echo "$TITLE: $text" >&2
 }

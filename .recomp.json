@@ -5,10 +5,10 @@
   "system": "Xbox 360",
   "type": "recomp",
   "status": "released",
-  "targets": ["Windows"],
+  "targets": ["Windows", "Linux"],
   "toolchain": "ReXGlue",
   "original": {
     "serial": "584109C2"
   },
-  "notes": "Native Windows PC port of the Perfect Dark XBLA remaster. Supports up to 4K, keyboard and mouse, Xbox controllers, and LAN and Direct Connect multiplayer for up to 8 players. Requires your own game package."
+  "notes": "Native Windows and Linux (Steam Deck) port of the Perfect Dark XBLA remaster. Supports up to 4K, keyboard and mouse, Xbox controllers, and LAN and Direct Connect multiplayer for up to 8 players. Requires your own game package."
 }

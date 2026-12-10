@@ -614,10 +614,49 @@ bool CheckExtracted(const fs::path& folder) {
   return true;
 }
 
+// The files of an extracted package: what the package itself holds (DataFiles\ and
+// AvatarAwards\ with everything in them, and the top-level .xex / .xml / .png / .bin
+// files), never anything else in the folder - the player may have extracted into
+// Downloads, the desktop or this release's own folder.
+uint64_t ExtractedFiles(const fs::path& folder, std::vector<fs::path>* files) {
+  uint64_t total = 0;
+  std::error_code ec;
+  auto add = [&](const fs::directory_entry& e) {
+    std::error_code type_ec;
+    if (!e.is_regular_file(type_ec) || e.path().filename() == kMarkerName) return;
+    if (files) files->push_back(e.path());
+    total += e.file_size(type_ec);
+  };
+  for (fs::directory_iterator it(folder, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end;
+       it.increment(ec)) {
+    std::error_code type_ec;
+    if (it->is_symlink(type_ec)) continue;
+    const std::wstring name = it->path().filename().wstring();
+    if (it->is_directory(type_ec)) {
+      if (_wcsicmp(name.c_str(), L"DataFiles") != 0 && _wcsicmp(name.c_str(), L"AvatarAwards") != 0) continue;
+      std::error_code sub_ec;
+      for (fs::recursive_directory_iterator sub(it->path(), fs::directory_options::skip_permission_denied, sub_ec), sub_end;
+           !sub_ec && sub != sub_end; sub.increment(sub_ec))
+        add(*sub);
+    } else {
+      const std::wstring ext = it->path().extension().wstring();
+      if (_wcsicmp(ext.c_str(), L".xex") == 0 || _wcsicmp(ext.c_str(), L".xml") == 0 ||
+          _wcsicmp(ext.c_str(), L".png") == 0 || _wcsicmp(ext.c_str(), L".bin") == 0)
+        add(*it);
+    }
+  }
+  return total;
+}
+
 std::vector<Source> SourcesIn(const fs::path& chosen, std::wstring* why) {
   std::vector<Source> found;
   std::error_code ec;
-  const fs::path path = fs::absolute(chosen, ec);
+  fs::path path = fs::absolute(chosen, ec);
+  // The setup window's file picker shows files only: default.xex chosen inside an
+  // extracted folder stands for that folder.
+  if (FileExists(path) && _wcsicmp(path.filename().wstring().c_str(), L"default.xex") == 0 &&
+      CheckExtracted(path.parent_path()))
+    path = path.parent_path();
   if (FileExists(path)) {
     uint64_t bytes = 0;
     if (CheckPackageHeader(path, why, &bytes)) found.push_back({SourceKind::Package, path, bytes});
@@ -657,7 +696,7 @@ std::vector<Source> SourcesIn(const fs::path& chosen, std::wstring* why) {
       *why = L"That is this copy's own game data. Choose your Xbox 360 package instead.";
       continue;
     }
-    found.push_back({SourceKind::Extracted, dir, FolderBytes(dir)});
+    found.push_back({SourceKind::Extracted, dir, ExtractedFiles(dir, nullptr)});
   }
   if (!found.empty() || !extracted.empty()) return found;
   Search search;
@@ -700,7 +739,7 @@ std::vector<Source> DetectSources(const Paths& p) {
       continue;  // an install's own files are not searched for packages
     }
     if (CheckExtracted(folder)) {
-      AddUnique(found, {SourceKind::Extracted, folder, FolderBytes(folder)});
+      AddUnique(found, {SourceKind::Extracted, folder, ExtractedFiles(folder, nullptr)});
       continue;
     }
     std::vector<Source> packages;
@@ -836,12 +875,16 @@ ImportResult Import(const Paths& p, const Source& source, const fs::path& saves_
       return fail(L"The " + std::wstring(copy_name) +
                   L" holds a build of the game program this port cannot use (it needs the package named 4287CC74… "
                   L"or 8292DB97…). Choose your Xbox 360 package instead.");
-    for (fs::recursive_directory_iterator it(previous_assets, fs::directory_options::skip_permission_denied, ec), end;
-         !ec && it != end; it.increment(ec)) {
-      std::error_code type_ec;
-      if (it->is_regular_file(type_ec) && it->path().filename() != kMarkerName) {
-        previous_files.push_back(it->path());
-        total += it->file_size(type_ec);
+    if (source.kind == SourceKind::Extracted) {
+      total = ExtractedFiles(previous_assets, &previous_files);
+    } else {
+      for (fs::recursive_directory_iterator it(previous_assets, fs::directory_options::skip_permission_denied, ec), end;
+           !ec && it != end; it.increment(ec)) {
+        std::error_code type_ec;
+        if (it->is_regular_file(type_ec) && it->path().filename() != kMarkerName) {
+          previous_files.push_back(it->path());
+          total += it->file_size(type_ec);
+        }
       }
     }
     total_files = static_cast<int>(previous_files.size());

@@ -36,7 +36,8 @@ keybind_lstick_press = "Control"
 keybind_back = "Tab"
 keybind_start = "Escape"
 # Bug reports: true writes a detailed log (frame timing, network statistics)
-# to resources\runtime\logs. Set it back to false afterwards.
+# to resources\runtime\logs (resources/runtime/logs on Linux). Set it back to
+# false afterwards.
 diagnostics = false
 # Online play: Xbox LIVE Private Match over your network or Radmin VPN.
 net_private_match = false

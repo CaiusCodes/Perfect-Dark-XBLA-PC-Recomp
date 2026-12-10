@@ -12,6 +12,15 @@ Perfect Dark XBLA PC Recomp's own code is released under The Unlicense
 cover the components below, the game itself, or the code ReXGlue generates
 from the player's own copy of the game.
 
+The Linux download
+------------------
+The file names below are the Windows download's. The Linux download carries
+the same components built for Linux: resources/runtime/Perfect Dark (the
+game), librexruntime.so, librexgpu-xenos.so and libdxcompiler.so, with no
+launcher, D3D12 Memory Allocator or DXIL. Its first-time import is done by
+resources/runtime/extract_stfs.py, also derived from Velocity and under the
+GNU GPL version 3 (LICENSE-Extract-STFS.txt).
+
 Runtime and tools
 -----------------
 ReXGlue (recompilation runtime)      BSD 3-Clause, includes Xenia-derived code
@@ -52,7 +61,8 @@ Vulkan-Headers                       Apache 2.0 / MIT      LICENSE-Vulkan-Header
 Vulkan Memory Allocator              MIT       LICENSE-VulkanMemoryAllocator.txt
 volk                                 MIT       LICENSE-volk.txt
 AMD FidelityFX CAS and FSR 1         MIT       LICENSE-AMD-FidelityFX-CAS-FSR1.txt
-disruptorplus (Lewis Baker)          MIT (upstream: github.com/lewissbaker/disruptorplus)
+disruptorplus (Lewis Baker)          MIT       LICENSE-disruptorplus.txt
+CLI11 (command-line options)         BSD 3-Clause          LICENSE-CLI11.txt
 tiny-AES-c                           The Unlicense (public domain)
 FFmpeg (audio decoding)              LGPL 2.1 or later     LICENSE-FFmpeg-LGPL-2.1.txt
 libmspack                            LGPL 2.1              LICENSE-libmspack-LGPL-2.1.txt

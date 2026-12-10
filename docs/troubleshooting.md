@@ -17,7 +17,7 @@ Settings mentioned here are lines in `resources\userdata\perfect_dark.toml`. Clo
 
 ## Linux
 
-- **Python 3** is needed for the first import and for updates. SteamOS and most desktop distributions have it.
+- **Python 3** is needed for the first import and for updates, and **curl** for updates and Download Texture Packs. SteamOS and most desktop distributions have both.
 - **To import again** (a new copy of the package, or a broken import): `./"Perfect Dark.sh" --setup`, optionally followed by the package's path.
 - **Wayland or X11:** on a Wayland desktop (KDE Plasma, GNOME, the Steam Deck's desktop mode) the game draws through Wayland; elsewhere, and in Steam's Game Mode, through X11. To choose, start it with `--video_driver=x11` (or `wayland`) after `./"Perfect Dark.sh"`; in Steam, put it in the game's launch options.
 - **Graphics:** the game always draws with Vulkan on Linux. If the Linux build gives you trouble, the Windows release also runs under Proton, where it picks Vulkan by itself.

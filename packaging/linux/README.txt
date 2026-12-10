@@ -27,7 +27,8 @@ data from it into this folder. After that the package is not needed any more.
 Requirements:
   64-bit Linux with glibc 2.38 or newer (SteamOS 3.6+, current Arch / CachyOS,
   Fedora 39+, Ubuntu 24.04+), a Vulkan graphics driver (Mesa; NVIDIA is not
-  tested), and Python 3 for the first-time import and for updates.
+  tested), Python 3 for the first-time import and for updates, and curl for
+  updates and Download Texture Packs (SteamOS and most desktops have both).
 
 FIRST-TIME SETUP
 ----------------
@@ -86,7 +87,7 @@ CONTROLS AND SETTINGS
 ---------------------
 
 The same as on Windows: a controller works as on the Xbox; keyboard and mouse
-are on by default (Settings > PC Controls changes the keys). Graphics,
+are on by default (Settings > Keyboard & Mouse changes the keys). Graphics,
 controls and the game's own options are in Help & Options > Settings. On
 Linux the game always draws with Vulkan (Settings > Graphics > Graphics API is
 Windows only).

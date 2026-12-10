@@ -1,3 +1,7 @@
 # patches/rexglue.patch must stay byte-for-byte as generated (LF line endings),
 # or git apply cannot match ReXGlue's LF sources: never convert line endings.
 *.patch -text
+# The Linux scripts run with LF line endings whatever the checkout settings (a CRLF
+# "#!" line breaks them if a tarball is built from a Windows checkout).
+*.sh text eol=lf
+*.py text eol=lf
