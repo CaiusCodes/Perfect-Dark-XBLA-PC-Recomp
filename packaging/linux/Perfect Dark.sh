@@ -143,6 +143,11 @@ resolve_source() {
   local path="$1" d f n=0
   local -a extracted=() kept=() packages=()
   SRC_KIND="" SRC="" WHY=""
+  # A file picker shows files: default.xex chosen inside an extracted folder stands for that folder.
+  if [ -f "$path" ] && [ "$(basename -- "$path" | tr '[:upper:]' '[:lower:]')" = default.xex ] &&
+     is_extracted "$(dirname -- "$path")"; then
+    path="$(dirname -- "$path")"
+  fi
   if [ -f "$path" ]; then
     WHY="$(package_problem "$path")"
     if [ -z "$WHY" ]; then SRC_KIND=package; SRC="$path"; return 0; fi
@@ -212,10 +217,25 @@ extract_with_progress() {  # $1 package, $2 staging
   return "${PIPESTATUS[0]}"
 }
 
-# Copies an extracted folder (every file but an import marker), with progress lines.
+# The package's own files in an extracted folder, NUL-separated: the .xex, .xml, .png and .bin
+# files and the AvatarAwards file (a small package of its own) at the top, and everything in
+# DataFiles/ (and AvatarAwards/, should another extractor make it a folder), as the Windows
+# launcher's ExtractedFiles; never the import marker or a symbolic link. A folder the package was
+# unpacked into among other things (Downloads, the desktop) gives only the game's files.
+extracted_files() {  # $1 extracted folder
+  find "$1" -mindepth 1 -maxdepth 1 -type f \( -iname '*.xex' -o -iname '*.xml' -o -iname '*.png' -o -iname '*.bin' \
+    -o -iname AvatarAwards \) ! -name "$MARKER" -print0
+  find "$1" -mindepth 1 -maxdepth 1 -type d \( -iname DataFiles -o -iname AvatarAwards \) -print0 |
+    while IFS= read -r -d '' d; do find "$d" -type f ! -name "$MARKER" -print0; done
+}
+extracted_bytes() {  # $1 extracted folder: the size of what extracted_files lists
+  extracted_files "$1" | xargs -0 -r stat -c %s -- 2>/dev/null | awk '{ s += $1 } END { print s + 0 }'
+}
+
+# Copies an extracted folder (the package's own files, extracted_files), with progress lines.
 copy_with_progress() {  # $1 extracted folder, $2 staging
   local src="$1" dst="$2" total done=0 last=5 f rel size pct
-  total="$(du -sb -- "$src" 2>/dev/null | cut -f1)"
+  total="$(extracted_bytes "$src")"
   case "$total" in ''|*[!0-9]*|0) total=1 ;; esac
   while IFS= read -r -d '' f; do
     rel="${f#"$src"/}"
@@ -226,7 +246,7 @@ copy_with_progress() {  # $1 extracted folder, $2 staging
     done=$((done + size))
     pct=$((5 + 85 * done / total)); [ "$pct" -gt 90 ] && pct=90
     if [ "$pct" != "$last" ]; then last=$pct; progress "$(fraction "$pct")" "Importing your game data"; fi
-  done < <(find "$src" -type f -print0)
+  done < <(extracted_files "$src")
 }
 
 # Checks the copy in the staging folder (the game's files, the same default.xex) and puts it
@@ -297,7 +317,7 @@ import_extracted() {
     return 1
   fi
   xex="$(sha256sum -- "$src/default.xex" | cut -d' ' -f1)"
-  enough_space "$(du -sb -- "$src" 2>/dev/null | cut -f1 || echo 0)" || return 1
+  enough_space "$(extracted_bytes "$src")" || return 1
   rm -rf "$staging"; mkdir -p "$staging"
   note "copying the game data from $src ..."
   progress 0.05 "Importing your game data"

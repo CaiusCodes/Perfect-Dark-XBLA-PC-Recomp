@@ -639,9 +639,12 @@ uint64_t ExtractedFiles(const fs::path& folder, std::vector<fs::path>* files) {
            !sub_ec && sub != sub_end; sub.increment(sub_ec))
         add(*sub);
     } else {
+      // (AvatarAwards is a file in the package itself, a small package of its own; a folder of
+      // that name, above, is how another extractor might give it.)
       const std::wstring ext = it->path().extension().wstring();
       if (_wcsicmp(ext.c_str(), L".xex") == 0 || _wcsicmp(ext.c_str(), L".xml") == 0 ||
-          _wcsicmp(ext.c_str(), L".png") == 0 || _wcsicmp(ext.c_str(), L".bin") == 0)
+          _wcsicmp(ext.c_str(), L".png") == 0 || _wcsicmp(ext.c_str(), L".bin") == 0 ||
+          _wcsicmp(name.c_str(), L"AvatarAwards") == 0)
         add(*it);
     }
   }
