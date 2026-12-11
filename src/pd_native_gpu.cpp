@@ -1442,7 +1442,7 @@ std::string sdk_adapter_name() {
 
 // The output pass on the presenter's device: converts a shared B8G8R8A8 frame
 // into its R10G10B10A2 guest output, applying the gamma ramp and then Vivid
-// Colours / Black Level (as the Xenos path's apply_gamma_color does). GoldenEye's
+// Colours / Black Level / Gamma (as the Xenos path's apply_gamma_color does). GoldenEye's
 // version also drew its menu backdrop here; the bindings are kept as they were
 // (t1 unused). On Vulkan (pd_native_vk_out.cpp) the same pass runs with push
 // constants and bindings 0-4.
@@ -1463,6 +1463,7 @@ struct PushConsts {
 #define black_level pc.black_level
 #define contrast pc.contrast
 #define saturation pc.saturation
+#define gamma_ pc.gamma_
 [[vk::binding(0)]] Texture2D<float4> src;
 [[vk::binding(1)]] Texture2D<float4> image;
 [[vk::binding(2)]] Texture2D<float4> ramp;
@@ -1497,6 +1498,9 @@ RWTexture2D<float4> dst : register(u0);
     float luma = dot(c, float3(0.299, 0.587, 0.114));
     c = luma + (c - luma) * saturation;
     c = saturate((c - 0.25) * contrast + 0.25);  // pivot on a dark grey: the game is dark
+    [branch] if (gamma_ != 1.0) {
+      c = pow(c, 1.0 / gamma_);  // Gamma, last: black and white stay put
+    }
   }
   dst[id.xy] = float4(c, 1.0);
 }
@@ -1651,8 +1655,8 @@ float cvar_float(const char* name, float def) {
 }
 
 // The output pass's settings for this frame: the size, and Vivid Colours /
-// Black Level read live from the SDK's cvars with its clamps (GetColorAdjust);
-// the ramp's bit is set by the caller.
+// Black Level / Gamma read live from the SDK's cvars with its clamps
+// (GetColorAdjust); the ramp's bit is set by the caller.
 void output_constants(OutputConstants& c) {
   c = {};
   c.size[0] = g_scene_w;
@@ -1660,7 +1664,8 @@ void output_constants(OutputConstants& c) {
   c.saturation = std::clamp(cvar_float("color_saturation", 1.0f), 0.0f, 3.0f);
   c.contrast = std::clamp(cvar_float("color_contrast", 1.0f), 0.5f, 2.0f);
   c.black_level = std::clamp(cvar_float("color_black_level", 0.0f), 0.0f, 0.25f);
-  if (c.saturation != 1.0f || c.contrast != 1.0f || c.black_level != 0.0f) c.mode |= 16;
+  c.gamma = std::clamp(cvar_float("color_gamma", 1.0f), 0.5f, 2.5f);
+  if (c.saturation != 1.0f || c.contrast != 1.0f || c.black_level != 0.0f || c.gamma != 1.0f) c.mode |= 16;
 }
 
 // The 360's D3D adjusts every gamma ramp for the display it is told about

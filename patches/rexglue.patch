@@ -244,7 +244,7 @@ index 6998a45..2d41de5 100644
    // packets. Preserve these values so dependent packet logic can still observe
    // them instead of dropping the write entirely.
 diff --git a/include/rex/graphics/d3d12/command_processor.h b/include/rex/graphics/d3d12/command_processor.h
-index d977ebe..933d666 100644
+index d977ebe..30478dd 100644
 --- a/include/rex/graphics/d3d12/command_processor.h
 +++ b/include/rex/graphics/d3d12/command_processor.h
 @@ -14,6 +14,7 @@
@@ -324,7 +324,7 @@ index d977ebe..933d666 100644
    uint64_t NormalizeOcclusionSamples(uint64_t samples) const;
    void WriteGuestOcclusionResult(xenos::xe_gpu_depth_sample_counts* sample_counts,
                                   uint64_t samples);
-@@ -575,6 +636,10 @@ class D3D12CommandProcessor : public CommandProcessor {
+@@ -575,6 +636,11 @@ class D3D12CommandProcessor : public CommandProcessor {
  
    struct ApplyGammaConstants {
      uint32_t size[2];
@@ -332,10 +332,11 @@ index d977ebe..933d666 100644
 +    float saturation;
 +    float contrast;
 +    float black;
++    float gamma;
    };
    enum class ApplyGammaRootParameter : UINT {
      kConstants,
-@@ -589,6 +654,11 @@ class D3D12CommandProcessor : public CommandProcessor {
+@@ -589,6 +655,11 @@ class D3D12CommandProcessor : public CommandProcessor {
    Microsoft::WRL::ComPtr<ID3D12PipelineState> apply_gamma_table_fxaa_luma_pipeline_;
    Microsoft::WRL::ComPtr<ID3D12PipelineState> apply_gamma_pwl_pipeline_;
    Microsoft::WRL::ComPtr<ID3D12PipelineState> apply_gamma_pwl_fxaa_luma_pipeline_;
@@ -347,7 +348,7 @@ index d977ebe..933d666 100644
  
    struct FxaaConstants {
      uint32_t size[2];
-@@ -656,6 +726,28 @@ class D3D12CommandProcessor : public CommandProcessor {
+@@ -656,6 +727,28 @@ class D3D12CommandProcessor : public CommandProcessor {
    std::unordered_map<uint64_t, ReadbackBuffer> readback_buffers_;
    std::unordered_map<uint64_t, ReadbackBuffer> memexport_readback_buffers_;
  
@@ -377,10 +378,10 @@ index d977ebe..933d666 100644
    Microsoft::WRL::ComPtr<ID3D12QueryHeap> occlusion_query_heap_;
    Microsoft::WRL::ComPtr<ID3D12Resource> occlusion_query_readback_;
 diff --git a/include/rex/graphics/flags.h b/include/rex/graphics/flags.h
-index c72380a..419ec9a 100644
+index c72380a..2d2a1c2 100644
 --- a/include/rex/graphics/flags.h
 +++ b/include/rex/graphics/flags.h
-@@ -15,10 +15,31 @@
+@@ -15,10 +15,35 @@
  
  // GPU Core
  REXCVAR_DECLARE(bool, vsync);
@@ -397,13 +398,17 @@ index c72380a..419ec9a 100644
 +REXCVAR_DECLARE(double, color_saturation);
 +REXCVAR_DECLARE(double, color_contrast);
 +REXCVAR_DECLARE(double, color_black_level);
++REXCVAR_DECLARE(double, color_gamma);
 +
 +namespace rex::graphics {
 +struct ColorAdjust {
 +  float saturation = 1.0f;
 +  float contrast = 1.0f;
 +  float black = 0.0f;
-+  bool active() const { return saturation != 1.0f || contrast != 1.0f || black != 0.0f; }
++  float gamma = 1.0f;  // output = input ^ (1 / gamma): above 1 brightens
++  bool active() const {
++    return saturation != 1.0f || contrast != 1.0f || black != 0.0f || gamma != 1.0f;
++  }
 +};
 +// The current settings, clamped to sane ranges.
 +ColorAdjust GetColorAdjust();
@@ -505,10 +510,10 @@ index b05df6a..53fece4 100644
    std::vector<std::pair<uint32_t, uint32_t>> trace_download_ranges_;
    uint32_t trace_download_page_count_ = 0;
 diff --git a/include/rex/graphics/vulkan/command_processor.h b/include/rex/graphics/vulkan/command_processor.h
-index 4b76791..d8512c9 100644
+index 4b76791..c2eddf4 100644
 --- a/include/rex/graphics/vulkan/command_processor.h
 +++ b/include/rex/graphics/vulkan/command_processor.h
-@@ -381,6 +381,10 @@ class VulkanCommandProcessor : public CommandProcessor {
+@@ -381,6 +381,11 @@ class VulkanCommandProcessor : public CommandProcessor {
    };
    struct SwapApplyGammaConstants {
      uint32_t size[2];
@@ -516,10 +521,11 @@ index 4b76791..d8512c9 100644
 +    float saturation;
 +    float contrast;
 +    float black;
++    float gamma;
    };
    enum SwapFxaaDescriptorSet : uint32_t {
      kSwapFxaaDescriptorSetSource,
-@@ -446,6 +450,12 @@ class VulkanCommandProcessor : public CommandProcessor {
+@@ -446,6 +451,12 @@ class VulkanCommandProcessor : public CommandProcessor {
    void DisableHostOcclusionQueries();
    uint64_t NormalizeOcclusionSamples(uint64_t samples) const;
    void WriteGuestOcclusionResult(uint32_t sample_count_address, uint64_t samples);
@@ -532,7 +538,7 @@ index 4b76791..d8512c9 100644
    void InvalidateAllVertexBufferResidency();
    void InvalidateVertexBufferResidency(uint32_t vfetch_index);
    void InvalidateVertexBufferResidencyRange(uint32_t first_vfetch, uint32_t last_vfetch);
-@@ -690,6 +700,9 @@ class VulkanCommandProcessor : public CommandProcessor {
+@@ -690,6 +701,9 @@ class VulkanCommandProcessor : public CommandProcessor {
    VkPipeline swap_apply_gamma_compute_pwl_fxaa_luma_pipeline_ = VK_NULL_HANDLE;
    VkPipeline swap_apply_gamma_compute_256_entry_table_fxaa_luma_rb_swap_pipeline_ = VK_NULL_HANDLE;
    VkPipeline swap_apply_gamma_compute_pwl_fxaa_luma_rb_swap_pipeline_ = VK_NULL_HANDLE;
@@ -542,7 +548,7 @@ index 4b76791..d8512c9 100644
    VkPipeline swap_fxaa_pipeline_ = VK_NULL_HANDLE;
    VkPipeline swap_fxaa_extreme_pipeline_ = VK_NULL_HANDLE;
    VkPipelineLayout resolve_downscale_pipeline_layout_ = VK_NULL_HANDLE;
-@@ -747,6 +760,18 @@ class VulkanCommandProcessor : public CommandProcessor {
+@@ -747,6 +761,18 @@ class VulkanCommandProcessor : public CommandProcessor {
      uint32_t host_index = UINT32_MAX;
      bool valid = false;
    } active_occlusion_query_;
@@ -2627,7 +2633,7 @@ index a1b4dad..682b23d 100644
          *out_action = FileAction::kOverwritten;
          break;
 diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
-index 60efcd3..6654ee9 100644
+index 60efcd3..1fe792d 100644
 --- a/src/graphics/command_processor.cpp
 +++ b/src/graphics/command_processor.cpp
 @@ -10,6 +10,7 @@
@@ -2646,7 +2652,7 @@ index 60efcd3..6654ee9 100644
  #include <rex/perf/counter.h>
  #include <rex/chrono/clock.h>
  #include <rex/graphics/command_processor.h>
-@@ -37,6 +39,26 @@
+@@ -37,6 +39,31 @@
  
  REXCVAR_DEFINE_BOOL(vsync, true, "GPU", "Enable vertical sync");
  
@@ -2659,6 +2665,10 @@ index 60efcd3..6654ee9 100644
 +REXCVAR_DEFINE_DOUBLE(color_black_level, 0.0, "GPU",
 +                      "Taken off the finished frame's blacks, so black is black (0 = unchanged)")
 +    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++REXCVAR_DEFINE_DOUBLE(color_gamma, 1.0, "GPU",
++                      "Gamma of the finished frame, last: above 1 brightens the shadows and "
++                      "mid-tones, below 1 darkens them (1 = unchanged)")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 +
 +namespace rex::graphics {
 +ColorAdjust GetColorAdjust() {
@@ -2666,6 +2676,7 @@ index 60efcd3..6654ee9 100644
 +  a.saturation = float(std::clamp(REXCVAR_GET(color_saturation), 0.0, 3.0));
 +  a.contrast = float(std::clamp(REXCVAR_GET(color_contrast), 0.5, 2.0));
 +  a.black = float(std::clamp(REXCVAR_GET(color_black_level), 0.0, 0.25));
++  a.gamma = float(std::clamp(REXCVAR_GET(color_gamma), 0.5, 2.5));
 +  return a;
 +}
 +}  // namespace rex::graphics
@@ -2673,7 +2684,7 @@ index 60efcd3..6654ee9 100644
  REXCVAR_DEFINE_BOOL(clear_memory_page_state, true, "GPU",
                      "Refresh page-valid state from GPU-written memory at frame end. "
                      "Disable for minor CPU overhead reduction, but may break memory coherency.")
-@@ -44,6 +66,25 @@ REXCVAR_DEFINE_BOOL(clear_memory_page_state, true, "GPU",
+@@ -44,6 +71,25 @@ REXCVAR_DEFINE_BOOL(clear_memory_page_state, true, "GPU",
  
  REXCVAR_DEFINE_BOOL(occlusion_query_enable, true, "GPU", "Enable host occlusion query handling")
      .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -2699,7 +2710,7 @@ index 60efcd3..6654ee9 100644
  
  REXCVAR_DEFINE_STRING(readback_resolve, "none", "GPU",
                        "Controls CPU readback of render-to-texture resolve results.\n"
-@@ -239,6 +280,11 @@ void CommandProcessor::CallInThread(std::function<void()> fn) {
+@@ -239,6 +285,11 @@ void CommandProcessor::CallInThread(std::function<void()> fn) {
    }
  }
  
@@ -2711,7 +2722,7 @@ index 60efcd3..6654ee9 100644
  void CommandProcessor::ClearCaches() {}
  
  void CommandProcessor::InvalidateGpuMemory() {}
-@@ -290,6 +336,10 @@ void CommandProcessor::WorkerThreadMain() {
+@@ -290,6 +341,10 @@ void CommandProcessor::WorkerThreadMain() {
        // We've run out of commands to execute.
        // We spin here waiting for new ones, as the overhead of waiting on our
        // event is too high.
@@ -2722,7 +2733,7 @@ index 60efcd3..6654ee9 100644
        PrepareForWait();
        uint32_t loop_count = 0;
        do {
-@@ -306,6 +356,12 @@ void CommandProcessor::WorkerThreadMain() {
+@@ -306,6 +361,12 @@ void CommandProcessor::WorkerThreadMain() {
        } while (worker_running_ && pending_fns_.empty() &&
                 (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index));
        ReturnFromWait();
@@ -2735,7 +2746,7 @@ index 60efcd3..6654ee9 100644
        if (!worker_running_ || !pending_fns_.empty()) {
          continue;
        }
-@@ -1097,6 +1153,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
+@@ -1097,6 +1158,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
    reader->AdvanceRead((count - 4) * sizeof(uint32_t));
  
    IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
@@ -2743,7 +2754,7 @@ index 60efcd3..6654ee9 100644
  
    ++counter_;
    return true;
-@@ -1127,6 +1184,28 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+@@ -1127,6 +1189,28 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
  
    bool is_memory = (wait_info & 0x10) != 0;
  
@@ -2772,7 +2783,7 @@ index 60efcd3..6654ee9 100644
    bool matched = false;
    do {
      uint32_t value = 0;
-@@ -1169,14 +1248,35 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+@@ -1169,14 +1253,35 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
          break;
      }
      if (!matched) {
@@ -2811,7 +2822,7 @@ index 60efcd3..6654ee9 100644
          rex::thread::SyncMemory();
          ReturnFromWait();
 diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
-index efed1b7..3d20fa9 100644
+index efed1b7..d60a651 100644
 --- a/src/graphics/d3d12/command_processor.cpp
 +++ b/src/graphics/d3d12/command_processor.cpp
 @@ -10,10 +10,15 @@
@@ -3299,7 +3310,7 @@ index efed1b7..3d20fa9 100644
    SCOPE_profile_cpu_f("gpu");
    vertex_buffers_in_sync_[0] = 0;
    vertex_buffers_in_sync_[1] = 0;
-@@ -2166,9 +2490,13 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
+@@ -2166,9 +2490,14 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
          gamma_ramp_buffer_state_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
  
          deferred_command_list_.D3DSetComputeRootSignature(apply_gamma_root_signature_.Get());
@@ -3310,10 +3321,11 @@ index efed1b7..3d20fa9 100644
 +        apply_gamma_constants.saturation = color.saturation;
 +        apply_gamma_constants.contrast = color.contrast;
 +        apply_gamma_constants.black = color.black;
++        apply_gamma_constants.gamma = color.gamma;
          deferred_command_list_.D3DSetComputeRoot32BitConstants(
              UINT(ApplyGammaRootParameter::kConstants),
              sizeof(apply_gamma_constants) / sizeof(uint32_t), &apply_gamma_constants, 0);
-@@ -2186,6 +2514,14 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
+@@ -2186,6 +2515,14 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
            apply_gamma_pipeline = use_fxaa ? apply_gamma_table_fxaa_luma_pipeline_.Get()
                                            : apply_gamma_table_pipeline_.Get();
          }
@@ -3328,7 +3340,7 @@ index efed1b7..3d20fa9 100644
          SetExternalPipeline(apply_gamma_pipeline);
          SubmitBarriers();
          uint32_t group_count_x = (guest_output_width + 15) / 16;
-@@ -2292,6 +2628,125 @@ Shader* D3D12CommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32_
+@@ -2292,6 +2629,125 @@ Shader* D3D12CommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32_
    return pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
  }
  
@@ -3454,7 +3466,7 @@ index efed1b7..3d20fa9 100644
  bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint32_t index_count,
                                        IndexBufferInfo* index_buffer_info,
                                        bool major_mode_explicit) {
-@@ -2299,6 +2754,9 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+@@ -2299,6 +2755,9 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
    SCOPE_profile_cpu_f("gpu");
  #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
  
@@ -3464,7 +3476,7 @@ index efed1b7..3d20fa9 100644
    ID3D12Device* device = GetD3D12Provider().GetDevice();
    const RegisterFile& regs = *register_file_;
  
-@@ -2351,6 +2809,10 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+@@ -2351,6 +2810,10 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
    bool memexport_used_pixel = pixel_shader && (pixel_shader->memexport_eM_written() != 0);
    bool memexport_used = memexport_used_vertex || memexport_used_pixel;
  
@@ -3475,7 +3487,7 @@ index efed1b7..3d20fa9 100644
    if (!BeginSubmission(true)) {
      return false;
    }
-@@ -3158,9 +3620,11 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
+@@ -3158,9 +3621,11 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
      if (queue_operations_done_since_submission_signal_) {
        UINT64 fence_value = ++queue_operations_since_submission_fence_last_;
        ID3D12CommandQueue* direct_queue = GetD3D12Provider().GetDirectQueue();
@@ -3490,7 +3502,7 @@ index efed1b7..3d20fa9 100644
          PROFILE_CMD_BUFFER_STALL();
          WaitForSingleObject(fence_completion_event_, INFINITE);
          queue_operations_done_since_submission_signal_ = false;
-@@ -3181,7 +3645,11 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
+@@ -3181,7 +3646,11 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
      if (SUCCEEDED(
              submission_fence_->SetEventOnCompletion(await_submission, fence_completion_event_))) {
        PROFILE_CMD_BUFFER_STALL();
@@ -3502,7 +3514,7 @@ index efed1b7..3d20fa9 100644
        submission_completed_ = submission_fence_->GetCompletedValue();
      }
    }
-@@ -3341,6 +3809,7 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
+@@ -3341,6 +3810,7 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
  
    if (!submission_open_) {
      submission_open_ = true;
@@ -3510,7 +3522,7 @@ index efed1b7..3d20fa9 100644
  
      // Start a new deferred command list - will submit it to the real one in the
      // end of the submission (when async pipeline creation requests are
-@@ -3418,11 +3887,176 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
+@@ -3418,11 +3888,176 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
      primitive_processor_->BeginFrame();
  
      texture_cache_->BeginFrame();
@@ -3687,7 +3699,7 @@ index efed1b7..3d20fa9 100644
  bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
    const ui::d3d12::D3D12Provider& provider = GetD3D12Provider();
  
-@@ -3444,6 +4078,7 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
+@@ -3444,6 +4079,7 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
    }
  
    bool is_closing_frame = is_swap && frame_open_;
@@ -3695,7 +3707,7 @@ index efed1b7..3d20fa9 100644
  
    if (is_closing_frame) {
      texture_cache_->EndFrame();
-@@ -3455,13 +4090,21 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
+@@ -3455,13 +4091,21 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
      assert_false(scratch_buffer_used_);
  
      if (active_occlusion_query_.valid && occlusion_query_heap_) {
@@ -3717,7 +3729,7 @@ index efed1b7..3d20fa9 100644
      // Submit barriers now because resources with the queued barriers may be
      // destroyed between frames.
      SubmitBarriers();
-@@ -3504,6 +4147,9 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
+@@ -3504,6 +4148,9 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
    }
  
    if (is_closing_frame) {
@@ -3727,7 +3739,7 @@ index efed1b7..3d20fa9 100644
      if (REXCVAR_GET(clear_memory_page_state) && shared_memory_) {
        shared_memory_->SetSystemPageBlocksValidWithGpuDataWritten();
      }
-@@ -4865,6 +5511,13 @@ ID3D12Resource* D3D12CommandProcessor::RequestReadbackBuffer(uint32_t size) {
+@@ -4865,6 +5512,13 @@ ID3D12Resource* D3D12CommandProcessor::RequestReadbackBuffer(uint32_t size) {
  bool D3D12CommandProcessor::InitializeOcclusionQueryResources() {
    active_occlusion_query_ = {};
    occlusion_query_cursor_ = 0;
@@ -3741,7 +3753,7 @@ index efed1b7..3d20fa9 100644
    occlusion_query_resources_available_ = false;
    occlusion_query_heap_.Reset();
    occlusion_query_readback_.Reset();
-@@ -4916,7 +5569,7 @@ bool D3D12CommandProcessor::InitializeOcclusionQueryResources() {
+@@ -4916,7 +5570,7 @@ bool D3D12CommandProcessor::InitializeOcclusionQueryResources() {
  }
  
  void D3D12CommandProcessor::ShutdownOcclusionQueryResources() {
@@ -3750,7 +3762,7 @@ index efed1b7..3d20fa9 100644
  
    if (occlusion_query_readback_ && occlusion_query_readback_mapping_) {
      occlusion_query_readback_->Unmap(0, nullptr);
-@@ -4934,7 +5587,66 @@ bool D3D12CommandProcessor::AcquireOcclusionQueryIndex(uint32_t& host_index_out)
+@@ -4934,7 +5588,66 @@ bool D3D12CommandProcessor::AcquireOcclusionQueryIndex(uint32_t& host_index_out)
    return true;
  }
  
@@ -3818,7 +3830,7 @@ index efed1b7..3d20fa9 100644
    if (active_occlusion_query_.valid && occlusion_query_heap_) {
      uint32_t host_index = active_occlusion_query_.host_index;
      // Clear before EndSubmission to prevent the EndSubmission safety net from issuing a second
-@@ -4949,6 +5661,13 @@ void D3D12CommandProcessor::DisableHostOcclusionQueries() {
+@@ -4949,6 +5662,13 @@ void D3D12CommandProcessor::DisableHostOcclusionQueries() {
      active_occlusion_query_ = {};
    }
    occlusion_query_cursor_ = 0;
@@ -3832,7 +3844,7 @@ index efed1b7..3d20fa9 100644
    occlusion_query_resources_available_ = false;
  }
  
-@@ -4959,7 +5678,7 @@ bool D3D12CommandProcessor::BeginGuestOcclusionQuery(uint32_t sample_count_addre
+@@ -4959,7 +5679,7 @@ bool D3D12CommandProcessor::BeginGuestOcclusionQuery(uint32_t sample_count_addre
    if (active_occlusion_query_.valid) {
      REXGPU_WARN(
          "D3D12CommandProcessor: Occlusion query begin issued while another query is active");
@@ -3841,7 +3853,7 @@ index efed1b7..3d20fa9 100644
      return false;
    }
  
-@@ -5036,7 +5755,11 @@ void D3D12CommandProcessor::WriteGuestOcclusionResult(
+@@ -5036,7 +5756,11 @@ void D3D12CommandProcessor::WriteGuestOcclusionResult(
    if (!sample_counts) {
      return;
    }
@@ -4116,11 +4128,11 @@ index 3877b1a..69f4fdc 100644
    if (!REXCVAR_GET(store_shaders)) {
 diff --git a/src/graphics/shaders/apply_gamma_color.cs.hlsl b/src/graphics/shaders/apply_gamma_color.cs.hlsl
 new file mode 100644
-index 0000000..7b4094e
+index 0000000..2d72b52
 --- /dev/null
 +++ b/src/graphics/shaders/apply_gamma_color.cs.hlsl
-@@ -0,0 +1,69 @@
-+// Gamma ramp application with colour adjustment (Vivid Colours / Black Level),
+@@ -0,0 +1,73 @@
++// Gamma ramp application with colour adjustment (Vivid Colours / Black Level / Gamma),
 +// the same as apply_gamma_{table,pwl}[_fxaa_luma]_cs plus the adjustment. Used
 +// only while an adjustment is on, so the stock shaders stay as they were.
 +//
@@ -4136,6 +4148,7 @@ index 0000000..7b4094e
 +  float xe_color_saturation;  // 1 = unchanged
 +  float xe_color_contrast;    // 1 = unchanged, around a dark grey (0.25)
 +  float xe_color_black;       // taken off the blacks, 0 = unchanged
++  float xe_color_gamma;       // output = input ^ (1 / gamma), last; 1 = unchanged
 +};
 +
 +#if XE_APPLY_GAMMA_PWL
@@ -4164,8 +4177,11 @@ index 0000000..7b4094e
 +  rgb = saturate((rgb - xe_color_black) / (1.0 - xe_color_black));
 +  float luma = dot(rgb, kLumaWeights);
 +  rgb = luma + (rgb - luma) * xe_color_saturation;
-+  rgb = (rgb - 0.25) * xe_color_contrast + 0.25;  // pivot on a dark grey: the game is dark
-+  return saturate(rgb);
++  rgb = saturate((rgb - 0.25) * xe_color_contrast + 0.25);  // pivot on a dark grey: the game is dark
++  [branch] if (xe_color_gamma != 1.0) {
++    rgb = pow(rgb, 1.0 / xe_color_gamma);  // black and white stay put
++  }
++  return rgb;
 +}
 +
 +[numthreads(16, 8, 1)]
@@ -4191,10 +4207,10 @@ index 0000000..7b4094e
 +}
 diff --git a/src/graphics/shaders/bytecode/d3d12_5_1/apply_gamma_pwl_color_cs.h b/src/graphics/shaders/bytecode/d3d12_5_1/apply_gamma_pwl_color_cs.h
 new file mode 100644
-index 0000000..285beca
+index 0000000..18573c2
 --- /dev/null
 +++ b/src/graphics/shaders/bytecode/d3d12_5_1/apply_gamma_pwl_color_cs.h
-@@ -0,0 +1,509 @@
+@@ -0,0 +1,554 @@
 +#if 0
 +//
 +// Generated by Microsoft (R) HLSL Shader Compiler 10.1
@@ -4209,6 +4225,7 @@ index 0000000..285beca
 +//   float xe_color_saturation;         // Offset:    8 Size:     4
 +//   float xe_color_contrast;           // Offset:   12 Size:     4
 +//   float xe_color_black;              // Offset:   16 Size:     4
++//   float xe_color_gamma;              // Offset:   20 Size:     4
 +//
 +// }
 +//
@@ -4286,29 +4303,36 @@ index 0000000..285beca
 +mad r0.xyz, r0.xyzx, CB0[0][0].zzzz, r0.wwww
 +add r0.xyz, r0.xyzx, l(-0.250000, -0.250000, -0.250000, 0.000000)
 +mad_sat r0.xyz, r0.xyzx, CB0[0][0].wwww, l(0.250000, 0.250000, 0.250000, 0.000000)
++ne r1.x, CB0[0][1].y, l(1.000000)
++if_nz r1.x
++  div r1.x, l(1.000000, 1.000000, 1.000000, 1.000000), CB0[0][1].y
++  log r1.yzw, r0.xxyz
++  mul r1.xyz, r1.yzwy, r1.xxxx
++  exp r0.xyz, r1.xyzx
++endif 
 +mov r0.w, l(1.000000)
 +store_uav_typed U0[0].xyzw, vThreadID.xyyy, r0.xyzw
 +ret 
-+// Approximately 45 instruction slots used
++// Approximately 52 instruction slots used
 +#endif
 +
 +const BYTE apply_gamma_pwl_color_cs[] =
 +{
-+     68,  88,  66,  67, 178, 149, 
-+    143,  85,  36, 223, 129,  88, 
-+    170,   9, 241, 155, 186, 124, 
-+    203,  76,   1,   0,   0,   0, 
-+    148,   9,   0,   0,   5,   0, 
++     68,  88,  66,  67,  41,  93, 
++    191, 204,  73, 169, 212,  14, 
++     25,  75, 230, 119, 209, 225, 
++    140, 137,   1,   0,   0,   0, 
++    112,  10,   0,   0,   5,   0, 
 +      0,   0,  52,   0,   0,   0, 
-+    236,   2,   0,   0, 252,   2, 
-+      0,   0,  12,   3,   0,   0, 
-+    248,   8,   0,   0,  82,  68, 
-+     69,  70, 176,   2,   0,   0, 
++     32,   3,   0,   0,  48,   3, 
++      0,   0,  64,   3,   0,   0, 
++    212,   9,   0,   0,  82,  68, 
++     69,  70, 228,   2,   0,   0, 
 +      1,   0,   0,   0,  44,   1, 
 +      0,   0,   4,   0,   0,   0, 
 +     60,   0,   0,   0,   1,   5, 
 +     83,  67,   0, 133,   0,   0, 
-+    133,   2,   0,   0,  19,  19, 
++    188,   2,   0,   0,  19,  19, 
 +     68,  37,  60,   0,   0,   0, 
 +     24,   0,   0,   0,  40,   0, 
 +      0,   0,  40,   0,   0,   0, 
@@ -4354,1175 +4378,279 @@ index 0000000..285beca
 +    112, 117, 115, 104,  95,  99, 
 +    111, 110, 115, 116, 115,  95, 
 +    120, 101,   0, 171, 171, 171, 
-+     26,   1,   0,   0,   4,   0, 
++     26,   1,   0,   0,   5,   0, 
 +      0,   0,  68,   1,   0,   0, 
 +     32,   0,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
-+    228,   1,   0,   0,   0,   0, 
++     12,   2,   0,   0,   0,   0, 
 +      0,   0,   8,   0,   0,   0, 
-+      2,   0,   0,   0,   0,   2, 
++      2,   0,   0,   0,  40,   2, 
 +      0,   0,   0,   0,   0,   0, 
 +    255, 255, 255, 255,   0,   0, 
 +      0,   0, 255, 255, 255, 255, 
-+      0,   0,   0,   0,  36,   2, 
++      0,   0,   0,   0,  76,   2, 
 +      0,   0,   8,   0,   0,   0, 
 +      4,   0,   0,   0,   2,   0, 
-+      0,   0,  64,   2,   0,   0, 
++      0,   0, 104,   2,   0,   0, 
 +      0,   0,   0,   0, 255, 255, 
 +    255, 255,   0,   0,   0,   0, 
 +    255, 255, 255, 255,   0,   0, 
-+      0,   0, 100,   2,   0,   0, 
++      0,   0, 140,   2,   0,   0, 
 +     12,   0,   0,   0,   4,   0, 
 +      0,   0,   2,   0,   0,   0, 
-+     64,   2,   0,   0,   0,   0, 
++    104,   2,   0,   0,   0,   0, 
 +      0,   0, 255, 255, 255, 255, 
 +      0,   0,   0,   0, 255, 255, 
 +    255, 255,   0,   0,   0,   0, 
-+    118,   2,   0,   0,  16,   0, 
++    158,   2,   0,   0,  16,   0, 
 +      0,   0,   4,   0,   0,   0, 
-+      2,   0,   0,   0,  64,   2, 
++      2,   0,   0,   0, 104,   2, 
 +      0,   0,   0,   0,   0,   0, 
 +    255, 255, 255, 255,   0,   0, 
 +      0,   0, 255, 255, 255, 255, 
-+      0,   0,   0,   0, 120, 101, 
-+     95,  97, 112, 112, 108, 121, 
-+     95, 103,  97, 109, 109,  97, 
-+     95, 115, 105, 122, 101,   0, 
-+    117, 105, 110, 116,  50,   0, 
-+    171, 171,   1,   0,  19,   0, 
-+      1,   0,   2,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0, 248,   1, 
-+      0,   0, 120, 101,  95,  99, 
-+    111, 108, 111, 114,  95, 115, 
-+     97, 116, 117, 114,  97, 116, 
-+    105, 111, 110,   0, 102, 108, 
-+    111,  97, 116,   0, 171, 171, 
-+      0,   0,   3,   0,   1,   0, 
-+      1,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,  56,   2,   0,   0, 
-+    120, 101,  95,  99, 111, 108, 
-+    111, 114,  95,  99, 111, 110, 
-+    116, 114,  97, 115, 116,   0, 
-+    120, 101,  95,  99, 111, 108, 
-+    111, 114,  95,  98, 108,  97, 
-+     99, 107,   0,  77, 105,  99, 
-+    114, 111, 115, 111, 102, 116, 
-+     32,  40,  82,  41,  32,  72, 
-+     76,  83,  76,  32,  83, 104, 
-+     97, 100, 101, 114,  32,  67, 
-+    111, 109, 112, 105, 108, 101, 
-+    114,  32,  49,  48,  46,  49, 
-+      0, 171, 171, 171,  73,  83, 
-+     71,  78,   8,   0,   0,   0, 
-+      0,   0,   0,   0,   8,   0, 
-+      0,   0,  79,  83,  71,  78, 
-+      8,   0,   0,   0,   0,   0, 
-+      0,   0,   8,   0,   0,   0, 
-+     83,  72,  69,  88, 228,   5, 
-+      0,   0,  81,   0,   5,   0, 
-+    121,   1,   0,   0, 106,   8, 
-+      0,   1,  89,   0,   0,   7, 
-+     70, 142,  48,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   2,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+     88,   8,   0,   7,  70, 126, 
-+     48,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,  68,  68,   0,   0, 
-+      0,   0,   0,   0,  88,  24, 
-+      0,   7,  70, 126,  48,   0, 
-+      1,   0,   0,   0,   1,   0, 
-+      0,   0,   1,   0,   0,   0, 
-+     85,  85,   0,   0,   0,   0, 
-+      0,   0, 156,  24,   0,   7, 
-+     70, 238,  49,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,  17,  17, 
-+      0,   0,   0,   0,   0,   0, 
-+     95,   0,   0,   2,  50,   0, 
-+      2,   0, 104,   0,   0,   2, 
-+      3,   0,   0,   0, 155,   0, 
-+      0,   4,  16,   0,   0,   0, 
-+      8,   0,   0,   0,   1,   0, 
-+      0,   0,  80,   0,   0,   8, 
-+     50,   0,  16,   0,   0,   0, 
-+      0,   0,  70,   0,   2,   0, 
-+     70, 128,  48,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,  60,   0, 
-+      0,   7,  18,   0,  16,   0, 
-+      0,   0,   0,   0,  26,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     10,   0,  16,   0,   0,   0, 
-+      0,   0,  31,   0,   4,   3, 
-+     10,   0,  16,   0,   0,   0, 
-+      0,   0,  62,   0,   0,   1, 
-+     21,   0,   0,   1,  54,   0, 
-+      0,   4,  50,   0,  16,   0, 
-+      0,   0,   0,   0,  70,   0, 
-+      2,   0,  54,   0,   0,   8, 
-+    194,   0,  16,   0,   0,   0, 
-+      0,   0,   2,  64,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,  45,   0, 
-+      0,   8, 114,   0,  16,   0, 
-+      0,   0,   0,   0,  70,  14, 
-+     16,   0,   0,   0,   0,   0, 
-+     70, 126,  32,   0,   1,   0, 
-+      0,   0,   1,   0,   0,   0, 
-+     50,   0,   0,  15, 114,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     70,   2,  16,   0,   0,   0, 
-+      0,   0,   2,  64,   0,   0, 
-+      0, 192, 127,  68,   0, 192, 
-+    127,  68,   0, 192, 127,  68, 
-+      0,   0,   0,   0,   2,  64, 
-+      0,   0,   0,   0,   0,  63, 
-+      0,   0,   0,  63,   0,   0, 
-+      0,  63,   0,   0,   0,   0, 
-+     28,   0,   0,   5, 114,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     70,   2,  16,   0,   0,   0, 
-+      0,   0,  85,   0,   0,  10, 
-+    114,   0,  16,   0,   1,   0, 
-+      0,   0,  70,   2,  16,   0, 
-+      0,   0,   0,   0,   2,  64, 
-+      0,   0,   3,   0,   0,   0, 
-+      3,   0,   0,   0,   3,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+     38,   0,   0,   8,   0, 208, 
-+      0,   0, 130,   0,  16,   0, 
-+      0,   0,   0,   0,  10,   0, 
-+     16,   0,   1,   0,   0,   0, 
-+      1,  64,   0,   0,   3,   0, 
-+      0,   0,  45,   0,   0,   8, 
-+    146,   0,  16,   0,   1,   0, 
-+      0,   0, 246,  15,  16,   0, 
-+      0,   0,   0,   0, 134, 119, 
-+     32,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,  86,   0, 
-+      0,   5, 130,   0,  16,   0, 
-+      0,   0,   0,   0,  10,   0, 
-+     16,   0,   1,   0,   0,   0, 
-+      1,   0,   0,  10, 114,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     70,   2,  16,   0,   0,   0, 
-+      0,   0,   2,  64,   0,   0, 
-+      7,   0,   0,   0,   7,   0, 
-+      0,   0,   7,   0,   0,   0, 
-+      0,   0,   0,   0,  38,   0, 
-+      0,   8,   0, 208,   0,   0, 
-+     18,   0,  16,   0,   0,   0, 
-+      0,   0,  58,   0,  16,   0, 
-+      1,   0,   0,   0,  10,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     86,   0,   0,   5,  18,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     10,   0,  16,   0,   0,   0, 
-+      0,   0,  50,   0,   0,   9, 
-+     18,   0,  16,   0,   0,   0, 
-+      0,   0,  10,   0,  16,   0, 
-+      0,   0,   0,   0,   1,  64, 
-+      0,   0,   0,   0,   0,  62, 
-+     58,   0,  16,   0,   0,   0, 
-+      0,   0,  56,   0,   0,   7, 
-+     18,   0,  16,   0,   0,   0, 
-+      0,   0,  10,   0,  16,   0, 
-+      0,   0,   0,   0,   1,  64, 
-+      0,   0,   8,  32, 128,  55, 
-+     51,   0,   0,   7,  18,   0, 
-+     16,   0,   2,   0,   0,   0, 
-+     10,   0,  16,   0,   0,   0, 
-+      0,   0,   1,  64,   0,   0, 
-+      0,   0, 128,  63,  35,   0, 
-+      0,  15, 146,   0,  16,   0, 
-+      0,   0,   0,   0,  86,   9, 
-+     16,   0,   1,   0,   0,   0, 
-+      2,  64,   0,   0,   3,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   3,   0, 
-+      0,   0,   2,  64,   0,   0, 
-+      1,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      2,   0,   0,   0,  45,   0, 
-+      0,   8,  50,   0,  16,   0, 
-+      1,   0,   0,   0,   6,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     70, 126,  32,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+     86,   0,   0,   5,  18,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     10,   0,  16,   0,   1,   0, 
-+      0,   0,  38,   0,   0,   8, 
-+      0, 208,   0,   0,  34,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     26,   0,  16,   0,   0,   0, 
-+      0,   0,  26,   0,  16,   0, 
-+      1,   0,   0,   0,  86,   0, 
-+      0,   5,  34,   0,  16,   0, 
-+      0,   0,   0,   0,  26,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     50,   0,   0,   9,  18,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     26,   0,  16,   0,   0,   0, 
-+      0,   0,   1,  64,   0,   0, 
-+      0,   0,   0,  62,  10,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     56,   0,   0,   7,  18,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     10,   0,  16,   0,   0,   0, 
-+      0,   0,   1,  64,   0,   0, 
-+      8,  32, 128,  55,  51,   0, 
-+      0,   7,  34,   0,  16,   0, 
-+      2,   0,   0,   0,  10,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+      1,  64,   0,   0,   0,   0, 
-+    128,  63,  45,   0,   0,   8, 
-+     50,   0,  16,   0,   0,   0, 
-+      0,   0, 246,  15,  16,   0, 
-+      0,   0,   0,   0,  70, 126, 
-+     32,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,  38,   0, 
-+      0,   8,   0, 208,   0,   0, 
-+     34,   0,  16,   0,   0,   0, 
-+      0,   0,  26,   0,  16,   0, 
-+      0,   0,   0,   0,  42,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     86,   0,   0,   5,  50,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     70,   0,  16,   0,   0,   0, 
-+      0,   0,  50,   0,   0,   9, 
-+     18,   0,  16,   0,   0,   0, 
-+      0,   0,  26,   0,  16,   0, 
-+      0,   0,   0,   0,   1,  64, 
-+      0,   0,   0,   0,   0,  62, 
-+     10,   0,  16,   0,   0,   0, 
-+      0,   0,  56,   0,   0,   7, 
-+     18,   0,  16,   0,   0,   0, 
-+      0,   0,  10,   0,  16,   0, 
-+      0,   0,   0,   0,   1,  64, 
-+      0,   0,   8,  32, 128,  55, 
-+     51,   0,   0,   7,  66,   0, 
-+     16,   0,   2,   0,   0,   0, 
-+     10,   0,  16,   0,   0,   0, 
-+      0,   0,   1,  64,   0,   0, 
-+      0,   0, 128,  63,   0,   0, 
-+      0,  10, 114,   0,  16,   0, 
-+      0,   0,   0,   0,  70,   2, 
-+     16,   0,   2,   0,   0,   0, 
-+      6, 128,  48, 128,  65,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   1,   0, 
-+      0,   0,   0,   0,   0,  10, 
-+    130,   0,  16,   0,   0,   0, 
-+      0,   0,  10, 128,  48, 128, 
-+     65,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      1,   0,   0,   0,   1,  64, 
-+      0,   0,   0,   0, 128,  63, 
-+     14,  32,   0,   7, 114,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     70,   2,  16,   0,   0,   0, 
-+      0,   0, 246,  15,  16,   0, 
-+      0,   0,   0,   0,  16,   0, 
-+      0,  10, 130,   0,  16,   0, 
-+      0,   0,   0,   0,  70,   2, 
-+     16,   0,   0,   0,   0,   0, 
-+      2,  64,   0,   0, 135,  22, 
-+    153,  62, 162,  69,  22,  63, 
-+    213, 120, 233,  61,   0,   0, 
-+      0,   0,   0,   0,   0,   8, 
-+    114,   0,  16,   0,   0,   0, 
-+      0,   0, 246,  15,  16, 128, 
-+     65,   0,   0,   0,   0,   0, 
-+      0,   0,  70,   2,  16,   0, 
-+      0,   0,   0,   0,  50,   0, 
-+      0,  11, 114,   0,  16,   0, 
-+      0,   0,   0,   0,  70,   2, 
-+     16,   0,   0,   0,   0,   0, 
-+    166, 138,  48,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0, 246,  15, 
-+     16,   0,   0,   0,   0,   0, 
-+      0,   0,   0,  10, 114,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     70,   2,  16,   0,   0,   0, 
-+      0,   0,   2,  64,   0,   0, 
-+      0,   0, 128, 190,   0,   0, 
-+    128, 190,   0,   0, 128, 190, 
-+      0,   0,   0,   0,  50,  32, 
-+      0,  14, 114,   0,  16,   0, 
-+      0,   0,   0,   0,  70,   2, 
-+     16,   0,   0,   0,   0,   0, 
-+    246, 143,  48,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   2,  64, 
-+      0,   0,   0,   0, 128,  62, 
-+      0,   0, 128,  62,   0,   0, 
-+    128,  62,   0,   0,   0,   0, 
-+     54,   0,   0,   5, 130,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+      1,  64,   0,   0,   0,   0, 
-+    128,  63, 164,   0,   0,   7, 
-+    242, 224,  33,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+     70,   5,   2,   0,  70,  14, 
-+     16,   0,   0,   0,   0,   0, 
-+     62,   0,   0,   1,  83,  84, 
-+     65,  84, 148,   0,   0,   0, 
-+     45,   0,   0,   0,   3,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      1,   0,   0,   0,  18,   0, 
-+      0,   0,   5,   0,   0,   0, 
++      0,   0,   0,   0, 173,   2, 
++      0,   0,  20,   0,   0,   0, 
 +      4,   0,   0,   0,   2,   0, 
-+      0,   0,   1,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      4,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   3,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      6,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      1,   0,   0,   0
-+};
-diff --git a/src/graphics/shaders/bytecode/d3d12_5_1/apply_gamma_pwl_fxaa_luma_color_cs.h b/src/graphics/shaders/bytecode/d3d12_5_1/apply_gamma_pwl_fxaa_luma_color_cs.h
-new file mode 100644
-index 0000000..a44d088
---- /dev/null
-+++ b/src/graphics/shaders/bytecode/d3d12_5_1/apply_gamma_pwl_fxaa_luma_color_cs.h
-@@ -0,0 +1,512 @@
-+#if 0
-+//
-+// Generated by Microsoft (R) HLSL Shader Compiler 10.1
-+//
-+//
-+// Buffer Definitions: 
-+//
-+// cbuffer push_consts_xe
-+// {
-+//
-+//   uint2 xe_apply_gamma_size;         // Offset:    0 Size:     8
-+//   float xe_color_saturation;         // Offset:    8 Size:     4
-+//   float xe_color_contrast;           // Offset:   12 Size:     4
-+//   float xe_color_black;              // Offset:   16 Size:     4
-+//
-+// }
-+//
-+//
-+// Resource Bindings:
-+//
-+// Name                                 Type  Format         Dim      ID      HLSL Bind  Count
-+// ------------------------------ ---------- ------- ----------- ------- -------------- ------
-+// xe_apply_gamma_ramp               texture   uint4         buf      T0             t0      1 
-+// xe_apply_gamma_source             texture  float4          2d      T1             t1      1 
-+// xe_apply_gamma_dest                   UAV  float4          2d      U0             u0      1 
-+// push_consts_xe                    cbuffer      NA          NA     CB0            cb0      1 
-+//
-+//
-+//
-+// Input signature:
-+//
-+// Name                 Index   Mask Register SysValue  Format   Used
-+// -------------------- ----- ------ -------- -------- ------- ------
-+// no Input
-+//
-+// Output signature:
-+//
-+// Name                 Index   Mask Register SysValue  Format   Used
-+// -------------------- ----- ------ -------- -------- ------- ------
-+// no Output
-+cs_5_1
-+dcl_globalFlags refactoringAllowed
-+dcl_constantbuffer CB0[0:0][2], immediateIndexed, space=0
-+dcl_resource_buffer (uint,uint,uint,uint) T0[0:0], space=0
-+dcl_resource_texture2d (float,float,float,float) T1[1:1], space=0
-+dcl_uav_typed_texture2d (float,float,float,float) U0[0:0], space=0
-+dcl_input vThreadID.xy
-+dcl_temps 3
-+dcl_thread_group 16, 8, 1
-+uge r0.xy, vThreadID.xyxx, CB0[0][0].xyxx
-+or r0.x, r0.y, r0.x
-+if_nz r0.x
-+  ret 
-+endif 
-+mov r0.xy, vThreadID.xyxx
-+mov r0.zw, l(0,0,0,0)
-+ld r0.xyz, r0.xyzw, T1[1].xyzw
-+mad r0.xyz, r0.xyzx, l(1023.000000, 1023.000000, 1023.000000, 0.000000), l(0.500000, 0.500000, 0.500000, 0.000000)
-+ftou r0.xyz, r0.xyzx
-+ushr r1.xyz, r0.xyzx, l(3, 3, 3, 0)
-+imul null, r0.w, r1.x, l(3)
-+ld r1.xw, r0.wwww, T0[0].xzwy
-+utof r0.w, r1.x
-+and r0.xyz, r0.xyzx, l(7, 7, 7, 0)
-+imul null, r0.x, r1.w, r0.x
-+utof r0.x, r0.x
-+mad r0.x, r0.x, l(0.125000), r0.w
-+mul r0.x, r0.x, l(0.000015)
-+min r2.x, r0.x, l(1.000000)
-+imad r0.xw, r1.yyyz, l(3, 0, 0, 3), l(1, 0, 0, 2)
-+ld r1.xy, r0.xxxx, T0[0].xyzw
-+utof r0.x, r1.x
-+imul null, r0.y, r0.y, r1.y
-+utof r0.y, r0.y
-+mad r0.x, r0.y, l(0.125000), r0.x
-+mul r0.x, r0.x, l(0.000015)
-+min r2.y, r0.x, l(1.000000)
-+ld r0.xy, r0.wwww, T0[0].xyzw
-+imul null, r0.y, r0.y, r0.z
-+utof r0.xy, r0.xyxx
-+mad r0.x, r0.y, l(0.125000), r0.x
-+mul r0.x, r0.x, l(0.000015)
-+min r2.z, r0.x, l(1.000000)
-+add r0.xyz, r2.xyzx, -CB0[0][1].xxxx
-+add r0.w, -CB0[0][1].x, l(1.000000)
-+div_sat r0.xyz, r0.xyzx, r0.wwww
-+dp3 r0.w, r0.xyzx, l(0.299000, 0.587000, 0.114000, 0.000000)
-+add r0.xyz, -r0.wwww, r0.xyzx
-+mad r0.xyz, r0.xyzx, CB0[0][0].zzzz, r0.wwww
-+add r0.xyz, r0.xyzx, l(-0.250000, -0.250000, -0.250000, 0.000000)
-+mad_sat r0.xyz, r0.xyzx, CB0[0][0].wwww, l(0.250000, 0.250000, 0.250000, 0.000000)
-+dp3 r0.w, r0.xyzx, l(0.299000, 0.587000, 0.114000, 0.000000)
-+store_uav_typed U0[0].xyzw, vThreadID.xyyy, r0.xyzw
-+ret 
-+// Approximately 45 instruction slots used
-+#endif
-+
-+const BYTE apply_gamma_pwl_fxaa_luma_color_cs[] =
-+{
-+     68,  88,  66,  67, 121, 111, 
-+    202,  75, 184, 203, 188,  94, 
-+    244, 205, 210,   6,  91, 201, 
-+     93, 254,   1,   0,   0,   0, 
-+    168,   9,   0,   0,   5,   0, 
-+      0,   0,  52,   0,   0,   0, 
-+    236,   2,   0,   0, 252,   2, 
-+      0,   0,  12,   3,   0,   0, 
-+     12,   9,   0,   0,  82,  68, 
-+     69,  70, 176,   2,   0,   0, 
-+      1,   0,   0,   0,  44,   1, 
-+      0,   0,   4,   0,   0,   0, 
-+     60,   0,   0,   0,   1,   5, 
-+     83,  67,   0, 133,   0,   0, 
-+    133,   2,   0,   0,  19,  19, 
-+     68,  37,  60,   0,   0,   0, 
-+     24,   0,   0,   0,  40,   0, 
-+      0,   0,  40,   0,   0,   0, 
-+     36,   0,   0,   0,  12,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+    220,   0,   0,   0,   2,   0, 
-+      0,   0,   4,   0,   0,   0, 
-+      1,   0,   0,   0, 255, 255, 
-+    255, 255,   0,   0,   0,   0, 
-+      1,   0,   0,   0,  12,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0, 240,   0, 
-+      0,   0,   2,   0,   0,   0, 
-+      5,   0,   0,   0,   4,   0, 
-+      0,   0, 255, 255, 255, 255, 
-+      1,   0,   0,   0,   1,   0, 
-+      0,   0,  12,   0,   0,   0, 
-+      0,   0,   0,   0,   1,   0, 
-+      0,   0,   6,   1,   0,   0, 
-+      4,   0,   0,   0,   5,   0, 
-+      0,   0,   4,   0,   0,   0, 
-+    255, 255, 255, 255,   0,   0, 
-+      0,   0,   1,   0,   0,   0, 
-+     12,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+     26,   1,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      1,   0,   0,   0,   1,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0, 120, 101, 
-+     95,  97, 112, 112, 108, 121, 
-+     95, 103,  97, 109, 109,  97, 
-+     95, 114,  97, 109, 112,   0, 
-+    120, 101,  95,  97, 112, 112, 
-+    108, 121,  95, 103,  97, 109, 
-+    109,  97,  95, 115, 111, 117, 
-+    114,  99, 101,   0, 120, 101, 
-+     95,  97, 112, 112, 108, 121, 
-+     95, 103,  97, 109, 109,  97, 
-+     95, 100, 101, 115, 116,   0, 
-+    112, 117, 115, 104,  95,  99, 
-+    111, 110, 115, 116, 115,  95, 
-+    120, 101,   0, 171, 171, 171, 
-+     26,   1,   0,   0,   4,   0, 
-+      0,   0,  68,   1,   0,   0, 
-+     32,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+    228,   1,   0,   0,   0,   0, 
-+      0,   0,   8,   0,   0,   0, 
-+      2,   0,   0,   0,   0,   2, 
-+      0,   0,   0,   0,   0,   0, 
-+    255, 255, 255, 255,   0,   0, 
-+      0,   0, 255, 255, 255, 255, 
-+      0,   0,   0,   0,  36,   2, 
-+      0,   0,   8,   0,   0,   0, 
-+      4,   0,   0,   0,   2,   0, 
-+      0,   0,  64,   2,   0,   0, 
++      0,   0, 104,   2,   0,   0, 
 +      0,   0,   0,   0, 255, 255, 
 +    255, 255,   0,   0,   0,   0, 
 +    255, 255, 255, 255,   0,   0, 
-+      0,   0, 100,   2,   0,   0, 
-+     12,   0,   0,   0,   4,   0, 
-+      0,   0,   2,   0,   0,   0, 
-+     64,   2,   0,   0,   0,   0, 
-+      0,   0, 255, 255, 255, 255, 
-+      0,   0,   0,   0, 255, 255, 
-+    255, 255,   0,   0,   0,   0, 
-+    118,   2,   0,   0,  16,   0, 
-+      0,   0,   4,   0,   0,   0, 
-+      2,   0,   0,   0,  64,   2, 
-+      0,   0,   0,   0,   0,   0, 
-+    255, 255, 255, 255,   0,   0, 
-+      0,   0, 255, 255, 255, 255, 
-+      0,   0,   0,   0, 120, 101, 
-+     95,  97, 112, 112, 108, 121, 
-+     95, 103,  97, 109, 109,  97, 
-+     95, 115, 105, 122, 101,   0, 
-+    117, 105, 110, 116,  50,   0, 
-+    171, 171,   1,   0,  19,   0, 
-+      1,   0,   2,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0, 248,   1, 
-+      0,   0, 120, 101,  95,  99, 
-+    111, 108, 111, 114,  95, 115, 
-+     97, 116, 117, 114,  97, 116, 
-+    105, 111, 110,   0, 102, 108, 
-+    111,  97, 116,   0, 171, 171, 
-+      0,   0,   3,   0,   1,   0, 
-+      1,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,  56,   2,   0,   0, 
-+    120, 101,  95,  99, 111, 108, 
-+    111, 114,  95,  99, 111, 110, 
-+    116, 114,  97, 115, 116,   0, 
-+    120, 101,  95,  99, 111, 108, 
-+    111, 114,  95,  98, 108,  97, 
-+     99, 107,   0,  77, 105,  99, 
-+    114, 111, 115, 111, 102, 116, 
-+     32,  40,  82,  41,  32,  72, 
-+     76,  83,  76,  32,  83, 104, 
-+     97, 100, 101, 114,  32,  67, 
-+    111, 109, 112, 105, 108, 101, 
-+    114,  32,  49,  48,  46,  49, 
-+      0, 171, 171, 171,  73,  83, 
-+     71,  78,   8,   0,   0,   0, 
-+      0,   0,   0,   0,   8,   0, 
-+      0,   0,  79,  83,  71,  78, 
-+      8,   0,   0,   0,   0,   0, 
-+      0,   0,   8,   0,   0,   0, 
-+     83,  72,  69,  88, 248,   5, 
-+      0,   0,  81,   0,   5,   0, 
-+    126,   1,   0,   0, 106,   8, 
-+      0,   1,  89,   0,   0,   7, 
-+     70, 142,  48,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   2,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+     88,   8,   0,   7,  70, 126, 
-+     48,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,  68,  68,   0,   0, 
-+      0,   0,   0,   0,  88,  24, 
-+      0,   7,  70, 126,  48,   0, 
-+      1,   0,   0,   0,   1,   0, 
-+      0,   0,   1,   0,   0,   0, 
-+     85,  85,   0,   0,   0,   0, 
-+      0,   0, 156,  24,   0,   7, 
-+     70, 238,  49,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,  85,  85, 
-+      0,   0,   0,   0,   0,   0, 
-+     95,   0,   0,   2,  50,   0, 
-+      2,   0, 104,   0,   0,   2, 
-+      3,   0,   0,   0, 155,   0, 
-+      0,   4,  16,   0,   0,   0, 
-+      8,   0,   0,   0,   1,   0, 
-+      0,   0,  80,   0,   0,   8, 
-+     50,   0,  16,   0,   0,   0, 
-+      0,   0,  70,   0,   2,   0, 
-+     70, 128,  48,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,  60,   0, 
-+      0,   7,  18,   0,  16,   0, 
-+      0,   0,   0,   0,  26,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     10,   0,  16,   0,   0,   0, 
-+      0,   0,  31,   0,   4,   3, 
-+     10,   0,  16,   0,   0,   0, 
-+      0,   0,  62,   0,   0,   1, 
-+     21,   0,   0,   1,  54,   0, 
-+      0,   4,  50,   0,  16,   0, 
-+      0,   0,   0,   0,  70,   0, 
-+      2,   0,  54,   0,   0,   8, 
-+    194,   0,  16,   0,   0,   0, 
-+      0,   0,   2,  64,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,  45,   0, 
-+      0,   8, 114,   0,  16,   0, 
-+      0,   0,   0,   0,  70,  14, 
-+     16,   0,   0,   0,   0,   0, 
-+     70, 126,  32,   0,   1,   0, 
-+      0,   0,   1,   0,   0,   0, 
-+     50,   0,   0,  15, 114,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     70,   2,  16,   0,   0,   0, 
-+      0,   0,   2,  64,   0,   0, 
-+      0, 192, 127,  68,   0, 192, 
-+    127,  68,   0, 192, 127,  68, 
-+      0,   0,   0,   0,   2,  64, 
-+      0,   0,   0,   0,   0,  63, 
-+      0,   0,   0,  63,   0,   0, 
-+      0,  63,   0,   0,   0,   0, 
-+     28,   0,   0,   5, 114,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     70,   2,  16,   0,   0,   0, 
-+      0,   0,  85,   0,   0,  10, 
-+    114,   0,  16,   0,   1,   0, 
-+      0,   0,  70,   2,  16,   0, 
-+      0,   0,   0,   0,   2,  64, 
-+      0,   0,   3,   0,   0,   0, 
-+      3,   0,   0,   0,   3,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+     38,   0,   0,   8,   0, 208, 
-+      0,   0, 130,   0,  16,   0, 
-+      0,   0,   0,   0,  10,   0, 
-+     16,   0,   1,   0,   0,   0, 
-+      1,  64,   0,   0,   3,   0, 
-+      0,   0,  45,   0,   0,   8, 
-+    146,   0,  16,   0,   1,   0, 
-+      0,   0, 246,  15,  16,   0, 
-+      0,   0,   0,   0, 134, 119, 
-+     32,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,  86,   0, 
-+      0,   5, 130,   0,  16,   0, 
-+      0,   0,   0,   0,  10,   0, 
-+     16,   0,   1,   0,   0,   0, 
-+      1,   0,   0,  10, 114,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     70,   2,  16,   0,   0,   0, 
-+      0,   0,   2,  64,   0,   0, 
-+      7,   0,   0,   0,   7,   0, 
-+      0,   0,   7,   0,   0,   0, 
-+      0,   0,   0,   0,  38,   0, 
-+      0,   8,   0, 208,   0,   0, 
-+     18,   0,  16,   0,   0,   0, 
-+      0,   0,  58,   0,  16,   0, 
-+      1,   0,   0,   0,  10,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     86,   0,   0,   5,  18,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     10,   0,  16,   0,   0,   0, 
-+      0,   0,  50,   0,   0,   9, 
-+     18,   0,  16,   0,   0,   0, 
-+      0,   0,  10,   0,  16,   0, 
-+      0,   0,   0,   0,   1,  64, 
-+      0,   0,   0,   0,   0,  62, 
-+     58,   0,  16,   0,   0,   0, 
-+      0,   0,  56,   0,   0,   7, 
-+     18,   0,  16,   0,   0,   0, 
-+      0,   0,  10,   0,  16,   0, 
-+      0,   0,   0,   0,   1,  64, 
-+      0,   0,   8,  32, 128,  55, 
-+     51,   0,   0,   7,  18,   0, 
-+     16,   0,   2,   0,   0,   0, 
-+     10,   0,  16,   0,   0,   0, 
-+      0,   0,   1,  64,   0,   0, 
-+      0,   0, 128,  63,  35,   0, 
-+      0,  15, 146,   0,  16,   0, 
-+      0,   0,   0,   0,  86,   9, 
-+     16,   0,   1,   0,   0,   0, 
-+      2,  64,   0,   0,   3,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   3,   0, 
-+      0,   0,   2,  64,   0,   0, 
-+      1,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      2,   0,   0,   0,  45,   0, 
-+      0,   8,  50,   0,  16,   0, 
-+      1,   0,   0,   0,   6,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     70, 126,  32,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+     86,   0,   0,   5,  18,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     10,   0,  16,   0,   1,   0, 
-+      0,   0,  38,   0,   0,   8, 
-+      0, 208,   0,   0,  34,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     26,   0,  16,   0,   0,   0, 
-+      0,   0,  26,   0,  16,   0, 
-+      1,   0,   0,   0,  86,   0, 
-+      0,   5,  34,   0,  16,   0, 
-+      0,   0,   0,   0,  26,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     50,   0,   0,   9,  18,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     26,   0,  16,   0,   0,   0, 
-+      0,   0,   1,  64,   0,   0, 
-+      0,   0,   0,  62,  10,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     56,   0,   0,   7,  18,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     10,   0,  16,   0,   0,   0, 
-+      0,   0,   1,  64,   0,   0, 
-+      8,  32, 128,  55,  51,   0, 
-+      0,   7,  34,   0,  16,   0, 
-+      2,   0,   0,   0,  10,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+      1,  64,   0,   0,   0,   0, 
-+    128,  63,  45,   0,   0,   8, 
-+     50,   0,  16,   0,   0,   0, 
-+      0,   0, 246,  15,  16,   0, 
-+      0,   0,   0,   0,  70, 126, 
-+     32,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,  38,   0, 
-+      0,   8,   0, 208,   0,   0, 
-+     34,   0,  16,   0,   0,   0, 
-+      0,   0,  26,   0,  16,   0, 
-+      0,   0,   0,   0,  42,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     86,   0,   0,   5,  50,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     70,   0,  16,   0,   0,   0, 
-+      0,   0,  50,   0,   0,   9, 
-+     18,   0,  16,   0,   0,   0, 
-+      0,   0,  26,   0,  16,   0, 
-+      0,   0,   0,   0,   1,  64, 
-+      0,   0,   0,   0,   0,  62, 
-+     10,   0,  16,   0,   0,   0, 
-+      0,   0,  56,   0,   0,   7, 
-+     18,   0,  16,   0,   0,   0, 
-+      0,   0,  10,   0,  16,   0, 
-+      0,   0,   0,   0,   1,  64, 
-+      0,   0,   8,  32, 128,  55, 
-+     51,   0,   0,   7,  66,   0, 
-+     16,   0,   2,   0,   0,   0, 
-+     10,   0,  16,   0,   0,   0, 
-+      0,   0,   1,  64,   0,   0, 
-+      0,   0, 128,  63,   0,   0, 
-+      0,  10, 114,   0,  16,   0, 
-+      0,   0,   0,   0,  70,   2, 
-+     16,   0,   2,   0,   0,   0, 
-+      6, 128,  48, 128,  65,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   1,   0, 
-+      0,   0,   0,   0,   0,  10, 
-+    130,   0,  16,   0,   0,   0, 
-+      0,   0,  10, 128,  48, 128, 
-+     65,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      1,   0,   0,   0,   1,  64, 
-+      0,   0,   0,   0, 128,  63, 
-+     14,  32,   0,   7, 114,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     70,   2,  16,   0,   0,   0, 
-+      0,   0, 246,  15,  16,   0, 
-+      0,   0,   0,   0,  16,   0, 
-+      0,  10, 130,   0,  16,   0, 
-+      0,   0,   0,   0,  70,   2, 
-+     16,   0,   0,   0,   0,   0, 
-+      2,  64,   0,   0, 135,  22, 
-+    153,  62, 162,  69,  22,  63, 
-+    213, 120, 233,  61,   0,   0, 
-+      0,   0,   0,   0,   0,   8, 
-+    114,   0,  16,   0,   0,   0, 
-+      0,   0, 246,  15,  16, 128, 
-+     65,   0,   0,   0,   0,   0, 
-+      0,   0,  70,   2,  16,   0, 
-+      0,   0,   0,   0,  50,   0, 
-+      0,  11, 114,   0,  16,   0, 
-+      0,   0,   0,   0,  70,   2, 
-+     16,   0,   0,   0,   0,   0, 
-+    166, 138,  48,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0, 246,  15, 
-+     16,   0,   0,   0,   0,   0, 
-+      0,   0,   0,  10, 114,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     70,   2,  16,   0,   0,   0, 
-+      0,   0,   2,  64,   0,   0, 
-+      0,   0, 128, 190,   0,   0, 
-+    128, 190,   0,   0, 128, 190, 
-+      0,   0,   0,   0,  50,  32, 
-+      0,  14, 114,   0,  16,   0, 
-+      0,   0,   0,   0,  70,   2, 
-+     16,   0,   0,   0,   0,   0, 
-+    246, 143,  48,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   2,  64, 
-+      0,   0,   0,   0, 128,  62, 
-+      0,   0, 128,  62,   0,   0, 
-+    128,  62,   0,   0,   0,   0, 
-+     16,   0,   0,  10, 130,   0, 
-+     16,   0,   0,   0,   0,   0, 
-+     70,   2,  16,   0,   0,   0, 
-+      0,   0,   2,  64,   0,   0, 
-+    135,  22, 153,  62, 162,  69, 
-+     22,  63, 213, 120, 233,  61, 
-+      0,   0,   0,   0, 164,   0, 
-+      0,   7, 242, 224,  33,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,  70,   5,   2,   0, 
-+     70,  14,  16,   0,   0,   0, 
-+      0,   0,  62,   0,   0,   1, 
-+     83,  84,  65,  84, 148,   0, 
-+      0,   0,  45,   0,   0,   0, 
-+      3,   0,   0,   0,   0,   0, 
-+      0,   0,   1,   0,   0,   0, 
-+     19,   0,   0,   0,   5,   0, 
-+      0,   0,   4,   0,   0,   0, 
-+      2,   0,   0,   0,   1,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   4,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
++      0,   0, 120, 101,  95,  97, 
++    112, 112, 108, 121,  95, 103, 
++     97, 109, 109,  97,  95, 115, 
++    105, 122, 101,   0, 117, 105, 
++    110, 116,  50,   0, 171, 171, 
++      1,   0,  19,   0,   1,   0, 
 +      2,   0,   0,   0,   0,   0, 
-+      0,   0,   6,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   1,   0,   0,   0
-+};
-diff --git a/src/graphics/shaders/bytecode/d3d12_5_1/apply_gamma_table_color_cs.h b/src/graphics/shaders/bytecode/d3d12_5_1/apply_gamma_table_color_cs.h
-new file mode 100644
-index 0000000..05625ab
---- /dev/null
-+++ b/src/graphics/shaders/bytecode/d3d12_5_1/apply_gamma_table_color_cs.h
-@@ -0,0 +1,381 @@
-+#if 0
-+//
-+// Generated by Microsoft (R) HLSL Shader Compiler 10.1
-+//
-+//
-+// Buffer Definitions: 
-+//
-+// cbuffer push_consts_xe
-+// {
-+//
-+//   uint2 xe_apply_gamma_size;         // Offset:    0 Size:     8
-+//   float xe_color_saturation;         // Offset:    8 Size:     4
-+//   float xe_color_contrast;           // Offset:   12 Size:     4
-+//   float xe_color_black;              // Offset:   16 Size:     4
-+//
-+// }
-+//
-+//
-+// Resource Bindings:
-+//
-+// Name                                 Type  Format         Dim      ID      HLSL Bind  Count
-+// ------------------------------ ---------- ------- ----------- ------- -------------- ------
-+// xe_apply_gamma_ramp               texture  float4         buf      T0             t0      1 
-+// xe_apply_gamma_source             texture  float4          2d      T1             t1      1 
-+// xe_apply_gamma_dest                   UAV  unorm4          2d      U0             u0      1 
-+// push_consts_xe                    cbuffer      NA          NA     CB0            cb0      1 
-+//
-+//
-+//
-+// Input signature:
-+//
-+// Name                 Index   Mask Register SysValue  Format   Used
-+// -------------------- ----- ------ -------- -------- ------- ------
-+// no Input
-+//
-+// Output signature:
-+//
-+// Name                 Index   Mask Register SysValue  Format   Used
-+// -------------------- ----- ------ -------- -------- ------- ------
-+// no Output
-+cs_5_1
-+dcl_globalFlags refactoringAllowed
-+dcl_constantbuffer CB0[0:0][2], immediateIndexed, space=0
-+dcl_resource_buffer (float,float,float,float) T0[0:0], space=0
-+dcl_resource_texture2d (float,float,float,float) T1[1:1], space=0
-+dcl_uav_typed_texture2d (unorm,unorm,unorm,unorm) U0[0:0], space=0
-+dcl_input vThreadID.xy
-+dcl_temps 2
-+dcl_thread_group 16, 8, 1
-+uge r0.xy, vThreadID.xyxx, CB0[0][0].xyxx
-+or r0.x, r0.y, r0.x
-+if_nz r0.x
-+  ret 
-+endif 
-+mov r0.xy, vThreadID.xyxx
-+mov r0.zw, l(0,0,0,0)
-+ld r0.xyz, r0.xyzw, T1[1].xyzw
-+mad r0.xyz, r0.xyzx, l(255.000000, 255.000000, 255.000000, 0.000000), l(0.500000, 0.500000, 0.500000, 0.000000)
-+ftou r0.xyz, r0.xyzx
-+ld r1.x, r0.xxxx, T0[0].zxyw
-+ld r1.y, r0.yyyy, T0[0].xyzw
-+ld r1.z, r0.zzzz, T0[0].yzxw
-+add r0.xyz, r1.xyzx, -CB0[0][1].xxxx
-+add r0.w, -CB0[0][1].x, l(1.000000)
-+div_sat r0.xyz, r0.xyzx, r0.wwww
-+dp3 r0.w, r0.xyzx, l(0.299000, 0.587000, 0.114000, 0.000000)
-+add r0.xyz, -r0.wwww, r0.xyzx
-+mad r0.xyz, r0.xyzx, CB0[0][0].zzzz, r0.wwww
-+add r0.xyz, r0.xyzx, l(-0.250000, -0.250000, -0.250000, 0.000000)
-+mad_sat r0.xyz, r0.xyzx, CB0[0][0].wwww, l(0.250000, 0.250000, 0.250000, 0.000000)
-+mov r0.w, l(1.000000)
-+store_uav_typed U0[0].xyzw, vThreadID.xyyy, r0.xyzw
-+ret 
-+// Approximately 24 instruction slots used
-+#endif
-+
-+const BYTE apply_gamma_table_color_cs[] =
-+{
-+     68,  88,  66,  67, 233, 105, 
-+    162, 104, 139, 204,  96,  14, 
-+    196, 207,  43,  43,  31,  79, 
-+    181,  47,   1,   0,   0,   0, 
-+     16,   7,   0,   0,   5,   0, 
-+      0,   0,  52,   0,   0,   0, 
-+    236,   2,   0,   0, 252,   2, 
-+      0,   0,  12,   3,   0,   0, 
-+    116,   6,   0,   0,  82,  68, 
-+     69,  70, 176,   2,   0,   0, 
-+      1,   0,   0,   0,  44,   1, 
-+      0,   0,   4,   0,   0,   0, 
-+     60,   0,   0,   0,   1,   5, 
-+     83,  67,   0, 133,   0,   0, 
-+    133,   2,   0,   0,  19,  19, 
-+     68,  37,  60,   0,   0,   0, 
-+     24,   0,   0,   0,  40,   0, 
-+      0,   0,  40,   0,   0,   0, 
-+     36,   0,   0,   0,  12,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+    220,   0,   0,   0,   2,   0, 
-+      0,   0,   5,   0,   0,   0, 
-+      1,   0,   0,   0, 255, 255, 
-+    255, 255,   0,   0,   0,   0, 
-+      1,   0,   0,   0,  12,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0, 240,   0, 
-+      0,   0,   2,   0,   0,   0, 
-+      5,   0,   0,   0,   4,   0, 
-+      0,   0, 255, 255, 255, 255, 
-+      1,   0,   0,   0,   1,   0, 
-+      0,   0,  12,   0,   0,   0, 
-+      0,   0,   0,   0,   1,   0, 
-+      0,   0,   6,   1,   0,   0, 
-+      4,   0,   0,   0,   1,   0, 
-+      0,   0,   4,   0,   0,   0, 
-+    255, 255, 255, 255,   0,   0, 
-+      0,   0,   1,   0,   0,   0, 
-+     12,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+     26,   1,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      1,   0,   0,   0,   1,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0, 120, 101, 
-+     95,  97, 112, 112, 108, 121, 
-+     95, 103,  97, 109, 109,  97, 
-+     95, 114,  97, 109, 112,   0, 
-+    120, 101,  95,  97, 112, 112, 
-+    108, 121,  95, 103,  97, 109, 
-+    109,  97,  95, 115, 111, 117, 
-+    114,  99, 101,   0, 120, 101, 
-+     95,  97, 112, 112, 108, 121, 
-+     95, 103,  97, 109, 109,  97, 
-+     95, 100, 101, 115, 116,   0, 
-+    112, 117, 115, 104,  95,  99, 
-+    111, 110, 115, 116, 115,  95, 
-+    120, 101,   0, 171, 171, 171, 
-+     26,   1,   0,   0,   4,   0, 
-+      0,   0,  68,   1,   0,   0, 
-+     32,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+    228,   1,   0,   0,   0,   0, 
-+      0,   0,   8,   0,   0,   0, 
-+      2,   0,   0,   0,   0,   2, 
-+      0,   0,   0,   0,   0,   0, 
-+    255, 255, 255, 255,   0,   0, 
-+      0,   0, 255, 255, 255, 255, 
-+      0,   0,   0,   0,  36,   2, 
-+      0,   0,   8,   0,   0,   0, 
-+      4,   0,   0,   0,   2,   0, 
-+      0,   0,  64,   2,   0,   0, 
-+      0,   0,   0,   0, 255, 255, 
-+    255, 255,   0,   0,   0,   0, 
-+    255, 255, 255, 255,   0,   0, 
-+      0,   0, 100,   2,   0,   0, 
-+     12,   0,   0,   0,   4,   0, 
-+      0,   0,   2,   0,   0,   0, 
-+     64,   2,   0,   0,   0,   0, 
-+      0,   0, 255, 255, 255, 255, 
-+      0,   0,   0,   0, 255, 255, 
-+    255, 255,   0,   0,   0,   0, 
-+    118,   2,   0,   0,  16,   0, 
-+      0,   0,   4,   0,   0,   0, 
-+      2,   0,   0,   0,  64,   2, 
-+      0,   0,   0,   0,   0,   0, 
-+    255, 255, 255, 255,   0,   0, 
-+      0,   0, 255, 255, 255, 255, 
-+      0,   0,   0,   0, 120, 101, 
-+     95,  97, 112, 112, 108, 121, 
-+     95, 103,  97, 109, 109,  97, 
-+     95, 115, 105, 122, 101,   0, 
-+    117, 105, 110, 116,  50,   0, 
-+    171, 171,   1,   0,  19,   0, 
-+      1,   0,   2,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0, 248,   1, 
-+      0,   0, 120, 101,  95,  99, 
-+    111, 108, 111, 114,  95, 115, 
-+     97, 116, 117, 114,  97, 116, 
-+    105, 111, 110,   0, 102, 108, 
-+    111,  97, 116,   0, 171, 171, 
-+      0,   0,   3,   0,   1,   0, 
-+      1,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,  56,   2,   0,   0, 
++      0,   0,  32,   2,   0,   0, 
 +    120, 101,  95,  99, 111, 108, 
-+    111, 114,  95,  99, 111, 110, 
-+    116, 114,  97, 115, 116,   0, 
-+    120, 101,  95,  99, 111, 108, 
-+    111, 114,  95,  98, 108,  97, 
-+     99, 107,   0,  77, 105,  99, 
-+    114, 111, 115, 111, 102, 116, 
-+     32,  40,  82,  41,  32,  72, 
-+     76,  83,  76,  32,  83, 104, 
-+     97, 100, 101, 114,  32,  67, 
-+    111, 109, 112, 105, 108, 101, 
-+    114,  32,  49,  48,  46,  49, 
-+      0, 171, 171, 171,  73,  83, 
-+     71,  78,   8,   0,   0,   0, 
-+      0,   0,   0,   0,   8,   0, 
-+      0,   0,  79,  83,  71,  78, 
++    111, 114,  95, 115,  97, 116, 
++    117, 114,  97, 116, 105, 111, 
++    110,   0, 102, 108, 111,  97, 
++    116,   0, 171, 171,   0,   0, 
++      3,   0,   1,   0,   1,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     96,   2,   0,   0, 120, 101, 
++     95,  99, 111, 108, 111, 114, 
++     95,  99, 111, 110, 116, 114, 
++     97, 115, 116,   0, 120, 101, 
++     95,  99, 111, 108, 111, 114, 
++     95,  98, 108,  97,  99, 107, 
++      0, 120, 101,  95,  99, 111, 
++    108, 111, 114,  95, 103,  97, 
++    109, 109,  97,   0,  77, 105, 
++     99, 114, 111, 115, 111, 102, 
++    116,  32,  40,  82,  41,  32, 
++     72,  76,  83,  76,  32,  83, 
++    104,  97, 100, 101, 114,  32, 
++     67, 111, 109, 112, 105, 108, 
++    101, 114,  32,  49,  48,  46, 
++     49,   0,  73,  83,  71,  78, 
 +      8,   0,   0,   0,   0,   0, 
 +      0,   0,   8,   0,   0,   0, 
-+     83,  72,  69,  88,  96,   3, 
-+      0,   0,  81,   0,   5,   0, 
-+    216,   0,   0,   0, 106,   8, 
-+      0,   1,  89,   0,   0,   7, 
-+     70, 142,  48,   0,   0,   0, 
++     79,  83,  71,  78,   8,   0, 
 +      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   2,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+     88,   8,   0,   7,  70, 126, 
++      8,   0,   0,   0,  83,  72, 
++     69,  88, 140,   6,   0,   0, 
++     81,   0,   5,   0, 163,   1, 
++      0,   0, 106,   8,   0,   1, 
++     89,   0,   0,   7,  70, 142, 
 +     48,   0,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
-+      0,   0,  85,  85,   0,   0, 
-+      0,   0,   0,   0,  88,  24, 
++      0,   0,   2,   0,   0,   0, 
++      0,   0,   0,   0,  88,   8, 
 +      0,   7,  70, 126,  48,   0, 
-+      1,   0,   0,   0,   1,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     68,  68,   0,   0,   0,   0, 
++      0,   0,  88,  24,   0,   7, 
++     70, 126,  48,   0,   1,   0, 
 +      0,   0,   1,   0,   0,   0, 
-+     85,  85,   0,   0,   0,   0, 
-+      0,   0, 156,  24,   0,   7, 
-+     70, 238,  49,   0,   0,   0, 
++      1,   0,   0,   0,  85,  85, 
 +      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,  17,  17, 
++    156,  24,   0,   7,  70, 238, 
++     49,   0,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
-+     95,   0,   0,   2,  50,   0, 
-+      2,   0, 104,   0,   0,   2, 
-+      2,   0,   0,   0, 155,   0, 
-+      0,   4,  16,   0,   0,   0, 
-+      8,   0,   0,   0,   1,   0, 
-+      0,   0,  80,   0,   0,   8, 
++      0,   0,  17,  17,   0,   0, 
++      0,   0,   0,   0,  95,   0, 
++      0,   2,  50,   0,   2,   0, 
++    104,   0,   0,   2,   3,   0, 
++      0,   0, 155,   0,   0,   4, 
++     16,   0,   0,   0,   8,   0, 
++      0,   0,   1,   0,   0,   0, 
++     80,   0,   0,   8,  50,   0, 
++     16,   0,   0,   0,   0,   0, 
++     70,   0,   2,   0,  70, 128, 
++     48,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  60,   0,   0,   7, 
++     18,   0,  16,   0,   0,   0, 
++      0,   0,  26,   0,  16,   0, 
++      0,   0,   0,   0,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++     31,   0,   4,   3,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++     62,   0,   0,   1,  21,   0, 
++      0,   1,  54,   0,   0,   4, 
 +     50,   0,  16,   0,   0,   0, 
 +      0,   0,  70,   0,   2,   0, 
-+     70, 128,  48,   0,   0,   0, 
++     54,   0,   0,   8, 194,   0, 
++     16,   0,   0,   0,   0,   0, 
++      2,  64,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,  60,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  45,   0,   0,   8, 
++    114,   0,  16,   0,   0,   0, 
++      0,   0,  70,  14,  16,   0, 
++      0,   0,   0,   0,  70, 126, 
++     32,   0,   1,   0,   0,   0, 
++      1,   0,   0,   0,  50,   0, 
++      0,  15, 114,   0,  16,   0, 
++      0,   0,   0,   0,  70,   2, 
++     16,   0,   0,   0,   0,   0, 
++      2,  64,   0,   0,   0, 192, 
++    127,  68,   0, 192, 127,  68, 
++      0, 192, 127,  68,   0,   0, 
++      0,   0,   2,  64,   0,   0, 
++      0,   0,   0,  63,   0,   0, 
++      0,  63,   0,   0,   0,  63, 
++      0,   0,   0,   0,  28,   0, 
++      0,   5, 114,   0,  16,   0, 
++      0,   0,   0,   0,  70,   2, 
++     16,   0,   0,   0,   0,   0, 
++     85,   0,   0,  10, 114,   0, 
++     16,   0,   1,   0,   0,   0, 
++     70,   2,  16,   0,   0,   0, 
++      0,   0,   2,  64,   0,   0, 
++      3,   0,   0,   0,   3,   0, 
++      0,   0,   3,   0,   0,   0, 
++      0,   0,   0,   0,  38,   0, 
++      0,   8,   0, 208,   0,   0, 
++    130,   0,  16,   0,   0,   0, 
++      0,   0,  10,   0,  16,   0, 
++      1,   0,   0,   0,   1,  64, 
++      0,   0,   3,   0,   0,   0, 
++     45,   0,   0,   8, 146,   0, 
++     16,   0,   1,   0,   0,   0, 
++    246,  15,  16,   0,   0,   0, 
++      0,   0, 134, 119,  32,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  86,   0,   0,   5, 
++    130,   0,  16,   0,   0,   0, 
++      0,   0,  10,   0,  16,   0, 
++      1,   0,   0,   0,   1,   0, 
++      0,  10, 114,   0,  16,   0, 
++      0,   0,   0,   0,  70,   2, 
++     16,   0,   0,   0,   0,   0, 
++      2,  64,   0,   0,   7,   0, 
++      0,   0,   7,   0,   0,   0, 
++      7,   0,   0,   0,   0,   0, 
++      0,   0,  38,   0,   0,   8, 
++      0, 208,   0,   0,  18,   0, 
++     16,   0,   0,   0,   0,   0, 
++     58,   0,  16,   0,   1,   0, 
++      0,   0,  10,   0,  16,   0, 
++      0,   0,   0,   0,  86,   0, 
++      0,   5,  18,   0,  16,   0, 
++      0,   0,   0,   0,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++     50,   0,   0,   9,  18,   0, 
++     16,   0,   0,   0,   0,   0, 
++     10,   0,  16,   0,   0,   0, 
++      0,   0,   1,  64,   0,   0, 
++      0,   0,   0,  62,  58,   0, 
++     16,   0,   0,   0,   0,   0, 
++     56,   0,   0,   7,  18,   0, 
++     16,   0,   0,   0,   0,   0, 
++     10,   0,  16,   0,   0,   0, 
++      0,   0,   1,  64,   0,   0, 
++      8,  32, 128,  55,  51,   0, 
 +      0,   7,  18,   0,  16,   0, 
++      2,   0,   0,   0,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++      1,  64,   0,   0,   0,   0, 
++    128,  63,  35,   0,   0,  15, 
++    146,   0,  16,   0,   0,   0, 
++      0,   0,  86,   9,  16,   0, 
++      1,   0,   0,   0,   2,  64, 
++      0,   0,   3,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   3,   0,   0,   0, 
++      2,  64,   0,   0,   1,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   2,   0, 
++      0,   0,  45,   0,   0,   8, 
++     50,   0,  16,   0,   1,   0, 
++      0,   0,   6,   0,  16,   0, 
++      0,   0,   0,   0,  70, 126, 
++     32,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,  86,   0, 
++      0,   5,  18,   0,  16,   0, 
++      0,   0,   0,   0,  10,   0, 
++     16,   0,   1,   0,   0,   0, 
++     38,   0,   0,   8,   0, 208, 
++      0,   0,  34,   0,  16,   0, 
 +      0,   0,   0,   0,  26,   0, 
 +     16,   0,   0,   0,   0,   0, 
-+     10,   0,  16,   0,   0,   0, 
-+      0,   0,  31,   0,   4,   3, 
-+     10,   0,  16,   0,   0,   0, 
-+      0,   0,  62,   0,   0,   1, 
-+     21,   0,   0,   1,  54,   0, 
-+      0,   4,  50,   0,  16,   0, 
++     26,   0,  16,   0,   1,   0, 
++      0,   0,  86,   0,   0,   5, 
++     34,   0,  16,   0,   0,   0, 
++      0,   0,  26,   0,  16,   0, 
++      0,   0,   0,   0,  50,   0, 
++      0,   9,  18,   0,  16,   0, 
++      0,   0,   0,   0,  26,   0, 
++     16,   0,   0,   0,   0,   0, 
++      1,  64,   0,   0,   0,   0, 
++      0,  62,  10,   0,  16,   0, 
++      0,   0,   0,   0,  56,   0, 
++      0,   7,  18,   0,  16,   0, 
++      0,   0,   0,   0,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++      1,  64,   0,   0,   8,  32, 
++    128,  55,  51,   0,   0,   7, 
++     34,   0,  16,   0,   2,   0, 
++      0,   0,  10,   0,  16,   0, 
++      0,   0,   0,   0,   1,  64, 
++      0,   0,   0,   0, 128,  63, 
++     45,   0,   0,   8,  50,   0, 
++     16,   0,   0,   0,   0,   0, 
++    246,  15,  16,   0,   0,   0, 
++      0,   0,  70, 126,  32,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  38,   0,   0,   8, 
++      0, 208,   0,   0,  34,   0, 
++     16,   0,   0,   0,   0,   0, 
++     26,   0,  16,   0,   0,   0, 
++      0,   0,  42,   0,  16,   0, 
++      0,   0,   0,   0,  86,   0, 
++      0,   5,  50,   0,  16,   0, 
 +      0,   0,   0,   0,  70,   0, 
-+      2,   0,  54,   0,   0,   8, 
-+    194,   0,  16,   0,   0,   0, 
-+      0,   0,   2,  64,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,  45,   0, 
-+      0,   8, 114,   0,  16,   0, 
-+      0,   0,   0,   0,  70,  14, 
 +     16,   0,   0,   0,   0,   0, 
-+     70, 126,  32,   0,   1,   0, 
-+      0,   0,   1,   0,   0,   0, 
-+     50,   0,   0,  15, 114,   0, 
++     50,   0,   0,   9,  18,   0, 
 +     16,   0,   0,   0,   0,   0, 
-+     70,   2,  16,   0,   0,   0, 
-+      0,   0,   2,  64,   0,   0, 
-+      0,   0, 127,  67,   0,   0, 
-+    127,  67,   0,   0, 127,  67, 
-+      0,   0,   0,   0,   2,  64, 
-+      0,   0,   0,   0,   0,  63, 
-+      0,   0,   0,  63,   0,   0, 
-+      0,  63,   0,   0,   0,   0, 
-+     28,   0,   0,   5, 114,   0, 
++     26,   0,  16,   0,   0,   0, 
++      0,   0,   1,  64,   0,   0, 
++      0,   0,   0,  62,  10,   0, 
 +     16,   0,   0,   0,   0,   0, 
-+     70,   2,  16,   0,   0,   0, 
-+      0,   0,  45,   0,   0,   8, 
-+     18,   0,  16,   0,   1,   0, 
-+      0,   0,   6,   0,  16,   0, 
-+      0,   0,   0,   0,  38, 125, 
-+     32,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,  45,   0, 
-+      0,   8,  34,   0,  16,   0, 
-+      1,   0,   0,   0,  86,   5, 
++     56,   0,   0,   7,  18,   0, 
 +     16,   0,   0,   0,   0,   0, 
-+     70, 126,  32,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+     45,   0,   0,   8,  66,   0, 
-+     16,   0,   1,   0,   0,   0, 
-+    166,  10,  16,   0,   0,   0, 
-+      0,   0, 150, 124,  32,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,  10, 
++     10,   0,  16,   0,   0,   0, 
++      0,   0,   1,  64,   0,   0, 
++      8,  32, 128,  55,  51,   0, 
++      0,   7,  66,   0,  16,   0, 
++      2,   0,   0,   0,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++      1,  64,   0,   0,   0,   0, 
++    128,  63,   0,   0,   0,  10, 
 +    114,   0,  16,   0,   0,   0, 
 +      0,   0,  70,   2,  16,   0, 
-+      1,   0,   0,   0,   6, 128, 
++      2,   0,   0,   0,   6, 128, 
 +     48, 128,  65,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
 +      0,   0,   1,   0,   0,   0, 
@@ -5572,7 +4700,35 @@ index 0000000..05625ab
 +      0,   0,   2,  64,   0,   0, 
 +      0,   0, 128,  62,   0,   0, 
 +    128,  62,   0,   0, 128,  62, 
-+      0,   0,   0,   0,  54,   0, 
++      0,   0,   0,   0,  57,   0, 
++      0,   9,  18,   0,  16,   0, 
++      1,   0,   0,   0,  26, 128, 
++     48,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   1,   0, 
++      0,   0,   1,  64,   0,   0, 
++      0,   0, 128,  63,  31,   0, 
++      4,   3,  10,   0,  16,   0, 
++      1,   0,   0,   0,  14,   0, 
++      0,  12,  18,   0,  16,   0, 
++      1,   0,   0,   0,   2,  64, 
++      0,   0,   0,   0, 128,  63, 
++      0,   0, 128,  63,   0,   0, 
++    128,  63,   0,   0, 128,  63, 
++     26, 128,  48,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      1,   0,   0,   0,  47,   0, 
++      0,   5, 226,   0,  16,   0, 
++      1,   0,   0,   0,   6,   9, 
++     16,   0,   0,   0,   0,   0, 
++     56,   0,   0,   7, 114,   0, 
++     16,   0,   1,   0,   0,   0, 
++    150,   7,  16,   0,   1,   0, 
++      0,   0,   6,   0,  16,   0, 
++      1,   0,   0,   0,  25,   0, 
++      0,   5, 114,   0,  16,   0, 
++      0,   0,   0,   0,  70,   2, 
++     16,   0,   1,   0,   0,   0, 
++     21,   0,   0,   1,  54,   0, 
 +      0,   5, 130,   0,  16,   0, 
 +      0,   0,   0,   0,   1,  64, 
 +      0,   0,   0,   0, 128,  63, 
@@ -5582,13 +4738,13 @@ index 0000000..05625ab
 +      2,   0,  70,  14,  16,   0, 
 +      0,   0,   0,   0,  62,   0, 
 +      0,   1,  83,  84,  65,  84, 
-+    148,   0,   0,   0,  24,   0, 
-+      0,   0,   2,   0,   0,   0, 
++    148,   0,   0,   0,  52,   0, 
++      0,   0,   3,   0,   0,   0, 
 +      0,   0,   0,   0,   1,   0, 
-+      0,   0,   9,   0,   0,   0, 
-+      0,   0,   0,   0,   2,   0, 
++      0,   0,  23,   0,   0,   0, 
++      5,   0,   0,   0,   4,   0, 
 +      0,   0,   2,   0,   0,   0, 
-+      1,   0,   0,   0,   0,   0, 
++      2,   0,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
@@ -5596,7 +4752,7 @@ index 0000000..05625ab
 +      0,   0,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
 +      0,   0,   3,   0,   0,   0, 
-+      0,   0,   0,   0,   1,   0, 
++      0,   0,   0,   0,   6,   0, 
 +      0,   0,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
@@ -5609,12 +4765,12 @@ index 0000000..05625ab
 +      0,   0,   0,   0,   1,   0, 
 +      0,   0
 +};
-diff --git a/src/graphics/shaders/bytecode/d3d12_5_1/apply_gamma_table_fxaa_luma_color_cs.h b/src/graphics/shaders/bytecode/d3d12_5_1/apply_gamma_table_fxaa_luma_color_cs.h
+diff --git a/src/graphics/shaders/bytecode/d3d12_5_1/apply_gamma_pwl_fxaa_luma_color_cs.h b/src/graphics/shaders/bytecode/d3d12_5_1/apply_gamma_pwl_fxaa_luma_color_cs.h
 new file mode 100644
-index 0000000..8e64187
+index 0000000..333b1ab
 --- /dev/null
-+++ b/src/graphics/shaders/bytecode/d3d12_5_1/apply_gamma_table_fxaa_luma_color_cs.h
-@@ -0,0 +1,384 @@
++++ b/src/graphics/shaders/bytecode/d3d12_5_1/apply_gamma_pwl_fxaa_luma_color_cs.h
+@@ -0,0 +1,557 @@
 +#if 0
 +//
 +// Generated by Microsoft (R) HLSL Shader Compiler 10.1
@@ -5629,6 +4785,7 @@ index 0000000..8e64187
 +//   float xe_color_saturation;         // Offset:    8 Size:     4
 +//   float xe_color_contrast;           // Offset:   12 Size:     4
 +//   float xe_color_black;              // Offset:   16 Size:     4
++//   float xe_color_gamma;              // Offset:   20 Size:     4
 +//
 +// }
 +//
@@ -5637,7 +4794,7 @@ index 0000000..8e64187
 +//
 +// Name                                 Type  Format         Dim      ID      HLSL Bind  Count
 +// ------------------------------ ---------- ------- ----------- ------- -------------- ------
-+// xe_apply_gamma_ramp               texture  float4         buf      T0             t0      1 
++// xe_apply_gamma_ramp               texture   uint4         buf      T0             t0      1 
 +// xe_apply_gamma_source             texture  float4          2d      T1             t1      1 
 +// xe_apply_gamma_dest                   UAV  float4          2d      U0             u0      1 
 +// push_consts_xe                    cbuffer      NA          NA     CB0            cb0      1 
@@ -5658,11 +4815,11 @@ index 0000000..8e64187
 +cs_5_1
 +dcl_globalFlags refactoringAllowed
 +dcl_constantbuffer CB0[0:0][2], immediateIndexed, space=0
-+dcl_resource_buffer (float,float,float,float) T0[0:0], space=0
++dcl_resource_buffer (uint,uint,uint,uint) T0[0:0], space=0
 +dcl_resource_texture2d (float,float,float,float) T1[1:1], space=0
 +dcl_uav_typed_texture2d (float,float,float,float) U0[0:0], space=0
 +dcl_input vThreadID.xy
-+dcl_temps 2
++dcl_temps 3
 +dcl_thread_group 16, 8, 1
 +uge r0.xy, vThreadID.xyxx, CB0[0][0].xyxx
 +or r0.x, r0.y, r0.x
@@ -5672,12 +4829,33 @@ index 0000000..8e64187
 +mov r0.xy, vThreadID.xyxx
 +mov r0.zw, l(0,0,0,0)
 +ld r0.xyz, r0.xyzw, T1[1].xyzw
-+mad r0.xyz, r0.xyzx, l(255.000000, 255.000000, 255.000000, 0.000000), l(0.500000, 0.500000, 0.500000, 0.000000)
++mad r0.xyz, r0.xyzx, l(1023.000000, 1023.000000, 1023.000000, 0.000000), l(0.500000, 0.500000, 0.500000, 0.000000)
 +ftou r0.xyz, r0.xyzx
-+ld r1.x, r0.xxxx, T0[0].zxyw
-+ld r1.y, r0.yyyy, T0[0].xyzw
-+ld r1.z, r0.zzzz, T0[0].yzxw
-+add r0.xyz, r1.xyzx, -CB0[0][1].xxxx
++ushr r1.xyz, r0.xyzx, l(3, 3, 3, 0)
++imul null, r0.w, r1.x, l(3)
++ld r1.xw, r0.wwww, T0[0].xzwy
++utof r0.w, r1.x
++and r0.xyz, r0.xyzx, l(7, 7, 7, 0)
++imul null, r0.x, r1.w, r0.x
++utof r0.x, r0.x
++mad r0.x, r0.x, l(0.125000), r0.w
++mul r0.x, r0.x, l(0.000015)
++min r2.x, r0.x, l(1.000000)
++imad r0.xw, r1.yyyz, l(3, 0, 0, 3), l(1, 0, 0, 2)
++ld r1.xy, r0.xxxx, T0[0].xyzw
++utof r0.x, r1.x
++imul null, r0.y, r0.y, r1.y
++utof r0.y, r0.y
++mad r0.x, r0.y, l(0.125000), r0.x
++mul r0.x, r0.x, l(0.000015)
++min r2.y, r0.x, l(1.000000)
++ld r0.xy, r0.wwww, T0[0].xyzw
++imul null, r0.y, r0.y, r0.z
++utof r0.xy, r0.xyxx
++mad r0.x, r0.y, l(0.125000), r0.x
++mul r0.x, r0.x, l(0.000015)
++min r2.z, r0.x, l(1.000000)
++add r0.xyz, r2.xyzx, -CB0[0][1].xxxx
 +add r0.w, -CB0[0][1].x, l(1.000000)
 +div_sat r0.xyz, r0.xyzx, r0.wwww
 +dp3 r0.w, r0.xyzx, l(0.299000, 0.587000, 0.114000, 0.000000)
@@ -5685,36 +4863,43 @@ index 0000000..8e64187
 +mad r0.xyz, r0.xyzx, CB0[0][0].zzzz, r0.wwww
 +add r0.xyz, r0.xyzx, l(-0.250000, -0.250000, -0.250000, 0.000000)
 +mad_sat r0.xyz, r0.xyzx, CB0[0][0].wwww, l(0.250000, 0.250000, 0.250000, 0.000000)
++ne r1.x, CB0[0][1].y, l(1.000000)
++if_nz r1.x
++  div r1.x, l(1.000000, 1.000000, 1.000000, 1.000000), CB0[0][1].y
++  log r1.yzw, r0.xxyz
++  mul r1.xyz, r1.yzwy, r1.xxxx
++  exp r0.xyz, r1.xyzx
++endif 
 +dp3 r0.w, r0.xyzx, l(0.299000, 0.587000, 0.114000, 0.000000)
 +store_uav_typed U0[0].xyzw, vThreadID.xyyy, r0.xyzw
 +ret 
-+// Approximately 24 instruction slots used
++// Approximately 52 instruction slots used
 +#endif
 +
-+const BYTE apply_gamma_table_fxaa_luma_color_cs[] =
++const BYTE apply_gamma_pwl_fxaa_luma_color_cs[] =
 +{
-+     68,  88,  66,  67,  11, 137, 
-+    128,  19,  28, 155, 107, 234, 
-+    131,  67,  34, 138, 148, 126, 
-+     20, 170,   1,   0,   0,   0, 
-+     36,   7,   0,   0,   5,   0, 
++     68,  88,  66,  67, 198, 224, 
++     83, 224, 168, 123, 157, 188, 
++    178, 221, 243,  60, 239,   0, 
++    126,  32,   1,   0,   0,   0, 
++    132,  10,   0,   0,   5,   0, 
 +      0,   0,  52,   0,   0,   0, 
-+    236,   2,   0,   0, 252,   2, 
-+      0,   0,  12,   3,   0,   0, 
-+    136,   6,   0,   0,  82,  68, 
-+     69,  70, 176,   2,   0,   0, 
++     32,   3,   0,   0,  48,   3, 
++      0,   0,  64,   3,   0,   0, 
++    232,   9,   0,   0,  82,  68, 
++     69,  70, 228,   2,   0,   0, 
 +      1,   0,   0,   0,  44,   1, 
 +      0,   0,   4,   0,   0,   0, 
 +     60,   0,   0,   0,   1,   5, 
 +     83,  67,   0, 133,   0,   0, 
-+    133,   2,   0,   0,  19,  19, 
++    188,   2,   0,   0,  19,  19, 
 +     68,  37,  60,   0,   0,   0, 
 +     24,   0,   0,   0,  40,   0, 
 +      0,   0,  40,   0,   0,   0, 
 +     36,   0,   0,   0,  12,   0, 
 +      0,   0,   0,   0,   0,   0, 
 +    220,   0,   0,   0,   2,   0, 
-+      0,   0,   5,   0,   0,   0, 
++      0,   0,   4,   0,   0,   0, 
 +      1,   0,   0,   0, 255, 255, 
 +    255, 255,   0,   0,   0,   0, 
 +      1,   0,   0,   0,  12,   0, 
@@ -5753,163 +4938,279 @@ index 0000000..8e64187
 +    112, 117, 115, 104,  95,  99, 
 +    111, 110, 115, 116, 115,  95, 
 +    120, 101,   0, 171, 171, 171, 
-+     26,   1,   0,   0,   4,   0, 
++     26,   1,   0,   0,   5,   0, 
 +      0,   0,  68,   1,   0,   0, 
 +     32,   0,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
-+    228,   1,   0,   0,   0,   0, 
++     12,   2,   0,   0,   0,   0, 
 +      0,   0,   8,   0,   0,   0, 
-+      2,   0,   0,   0,   0,   2, 
++      2,   0,   0,   0,  40,   2, 
 +      0,   0,   0,   0,   0,   0, 
 +    255, 255, 255, 255,   0,   0, 
 +      0,   0, 255, 255, 255, 255, 
-+      0,   0,   0,   0,  36,   2, 
++      0,   0,   0,   0,  76,   2, 
 +      0,   0,   8,   0,   0,   0, 
 +      4,   0,   0,   0,   2,   0, 
-+      0,   0,  64,   2,   0,   0, 
++      0,   0, 104,   2,   0,   0, 
 +      0,   0,   0,   0, 255, 255, 
 +    255, 255,   0,   0,   0,   0, 
 +    255, 255, 255, 255,   0,   0, 
-+      0,   0, 100,   2,   0,   0, 
++      0,   0, 140,   2,   0,   0, 
 +     12,   0,   0,   0,   4,   0, 
 +      0,   0,   2,   0,   0,   0, 
-+     64,   2,   0,   0,   0,   0, 
++    104,   2,   0,   0,   0,   0, 
 +      0,   0, 255, 255, 255, 255, 
 +      0,   0,   0,   0, 255, 255, 
 +    255, 255,   0,   0,   0,   0, 
-+    118,   2,   0,   0,  16,   0, 
++    158,   2,   0,   0,  16,   0, 
 +      0,   0,   4,   0,   0,   0, 
-+      2,   0,   0,   0,  64,   2, 
++      2,   0,   0,   0, 104,   2, 
 +      0,   0,   0,   0,   0,   0, 
 +    255, 255, 255, 255,   0,   0, 
 +      0,   0, 255, 255, 255, 255, 
-+      0,   0,   0,   0, 120, 101, 
-+     95,  97, 112, 112, 108, 121, 
-+     95, 103,  97, 109, 109,  97, 
-+     95, 115, 105, 122, 101,   0, 
-+    117, 105, 110, 116,  50,   0, 
-+    171, 171,   1,   0,  19,   0, 
-+      1,   0,   2,   0,   0,   0, 
++      0,   0,   0,   0, 173,   2, 
++      0,   0,  20,   0,   0,   0, 
++      4,   0,   0,   0,   2,   0, 
++      0,   0, 104,   2,   0,   0, 
++      0,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0, 120, 101,  95,  97, 
++    112, 112, 108, 121,  95, 103, 
++     97, 109, 109,  97,  95, 115, 
++    105, 122, 101,   0, 117, 105, 
++    110, 116,  50,   0, 171, 171, 
++      1,   0,  19,   0,   1,   0, 
++      2,   0,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0, 248,   1, 
-+      0,   0, 120, 101,  95,  99, 
-+    111, 108, 111, 114,  95, 115, 
-+     97, 116, 117, 114,  97, 116, 
-+    105, 111, 110,   0, 102, 108, 
-+    111,  97, 116,   0, 171, 171, 
-+      0,   0,   3,   0,   1,   0, 
-+      1,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,  56,   2,   0,   0, 
++      0,   0,  32,   2,   0,   0, 
 +    120, 101,  95,  99, 111, 108, 
-+    111, 114,  95,  99, 111, 110, 
-+    116, 114,  97, 115, 116,   0, 
-+    120, 101,  95,  99, 111, 108, 
-+    111, 114,  95,  98, 108,  97, 
-+     99, 107,   0,  77, 105,  99, 
-+    114, 111, 115, 111, 102, 116, 
-+     32,  40,  82,  41,  32,  72, 
-+     76,  83,  76,  32,  83, 104, 
-+     97, 100, 101, 114,  32,  67, 
-+    111, 109, 112, 105, 108, 101, 
-+    114,  32,  49,  48,  46,  49, 
-+      0, 171, 171, 171,  73,  83, 
-+     71,  78,   8,   0,   0,   0, 
-+      0,   0,   0,   0,   8,   0, 
-+      0,   0,  79,  83,  71,  78, 
++    111, 114,  95, 115,  97, 116, 
++    117, 114,  97, 116, 105, 111, 
++    110,   0, 102, 108, 111,  97, 
++    116,   0, 171, 171,   0,   0, 
++      3,   0,   1,   0,   1,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     96,   2,   0,   0, 120, 101, 
++     95,  99, 111, 108, 111, 114, 
++     95,  99, 111, 110, 116, 114, 
++     97, 115, 116,   0, 120, 101, 
++     95,  99, 111, 108, 111, 114, 
++     95,  98, 108,  97,  99, 107, 
++      0, 120, 101,  95,  99, 111, 
++    108, 111, 114,  95, 103,  97, 
++    109, 109,  97,   0,  77, 105, 
++     99, 114, 111, 115, 111, 102, 
++    116,  32,  40,  82,  41,  32, 
++     72,  76,  83,  76,  32,  83, 
++    104,  97, 100, 101, 114,  32, 
++     67, 111, 109, 112, 105, 108, 
++    101, 114,  32,  49,  48,  46, 
++     49,   0,  73,  83,  71,  78, 
 +      8,   0,   0,   0,   0,   0, 
 +      0,   0,   8,   0,   0,   0, 
-+     83,  72,  69,  88, 116,   3, 
-+      0,   0,  81,   0,   5,   0, 
-+    221,   0,   0,   0, 106,   8, 
-+      0,   1,  89,   0,   0,   7, 
-+     70, 142,  48,   0,   0,   0, 
++     79,  83,  71,  78,   8,   0, 
 +      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   2,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+     88,   8,   0,   7,  70, 126, 
++      8,   0,   0,   0,  83,  72, 
++     69,  88, 160,   6,   0,   0, 
++     81,   0,   5,   0, 168,   1, 
++      0,   0, 106,   8,   0,   1, 
++     89,   0,   0,   7,  70, 142, 
 +     48,   0,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
-+      0,   0,  85,  85,   0,   0, 
-+      0,   0,   0,   0,  88,  24, 
++      0,   0,   2,   0,   0,   0, 
++      0,   0,   0,   0,  88,   8, 
 +      0,   7,  70, 126,  48,   0, 
-+      1,   0,   0,   0,   1,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     68,  68,   0,   0,   0,   0, 
++      0,   0,  88,  24,   0,   7, 
++     70, 126,  48,   0,   1,   0, 
 +      0,   0,   1,   0,   0,   0, 
-+     85,  85,   0,   0,   0,   0, 
-+      0,   0, 156,  24,   0,   7, 
-+     70, 238,  49,   0,   0,   0, 
++      1,   0,   0,   0,  85,  85, 
 +      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,  85,  85, 
++    156,  24,   0,   7,  70, 238, 
++     49,   0,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
-+     95,   0,   0,   2,  50,   0, 
-+      2,   0, 104,   0,   0,   2, 
-+      2,   0,   0,   0, 155,   0, 
-+      0,   4,  16,   0,   0,   0, 
-+      8,   0,   0,   0,   1,   0, 
-+      0,   0,  80,   0,   0,   8, 
++      0,   0,  85,  85,   0,   0, 
++      0,   0,   0,   0,  95,   0, 
++      0,   2,  50,   0,   2,   0, 
++    104,   0,   0,   2,   3,   0, 
++      0,   0, 155,   0,   0,   4, 
++     16,   0,   0,   0,   8,   0, 
++      0,   0,   1,   0,   0,   0, 
++     80,   0,   0,   8,  50,   0, 
++     16,   0,   0,   0,   0,   0, 
++     70,   0,   2,   0,  70, 128, 
++     48,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  60,   0,   0,   7, 
++     18,   0,  16,   0,   0,   0, 
++      0,   0,  26,   0,  16,   0, 
++      0,   0,   0,   0,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++     31,   0,   4,   3,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++     62,   0,   0,   1,  21,   0, 
++      0,   1,  54,   0,   0,   4, 
 +     50,   0,  16,   0,   0,   0, 
 +      0,   0,  70,   0,   2,   0, 
-+     70, 128,  48,   0,   0,   0, 
++     54,   0,   0,   8, 194,   0, 
++     16,   0,   0,   0,   0,   0, 
++      2,  64,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,  60,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  45,   0,   0,   8, 
++    114,   0,  16,   0,   0,   0, 
++      0,   0,  70,  14,  16,   0, 
++      0,   0,   0,   0,  70, 126, 
++     32,   0,   1,   0,   0,   0, 
++      1,   0,   0,   0,  50,   0, 
++      0,  15, 114,   0,  16,   0, 
++      0,   0,   0,   0,  70,   2, 
++     16,   0,   0,   0,   0,   0, 
++      2,  64,   0,   0,   0, 192, 
++    127,  68,   0, 192, 127,  68, 
++      0, 192, 127,  68,   0,   0, 
++      0,   0,   2,  64,   0,   0, 
++      0,   0,   0,  63,   0,   0, 
++      0,  63,   0,   0,   0,  63, 
++      0,   0,   0,   0,  28,   0, 
++      0,   5, 114,   0,  16,   0, 
++      0,   0,   0,   0,  70,   2, 
++     16,   0,   0,   0,   0,   0, 
++     85,   0,   0,  10, 114,   0, 
++     16,   0,   1,   0,   0,   0, 
++     70,   2,  16,   0,   0,   0, 
++      0,   0,   2,  64,   0,   0, 
++      3,   0,   0,   0,   3,   0, 
++      0,   0,   3,   0,   0,   0, 
++      0,   0,   0,   0,  38,   0, 
++      0,   8,   0, 208,   0,   0, 
++    130,   0,  16,   0,   0,   0, 
++      0,   0,  10,   0,  16,   0, 
++      1,   0,   0,   0,   1,  64, 
++      0,   0,   3,   0,   0,   0, 
++     45,   0,   0,   8, 146,   0, 
++     16,   0,   1,   0,   0,   0, 
++    246,  15,  16,   0,   0,   0, 
++      0,   0, 134, 119,  32,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  86,   0,   0,   5, 
++    130,   0,  16,   0,   0,   0, 
++      0,   0,  10,   0,  16,   0, 
++      1,   0,   0,   0,   1,   0, 
++      0,  10, 114,   0,  16,   0, 
++      0,   0,   0,   0,  70,   2, 
++     16,   0,   0,   0,   0,   0, 
++      2,  64,   0,   0,   7,   0, 
++      0,   0,   7,   0,   0,   0, 
++      7,   0,   0,   0,   0,   0, 
++      0,   0,  38,   0,   0,   8, 
++      0, 208,   0,   0,  18,   0, 
++     16,   0,   0,   0,   0,   0, 
++     58,   0,  16,   0,   1,   0, 
++      0,   0,  10,   0,  16,   0, 
++      0,   0,   0,   0,  86,   0, 
++      0,   5,  18,   0,  16,   0, 
++      0,   0,   0,   0,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++     50,   0,   0,   9,  18,   0, 
++     16,   0,   0,   0,   0,   0, 
++     10,   0,  16,   0,   0,   0, 
++      0,   0,   1,  64,   0,   0, 
++      0,   0,   0,  62,  58,   0, 
++     16,   0,   0,   0,   0,   0, 
++     56,   0,   0,   7,  18,   0, 
++     16,   0,   0,   0,   0,   0, 
++     10,   0,  16,   0,   0,   0, 
++      0,   0,   1,  64,   0,   0, 
++      8,  32, 128,  55,  51,   0, 
 +      0,   7,  18,   0,  16,   0, 
++      2,   0,   0,   0,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++      1,  64,   0,   0,   0,   0, 
++    128,  63,  35,   0,   0,  15, 
++    146,   0,  16,   0,   0,   0, 
++      0,   0,  86,   9,  16,   0, 
++      1,   0,   0,   0,   2,  64, 
++      0,   0,   3,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   3,   0,   0,   0, 
++      2,  64,   0,   0,   1,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   2,   0, 
++      0,   0,  45,   0,   0,   8, 
++     50,   0,  16,   0,   1,   0, 
++      0,   0,   6,   0,  16,   0, 
++      0,   0,   0,   0,  70, 126, 
++     32,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,  86,   0, 
++      0,   5,  18,   0,  16,   0, 
++      0,   0,   0,   0,  10,   0, 
++     16,   0,   1,   0,   0,   0, 
++     38,   0,   0,   8,   0, 208, 
++      0,   0,  34,   0,  16,   0, 
 +      0,   0,   0,   0,  26,   0, 
 +     16,   0,   0,   0,   0,   0, 
-+     10,   0,  16,   0,   0,   0, 
-+      0,   0,  31,   0,   4,   3, 
-+     10,   0,  16,   0,   0,   0, 
-+      0,   0,  62,   0,   0,   1, 
-+     21,   0,   0,   1,  54,   0, 
-+      0,   4,  50,   0,  16,   0, 
++     26,   0,  16,   0,   1,   0, 
++      0,   0,  86,   0,   0,   5, 
++     34,   0,  16,   0,   0,   0, 
++      0,   0,  26,   0,  16,   0, 
++      0,   0,   0,   0,  50,   0, 
++      0,   9,  18,   0,  16,   0, 
++      0,   0,   0,   0,  26,   0, 
++     16,   0,   0,   0,   0,   0, 
++      1,  64,   0,   0,   0,   0, 
++      0,  62,  10,   0,  16,   0, 
++      0,   0,   0,   0,  56,   0, 
++      0,   7,  18,   0,  16,   0, 
++      0,   0,   0,   0,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++      1,  64,   0,   0,   8,  32, 
++    128,  55,  51,   0,   0,   7, 
++     34,   0,  16,   0,   2,   0, 
++      0,   0,  10,   0,  16,   0, 
++      0,   0,   0,   0,   1,  64, 
++      0,   0,   0,   0, 128,  63, 
++     45,   0,   0,   8,  50,   0, 
++     16,   0,   0,   0,   0,   0, 
++    246,  15,  16,   0,   0,   0, 
++      0,   0,  70, 126,  32,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  38,   0,   0,   8, 
++      0, 208,   0,   0,  34,   0, 
++     16,   0,   0,   0,   0,   0, 
++     26,   0,  16,   0,   0,   0, 
++      0,   0,  42,   0,  16,   0, 
++      0,   0,   0,   0,  86,   0, 
++      0,   5,  50,   0,  16,   0, 
 +      0,   0,   0,   0,  70,   0, 
-+      2,   0,  54,   0,   0,   8, 
-+    194,   0,  16,   0,   0,   0, 
-+      0,   0,   2,  64,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,  45,   0, 
-+      0,   8, 114,   0,  16,   0, 
-+      0,   0,   0,   0,  70,  14, 
 +     16,   0,   0,   0,   0,   0, 
-+     70, 126,  32,   0,   1,   0, 
-+      0,   0,   1,   0,   0,   0, 
-+     50,   0,   0,  15, 114,   0, 
++     50,   0,   0,   9,  18,   0, 
 +     16,   0,   0,   0,   0,   0, 
-+     70,   2,  16,   0,   0,   0, 
-+      0,   0,   2,  64,   0,   0, 
-+      0,   0, 127,  67,   0,   0, 
-+    127,  67,   0,   0, 127,  67, 
-+      0,   0,   0,   0,   2,  64, 
-+      0,   0,   0,   0,   0,  63, 
-+      0,   0,   0,  63,   0,   0, 
-+      0,  63,   0,   0,   0,   0, 
-+     28,   0,   0,   5, 114,   0, 
++     26,   0,  16,   0,   0,   0, 
++      0,   0,   1,  64,   0,   0, 
++      0,   0,   0,  62,  10,   0, 
 +     16,   0,   0,   0,   0,   0, 
-+     70,   2,  16,   0,   0,   0, 
-+      0,   0,  45,   0,   0,   8, 
-+     18,   0,  16,   0,   1,   0, 
-+      0,   0,   6,   0,  16,   0, 
-+      0,   0,   0,   0,  38, 125, 
-+     32,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,  45,   0, 
-+      0,   8,  34,   0,  16,   0, 
-+      1,   0,   0,   0,  86,   5, 
++     56,   0,   0,   7,  18,   0, 
 +     16,   0,   0,   0,   0,   0, 
-+     70, 126,  32,   0,   0,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+     45,   0,   0,   8,  66,   0, 
-+     16,   0,   1,   0,   0,   0, 
-+    166,  10,  16,   0,   0,   0, 
-+      0,   0, 150, 124,  32,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      0,   0,   0,   0,   0,  10, 
++     10,   0,  16,   0,   0,   0, 
++      0,   0,   1,  64,   0,   0, 
++      8,  32, 128,  55,  51,   0, 
++      0,   7,  66,   0,  16,   0, 
++      2,   0,   0,   0,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++      1,  64,   0,   0,   0,   0, 
++    128,  63,   0,   0,   0,  10, 
 +    114,   0,  16,   0,   0,   0, 
 +      0,   0,  70,   2,  16,   0, 
-+      1,   0,   0,   0,   6, 128, 
++      2,   0,   0,   0,   6, 128, 
 +     48, 128,  65,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
 +      0,   0,   1,   0,   0,   0, 
@@ -5959,7 +5260,35 @@ index 0000000..8e64187
 +      0,   0,   2,  64,   0,   0, 
 +      0,   0, 128,  62,   0,   0, 
 +    128,  62,   0,   0, 128,  62, 
-+      0,   0,   0,   0,  16,   0, 
++      0,   0,   0,   0,  57,   0, 
++      0,   9,  18,   0,  16,   0, 
++      1,   0,   0,   0,  26, 128, 
++     48,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   1,   0, 
++      0,   0,   1,  64,   0,   0, 
++      0,   0, 128,  63,  31,   0, 
++      4,   3,  10,   0,  16,   0, 
++      1,   0,   0,   0,  14,   0, 
++      0,  12,  18,   0,  16,   0, 
++      1,   0,   0,   0,   2,  64, 
++      0,   0,   0,   0, 128,  63, 
++      0,   0, 128,  63,   0,   0, 
++    128,  63,   0,   0, 128,  63, 
++     26, 128,  48,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      1,   0,   0,   0,  47,   0, 
++      0,   5, 226,   0,  16,   0, 
++      1,   0,   0,   0,   6,   9, 
++     16,   0,   0,   0,   0,   0, 
++     56,   0,   0,   7, 114,   0, 
++     16,   0,   1,   0,   0,   0, 
++    150,   7,  16,   0,   1,   0, 
++      0,   0,   6,   0,  16,   0, 
++      1,   0,   0,   0,  25,   0, 
++      0,   5, 114,   0,  16,   0, 
++      0,   0,   0,   0,  70,   2, 
++     16,   0,   1,   0,   0,   0, 
++     21,   0,   0,   1,  16,   0, 
 +      0,  10, 130,   0,  16,   0, 
 +      0,   0,   0,   0,  70,   2, 
 +     16,   0,   0,   0,   0,   0, 
@@ -5973,12 +5302,12 @@ index 0000000..8e64187
 +     16,   0,   0,   0,   0,   0, 
 +     62,   0,   0,   1,  83,  84, 
 +     65,  84, 148,   0,   0,   0, 
-+     24,   0,   0,   0,   2,   0, 
++     52,   0,   0,   0,   3,   0, 
 +      0,   0,   0,   0,   0,   0, 
-+      1,   0,   0,   0,  10,   0, 
-+      0,   0,   0,   0,   0,   0, 
-+      2,   0,   0,   0,   2,   0, 
-+      0,   0,   1,   0,   0,   0, 
++      1,   0,   0,   0,  24,   0, 
++      0,   0,   5,   0,   0,   0, 
++      4,   0,   0,   0,   2,   0, 
++      0,   0,   2,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
@@ -5987,7 +5316,7 @@ index 0000000..8e64187
 +      0,   0,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   2,   0, 
 +      0,   0,   0,   0,   0,   0, 
-+      1,   0,   0,   0,   0,   0, 
++      6,   0,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
@@ -5998,6 +5327,872 @@ index 0000000..8e64187
 +      0,   0,   0,   0,   0,   0, 
 +      0,   0,   0,   0,   0,   0, 
 +      1,   0,   0,   0
++};
+diff --git a/src/graphics/shaders/bytecode/d3d12_5_1/apply_gamma_table_color_cs.h b/src/graphics/shaders/bytecode/d3d12_5_1/apply_gamma_table_color_cs.h
+new file mode 100644
+index 0000000..0fcd446
+--- /dev/null
++++ b/src/graphics/shaders/bytecode/d3d12_5_1/apply_gamma_table_color_cs.h
+@@ -0,0 +1,425 @@
++#if 0
++//
++// Generated by Microsoft (R) HLSL Shader Compiler 10.1
++//
++//
++// Buffer Definitions: 
++//
++// cbuffer push_consts_xe
++// {
++//
++//   uint2 xe_apply_gamma_size;         // Offset:    0 Size:     8
++//   float xe_color_saturation;         // Offset:    8 Size:     4
++//   float xe_color_contrast;           // Offset:   12 Size:     4
++//   float xe_color_black;              // Offset:   16 Size:     4
++//   float xe_color_gamma;              // Offset:   20 Size:     4
++//
++// }
++//
++//
++// Resource Bindings:
++//
++// Name                                 Type  Format         Dim      ID      HLSL Bind  Count
++// ------------------------------ ---------- ------- ----------- ------- -------------- ------
++// xe_apply_gamma_ramp               texture  float4         buf      T0             t0      1 
++// xe_apply_gamma_source             texture  float4          2d      T1             t1      1 
++// xe_apply_gamma_dest                   UAV  unorm4          2d      U0             u0      1 
++// push_consts_xe                    cbuffer      NA          NA     CB0            cb0      1 
++//
++//
++//
++// Input signature:
++//
++// Name                 Index   Mask Register SysValue  Format   Used
++// -------------------- ----- ------ -------- -------- ------- ------
++// no Input
++//
++// Output signature:
++//
++// Name                 Index   Mask Register SysValue  Format   Used
++// -------------------- ----- ------ -------- -------- ------- ------
++// no Output
++cs_5_1
++dcl_globalFlags refactoringAllowed
++dcl_constantbuffer CB0[0:0][2], immediateIndexed, space=0
++dcl_resource_buffer (float,float,float,float) T0[0:0], space=0
++dcl_resource_texture2d (float,float,float,float) T1[1:1], space=0
++dcl_uav_typed_texture2d (unorm,unorm,unorm,unorm) U0[0:0], space=0
++dcl_input vThreadID.xy
++dcl_temps 2
++dcl_thread_group 16, 8, 1
++uge r0.xy, vThreadID.xyxx, CB0[0][0].xyxx
++or r0.x, r0.y, r0.x
++if_nz r0.x
++  ret 
++endif 
++mov r0.xy, vThreadID.xyxx
++mov r0.zw, l(0,0,0,0)
++ld r0.xyz, r0.xyzw, T1[1].xyzw
++mad r0.xyz, r0.xyzx, l(255.000000, 255.000000, 255.000000, 0.000000), l(0.500000, 0.500000, 0.500000, 0.000000)
++ftou r0.xyz, r0.xyzx
++ld r1.x, r0.xxxx, T0[0].zxyw
++ld r1.y, r0.yyyy, T0[0].xyzw
++ld r1.z, r0.zzzz, T0[0].yzxw
++add r0.xyz, r1.xyzx, -CB0[0][1].xxxx
++add r0.w, -CB0[0][1].x, l(1.000000)
++div_sat r0.xyz, r0.xyzx, r0.wwww
++dp3 r0.w, r0.xyzx, l(0.299000, 0.587000, 0.114000, 0.000000)
++add r0.xyz, -r0.wwww, r0.xyzx
++mad r0.xyz, r0.xyzx, CB0[0][0].zzzz, r0.wwww
++add r0.xyz, r0.xyzx, l(-0.250000, -0.250000, -0.250000, 0.000000)
++mad_sat r0.xyz, r0.xyzx, CB0[0][0].wwww, l(0.250000, 0.250000, 0.250000, 0.000000)
++ne r1.x, CB0[0][1].y, l(1.000000)
++if_nz r1.x
++  div r1.x, l(1.000000, 1.000000, 1.000000, 1.000000), CB0[0][1].y
++  log r1.yzw, r0.xxyz
++  mul r1.xyz, r1.yzwy, r1.xxxx
++  exp r0.xyz, r1.xyzx
++endif 
++mov r0.w, l(1.000000)
++store_uav_typed U0[0].xyzw, vThreadID.xyyy, r0.xyzw
++ret 
++// Approximately 31 instruction slots used
++#endif
++
++const BYTE apply_gamma_table_color_cs[] =
++{
++     68,  88,  66,  67, 209,  19, 
++    197,  41, 144, 192, 177,  98, 
++     38, 166,  27, 232,  64, 240, 
++    133,  51,   1,   0,   0,   0, 
++    236,   7,   0,   0,   5,   0, 
++      0,   0,  52,   0,   0,   0, 
++     32,   3,   0,   0,  48,   3, 
++      0,   0,  64,   3,   0,   0, 
++     80,   7,   0,   0,  82,  68, 
++     69,  70, 228,   2,   0,   0, 
++      1,   0,   0,   0,  44,   1, 
++      0,   0,   4,   0,   0,   0, 
++     60,   0,   0,   0,   1,   5, 
++     83,  67,   0, 133,   0,   0, 
++    188,   2,   0,   0,  19,  19, 
++     68,  37,  60,   0,   0,   0, 
++     24,   0,   0,   0,  40,   0, 
++      0,   0,  40,   0,   0,   0, 
++     36,   0,   0,   0,  12,   0, 
++      0,   0,   0,   0,   0,   0, 
++    220,   0,   0,   0,   2,   0, 
++      0,   0,   5,   0,   0,   0, 
++      1,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
++      1,   0,   0,   0,  12,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0, 240,   0, 
++      0,   0,   2,   0,   0,   0, 
++      5,   0,   0,   0,   4,   0, 
++      0,   0, 255, 255, 255, 255, 
++      1,   0,   0,   0,   1,   0, 
++      0,   0,  12,   0,   0,   0, 
++      0,   0,   0,   0,   1,   0, 
++      0,   0,   6,   1,   0,   0, 
++      4,   0,   0,   0,   1,   0, 
++      0,   0,   4,   0,   0,   0, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0,   1,   0,   0,   0, 
++     12,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     26,   1,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      1,   0,   0,   0,   1,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0, 120, 101, 
++     95,  97, 112, 112, 108, 121, 
++     95, 103,  97, 109, 109,  97, 
++     95, 114,  97, 109, 112,   0, 
++    120, 101,  95,  97, 112, 112, 
++    108, 121,  95, 103,  97, 109, 
++    109,  97,  95, 115, 111, 117, 
++    114,  99, 101,   0, 120, 101, 
++     95,  97, 112, 112, 108, 121, 
++     95, 103,  97, 109, 109,  97, 
++     95, 100, 101, 115, 116,   0, 
++    112, 117, 115, 104,  95,  99, 
++    111, 110, 115, 116, 115,  95, 
++    120, 101,   0, 171, 171, 171, 
++     26,   1,   0,   0,   5,   0, 
++      0,   0,  68,   1,   0,   0, 
++     32,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     12,   2,   0,   0,   0,   0, 
++      0,   0,   8,   0,   0,   0, 
++      2,   0,   0,   0,  40,   2, 
++      0,   0,   0,   0,   0,   0, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0, 255, 255, 255, 255, 
++      0,   0,   0,   0,  76,   2, 
++      0,   0,   8,   0,   0,   0, 
++      4,   0,   0,   0,   2,   0, 
++      0,   0, 104,   2,   0,   0, 
++      0,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0, 140,   2,   0,   0, 
++     12,   0,   0,   0,   4,   0, 
++      0,   0,   2,   0,   0,   0, 
++    104,   2,   0,   0,   0,   0, 
++      0,   0, 255, 255, 255, 255, 
++      0,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
++    158,   2,   0,   0,  16,   0, 
++      0,   0,   4,   0,   0,   0, 
++      2,   0,   0,   0, 104,   2, 
++      0,   0,   0,   0,   0,   0, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0, 255, 255, 255, 255, 
++      0,   0,   0,   0, 173,   2, 
++      0,   0,  20,   0,   0,   0, 
++      4,   0,   0,   0,   2,   0, 
++      0,   0, 104,   2,   0,   0, 
++      0,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0, 120, 101,  95,  97, 
++    112, 112, 108, 121,  95, 103, 
++     97, 109, 109,  97,  95, 115, 
++    105, 122, 101,   0, 117, 105, 
++    110, 116,  50,   0, 171, 171, 
++      1,   0,  19,   0,   1,   0, 
++      2,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  32,   2,   0,   0, 
++    120, 101,  95,  99, 111, 108, 
++    111, 114,  95, 115,  97, 116, 
++    117, 114,  97, 116, 105, 111, 
++    110,   0, 102, 108, 111,  97, 
++    116,   0, 171, 171,   0,   0, 
++      3,   0,   1,   0,   1,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     96,   2,   0,   0, 120, 101, 
++     95,  99, 111, 108, 111, 114, 
++     95,  99, 111, 110, 116, 114, 
++     97, 115, 116,   0, 120, 101, 
++     95,  99, 111, 108, 111, 114, 
++     95,  98, 108,  97,  99, 107, 
++      0, 120, 101,  95,  99, 111, 
++    108, 111, 114,  95, 103,  97, 
++    109, 109,  97,   0,  77, 105, 
++     99, 114, 111, 115, 111, 102, 
++    116,  32,  40,  82,  41,  32, 
++     72,  76,  83,  76,  32,  83, 
++    104,  97, 100, 101, 114,  32, 
++     67, 111, 109, 112, 105, 108, 
++    101, 114,  32,  49,  48,  46, 
++     49,   0,  73,  83,  71,  78, 
++      8,   0,   0,   0,   0,   0, 
++      0,   0,   8,   0,   0,   0, 
++     79,  83,  71,  78,   8,   0, 
++      0,   0,   0,   0,   0,   0, 
++      8,   0,   0,   0,  83,  72, 
++     69,  88,   8,   4,   0,   0, 
++     81,   0,   5,   0,   2,   1, 
++      0,   0, 106,   8,   0,   1, 
++     89,   0,   0,   7,  70, 142, 
++     48,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   2,   0,   0,   0, 
++      0,   0,   0,   0,  88,   8, 
++      0,   7,  70, 126,  48,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     85,  85,   0,   0,   0,   0, 
++      0,   0,  88,  24,   0,   7, 
++     70, 126,  48,   0,   1,   0, 
++      0,   0,   1,   0,   0,   0, 
++      1,   0,   0,   0,  85,  85, 
++      0,   0,   0,   0,   0,   0, 
++    156,  24,   0,   7,  70, 238, 
++     49,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  17,  17,   0,   0, 
++      0,   0,   0,   0,  95,   0, 
++      0,   2,  50,   0,   2,   0, 
++    104,   0,   0,   2,   2,   0, 
++      0,   0, 155,   0,   0,   4, 
++     16,   0,   0,   0,   8,   0, 
++      0,   0,   1,   0,   0,   0, 
++     80,   0,   0,   8,  50,   0, 
++     16,   0,   0,   0,   0,   0, 
++     70,   0,   2,   0,  70, 128, 
++     48,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  60,   0,   0,   7, 
++     18,   0,  16,   0,   0,   0, 
++      0,   0,  26,   0,  16,   0, 
++      0,   0,   0,   0,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++     31,   0,   4,   3,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++     62,   0,   0,   1,  21,   0, 
++      0,   1,  54,   0,   0,   4, 
++     50,   0,  16,   0,   0,   0, 
++      0,   0,  70,   0,   2,   0, 
++     54,   0,   0,   8, 194,   0, 
++     16,   0,   0,   0,   0,   0, 
++      2,  64,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  45,   0,   0,   8, 
++    114,   0,  16,   0,   0,   0, 
++      0,   0,  70,  14,  16,   0, 
++      0,   0,   0,   0,  70, 126, 
++     32,   0,   1,   0,   0,   0, 
++      1,   0,   0,   0,  50,   0, 
++      0,  15, 114,   0,  16,   0, 
++      0,   0,   0,   0,  70,   2, 
++     16,   0,   0,   0,   0,   0, 
++      2,  64,   0,   0,   0,   0, 
++    127,  67,   0,   0, 127,  67, 
++      0,   0, 127,  67,   0,   0, 
++      0,   0,   2,  64,   0,   0, 
++      0,   0,   0,  63,   0,   0, 
++      0,  63,   0,   0,   0,  63, 
++      0,   0,   0,   0,  28,   0, 
++      0,   5, 114,   0,  16,   0, 
++      0,   0,   0,   0,  70,   2, 
++     16,   0,   0,   0,   0,   0, 
++     45,   0,   0,   8,  18,   0, 
++     16,   0,   1,   0,   0,   0, 
++      6,   0,  16,   0,   0,   0, 
++      0,   0,  38, 125,  32,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  45,   0,   0,   8, 
++     34,   0,  16,   0,   1,   0, 
++      0,   0,  86,   5,  16,   0, 
++      0,   0,   0,   0,  70, 126, 
++     32,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,  45,   0, 
++      0,   8,  66,   0,  16,   0, 
++      1,   0,   0,   0, 166,  10, 
++     16,   0,   0,   0,   0,   0, 
++    150, 124,  32,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,  10, 114,   0, 
++     16,   0,   0,   0,   0,   0, 
++     70,   2,  16,   0,   1,   0, 
++      0,   0,   6, 128,  48, 128, 
++     65,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      1,   0,   0,   0,   0,   0, 
++      0,  10, 130,   0,  16,   0, 
++      0,   0,   0,   0,  10, 128, 
++     48, 128,  65,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   1,   0,   0,   0, 
++      1,  64,   0,   0,   0,   0, 
++    128,  63,  14,  32,   0,   7, 
++    114,   0,  16,   0,   0,   0, 
++      0,   0,  70,   2,  16,   0, 
++      0,   0,   0,   0, 246,  15, 
++     16,   0,   0,   0,   0,   0, 
++     16,   0,   0,  10, 130,   0, 
++     16,   0,   0,   0,   0,   0, 
++     70,   2,  16,   0,   0,   0, 
++      0,   0,   2,  64,   0,   0, 
++    135,  22, 153,  62, 162,  69, 
++     22,  63, 213, 120, 233,  61, 
++      0,   0,   0,   0,   0,   0, 
++      0,   8, 114,   0,  16,   0, 
++      0,   0,   0,   0, 246,  15, 
++     16, 128,  65,   0,   0,   0, 
++      0,   0,   0,   0,  70,   2, 
++     16,   0,   0,   0,   0,   0, 
++     50,   0,   0,  11, 114,   0, 
++     16,   0,   0,   0,   0,   0, 
++     70,   2,  16,   0,   0,   0, 
++      0,   0, 166, 138,  48,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++    246,  15,  16,   0,   0,   0, 
++      0,   0,   0,   0,   0,  10, 
++    114,   0,  16,   0,   0,   0, 
++      0,   0,  70,   2,  16,   0, 
++      0,   0,   0,   0,   2,  64, 
++      0,   0,   0,   0, 128, 190, 
++      0,   0, 128, 190,   0,   0, 
++    128, 190,   0,   0,   0,   0, 
++     50,  32,   0,  14, 114,   0, 
++     16,   0,   0,   0,   0,   0, 
++     70,   2,  16,   0,   0,   0, 
++      0,   0, 246, 143,  48,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      2,  64,   0,   0,   0,   0, 
++    128,  62,   0,   0, 128,  62, 
++      0,   0, 128,  62,   0,   0, 
++      0,   0,  57,   0,   0,   9, 
++     18,   0,  16,   0,   1,   0, 
++      0,   0,  26, 128,  48,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   1,   0,   0,   0, 
++      1,  64,   0,   0,   0,   0, 
++    128,  63,  31,   0,   4,   3, 
++     10,   0,  16,   0,   1,   0, 
++      0,   0,  14,   0,   0,  12, 
++     18,   0,  16,   0,   1,   0, 
++      0,   0,   2,  64,   0,   0, 
++      0,   0, 128,  63,   0,   0, 
++    128,  63,   0,   0, 128,  63, 
++      0,   0, 128,  63,  26, 128, 
++     48,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   1,   0, 
++      0,   0,  47,   0,   0,   5, 
++    226,   0,  16,   0,   1,   0, 
++      0,   0,   6,   9,  16,   0, 
++      0,   0,   0,   0,  56,   0, 
++      0,   7, 114,   0,  16,   0, 
++      1,   0,   0,   0, 150,   7, 
++     16,   0,   1,   0,   0,   0, 
++      6,   0,  16,   0,   1,   0, 
++      0,   0,  25,   0,   0,   5, 
++    114,   0,  16,   0,   0,   0, 
++      0,   0,  70,   2,  16,   0, 
++      1,   0,   0,   0,  21,   0, 
++      0,   1,  54,   0,   0,   5, 
++    130,   0,  16,   0,   0,   0, 
++      0,   0,   1,  64,   0,   0, 
++      0,   0, 128,  63, 164,   0, 
++      0,   7, 242, 224,  33,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  70,   5,   2,   0, 
++     70,  14,  16,   0,   0,   0, 
++      0,   0,  62,   0,   0,   1, 
++     83,  84,  65,  84, 148,   0, 
++      0,   0,  31,   0,   0,   0, 
++      2,   0,   0,   0,   0,   0, 
++      0,   0,   1,   0,   0,   0, 
++     14,   0,   0,   0,   0,   0, 
++      0,   0,   2,   0,   0,   0, 
++      2,   0,   0,   0,   2,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   4,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      3,   0,   0,   0,   0,   0, 
++      0,   0,   1,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   1,   0,   0,   0
++};
+diff --git a/src/graphics/shaders/bytecode/d3d12_5_1/apply_gamma_table_fxaa_luma_color_cs.h b/src/graphics/shaders/bytecode/d3d12_5_1/apply_gamma_table_fxaa_luma_color_cs.h
+new file mode 100644
+index 0000000..351f095
+--- /dev/null
++++ b/src/graphics/shaders/bytecode/d3d12_5_1/apply_gamma_table_fxaa_luma_color_cs.h
+@@ -0,0 +1,429 @@
++#if 0
++//
++// Generated by Microsoft (R) HLSL Shader Compiler 10.1
++//
++//
++// Buffer Definitions: 
++//
++// cbuffer push_consts_xe
++// {
++//
++//   uint2 xe_apply_gamma_size;         // Offset:    0 Size:     8
++//   float xe_color_saturation;         // Offset:    8 Size:     4
++//   float xe_color_contrast;           // Offset:   12 Size:     4
++//   float xe_color_black;              // Offset:   16 Size:     4
++//   float xe_color_gamma;              // Offset:   20 Size:     4
++//
++// }
++//
++//
++// Resource Bindings:
++//
++// Name                                 Type  Format         Dim      ID      HLSL Bind  Count
++// ------------------------------ ---------- ------- ----------- ------- -------------- ------
++// xe_apply_gamma_ramp               texture  float4         buf      T0             t0      1 
++// xe_apply_gamma_source             texture  float4          2d      T1             t1      1 
++// xe_apply_gamma_dest                   UAV  float4          2d      U0             u0      1 
++// push_consts_xe                    cbuffer      NA          NA     CB0            cb0      1 
++//
++//
++//
++// Input signature:
++//
++// Name                 Index   Mask Register SysValue  Format   Used
++// -------------------- ----- ------ -------- -------- ------- ------
++// no Input
++//
++// Output signature:
++//
++// Name                 Index   Mask Register SysValue  Format   Used
++// -------------------- ----- ------ -------- -------- ------- ------
++// no Output
++cs_5_1
++dcl_globalFlags refactoringAllowed
++dcl_constantbuffer CB0[0:0][2], immediateIndexed, space=0
++dcl_resource_buffer (float,float,float,float) T0[0:0], space=0
++dcl_resource_texture2d (float,float,float,float) T1[1:1], space=0
++dcl_uav_typed_texture2d (float,float,float,float) U0[0:0], space=0
++dcl_input vThreadID.xy
++dcl_temps 2
++dcl_thread_group 16, 8, 1
++uge r0.xy, vThreadID.xyxx, CB0[0][0].xyxx
++or r0.x, r0.y, r0.x
++if_nz r0.x
++  ret 
++endif 
++mov r0.xy, vThreadID.xyxx
++mov r0.zw, l(0,0,0,0)
++ld r0.xyz, r0.xyzw, T1[1].xyzw
++mad r0.xyz, r0.xyzx, l(255.000000, 255.000000, 255.000000, 0.000000), l(0.500000, 0.500000, 0.500000, 0.000000)
++ftou r0.xyz, r0.xyzx
++ld r1.x, r0.xxxx, T0[0].zxyw
++ld r1.y, r0.yyyy, T0[0].xyzw
++ld r1.z, r0.zzzz, T0[0].yzxw
++add r0.xyz, r1.xyzx, -CB0[0][1].xxxx
++add r0.w, -CB0[0][1].x, l(1.000000)
++div_sat r0.xyz, r0.xyzx, r0.wwww
++dp3 r0.w, r0.xyzx, l(0.299000, 0.587000, 0.114000, 0.000000)
++add r0.xyz, -r0.wwww, r0.xyzx
++mad r0.xyz, r0.xyzx, CB0[0][0].zzzz, r0.wwww
++add r0.xyz, r0.xyzx, l(-0.250000, -0.250000, -0.250000, 0.000000)
++mad_sat r0.xyz, r0.xyzx, CB0[0][0].wwww, l(0.250000, 0.250000, 0.250000, 0.000000)
++ne r1.x, CB0[0][1].y, l(1.000000)
++if_nz r1.x
++  div r1.x, l(1.000000, 1.000000, 1.000000, 1.000000), CB0[0][1].y
++  log r1.yzw, r0.xxyz
++  mul r1.xyz, r1.yzwy, r1.xxxx
++  exp r0.xyz, r1.xyzx
++endif 
++dp3 r0.w, r0.xyzx, l(0.299000, 0.587000, 0.114000, 0.000000)
++store_uav_typed U0[0].xyzw, vThreadID.xyyy, r0.xyzw
++ret 
++// Approximately 31 instruction slots used
++#endif
++
++const BYTE apply_gamma_table_fxaa_luma_color_cs[] =
++{
++     68,  88,  66,  67, 183,  60, 
++     18,  75, 234, 205,  40, 140, 
++    123, 193, 177,  60, 224, 101, 
++     85, 134,   1,   0,   0,   0, 
++      0,   8,   0,   0,   5,   0, 
++      0,   0,  52,   0,   0,   0, 
++     32,   3,   0,   0,  48,   3, 
++      0,   0,  64,   3,   0,   0, 
++    100,   7,   0,   0,  82,  68, 
++     69,  70, 228,   2,   0,   0, 
++      1,   0,   0,   0,  44,   1, 
++      0,   0,   4,   0,   0,   0, 
++     60,   0,   0,   0,   1,   5, 
++     83,  67,   0, 133,   0,   0, 
++    188,   2,   0,   0,  19,  19, 
++     68,  37,  60,   0,   0,   0, 
++     24,   0,   0,   0,  40,   0, 
++      0,   0,  40,   0,   0,   0, 
++     36,   0,   0,   0,  12,   0, 
++      0,   0,   0,   0,   0,   0, 
++    220,   0,   0,   0,   2,   0, 
++      0,   0,   5,   0,   0,   0, 
++      1,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
++      1,   0,   0,   0,  12,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0, 240,   0, 
++      0,   0,   2,   0,   0,   0, 
++      5,   0,   0,   0,   4,   0, 
++      0,   0, 255, 255, 255, 255, 
++      1,   0,   0,   0,   1,   0, 
++      0,   0,  12,   0,   0,   0, 
++      0,   0,   0,   0,   1,   0, 
++      0,   0,   6,   1,   0,   0, 
++      4,   0,   0,   0,   5,   0, 
++      0,   0,   4,   0,   0,   0, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0,   1,   0,   0,   0, 
++     12,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     26,   1,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      1,   0,   0,   0,   1,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0, 120, 101, 
++     95,  97, 112, 112, 108, 121, 
++     95, 103,  97, 109, 109,  97, 
++     95, 114,  97, 109, 112,   0, 
++    120, 101,  95,  97, 112, 112, 
++    108, 121,  95, 103,  97, 109, 
++    109,  97,  95, 115, 111, 117, 
++    114,  99, 101,   0, 120, 101, 
++     95,  97, 112, 112, 108, 121, 
++     95, 103,  97, 109, 109,  97, 
++     95, 100, 101, 115, 116,   0, 
++    112, 117, 115, 104,  95,  99, 
++    111, 110, 115, 116, 115,  95, 
++    120, 101,   0, 171, 171, 171, 
++     26,   1,   0,   0,   5,   0, 
++      0,   0,  68,   1,   0,   0, 
++     32,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     12,   2,   0,   0,   0,   0, 
++      0,   0,   8,   0,   0,   0, 
++      2,   0,   0,   0,  40,   2, 
++      0,   0,   0,   0,   0,   0, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0, 255, 255, 255, 255, 
++      0,   0,   0,   0,  76,   2, 
++      0,   0,   8,   0,   0,   0, 
++      4,   0,   0,   0,   2,   0, 
++      0,   0, 104,   2,   0,   0, 
++      0,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0, 140,   2,   0,   0, 
++     12,   0,   0,   0,   4,   0, 
++      0,   0,   2,   0,   0,   0, 
++    104,   2,   0,   0,   0,   0, 
++      0,   0, 255, 255, 255, 255, 
++      0,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
++    158,   2,   0,   0,  16,   0, 
++      0,   0,   4,   0,   0,   0, 
++      2,   0,   0,   0, 104,   2, 
++      0,   0,   0,   0,   0,   0, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0, 255, 255, 255, 255, 
++      0,   0,   0,   0, 173,   2, 
++      0,   0,  20,   0,   0,   0, 
++      4,   0,   0,   0,   2,   0, 
++      0,   0, 104,   2,   0,   0, 
++      0,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0, 120, 101,  95,  97, 
++    112, 112, 108, 121,  95, 103, 
++     97, 109, 109,  97,  95, 115, 
++    105, 122, 101,   0, 117, 105, 
++    110, 116,  50,   0, 171, 171, 
++      1,   0,  19,   0,   1,   0, 
++      2,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  32,   2,   0,   0, 
++    120, 101,  95,  99, 111, 108, 
++    111, 114,  95, 115,  97, 116, 
++    117, 114,  97, 116, 105, 111, 
++    110,   0, 102, 108, 111,  97, 
++    116,   0, 171, 171,   0,   0, 
++      3,   0,   1,   0,   1,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     96,   2,   0,   0, 120, 101, 
++     95,  99, 111, 108, 111, 114, 
++     95,  99, 111, 110, 116, 114, 
++     97, 115, 116,   0, 120, 101, 
++     95,  99, 111, 108, 111, 114, 
++     95,  98, 108,  97,  99, 107, 
++      0, 120, 101,  95,  99, 111, 
++    108, 111, 114,  95, 103,  97, 
++    109, 109,  97,   0,  77, 105, 
++     99, 114, 111, 115, 111, 102, 
++    116,  32,  40,  82,  41,  32, 
++     72,  76,  83,  76,  32,  83, 
++    104,  97, 100, 101, 114,  32, 
++     67, 111, 109, 112, 105, 108, 
++    101, 114,  32,  49,  48,  46, 
++     49,   0,  73,  83,  71,  78, 
++      8,   0,   0,   0,   0,   0, 
++      0,   0,   8,   0,   0,   0, 
++     79,  83,  71,  78,   8,   0, 
++      0,   0,   0,   0,   0,   0, 
++      8,   0,   0,   0,  83,  72, 
++     69,  88,  28,   4,   0,   0, 
++     81,   0,   5,   0,   7,   1, 
++      0,   0, 106,   8,   0,   1, 
++     89,   0,   0,   7,  70, 142, 
++     48,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   2,   0,   0,   0, 
++      0,   0,   0,   0,  88,   8, 
++      0,   7,  70, 126,  48,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     85,  85,   0,   0,   0,   0, 
++      0,   0,  88,  24,   0,   7, 
++     70, 126,  48,   0,   1,   0, 
++      0,   0,   1,   0,   0,   0, 
++      1,   0,   0,   0,  85,  85, 
++      0,   0,   0,   0,   0,   0, 
++    156,  24,   0,   7,  70, 238, 
++     49,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  85,  85,   0,   0, 
++      0,   0,   0,   0,  95,   0, 
++      0,   2,  50,   0,   2,   0, 
++    104,   0,   0,   2,   2,   0, 
++      0,   0, 155,   0,   0,   4, 
++     16,   0,   0,   0,   8,   0, 
++      0,   0,   1,   0,   0,   0, 
++     80,   0,   0,   8,  50,   0, 
++     16,   0,   0,   0,   0,   0, 
++     70,   0,   2,   0,  70, 128, 
++     48,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  60,   0,   0,   7, 
++     18,   0,  16,   0,   0,   0, 
++      0,   0,  26,   0,  16,   0, 
++      0,   0,   0,   0,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++     31,   0,   4,   3,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++     62,   0,   0,   1,  21,   0, 
++      0,   1,  54,   0,   0,   4, 
++     50,   0,  16,   0,   0,   0, 
++      0,   0,  70,   0,   2,   0, 
++     54,   0,   0,   8, 194,   0, 
++     16,   0,   0,   0,   0,   0, 
++      2,  64,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  45,   0,   0,   8, 
++    114,   0,  16,   0,   0,   0, 
++      0,   0,  70,  14,  16,   0, 
++      0,   0,   0,   0,  70, 126, 
++     32,   0,   1,   0,   0,   0, 
++      1,   0,   0,   0,  50,   0, 
++      0,  15, 114,   0,  16,   0, 
++      0,   0,   0,   0,  70,   2, 
++     16,   0,   0,   0,   0,   0, 
++      2,  64,   0,   0,   0,   0, 
++    127,  67,   0,   0, 127,  67, 
++      0,   0, 127,  67,   0,   0, 
++      0,   0,   2,  64,   0,   0, 
++      0,   0,   0,  63,   0,   0, 
++      0,  63,   0,   0,   0,  63, 
++      0,   0,   0,   0,  28,   0, 
++      0,   5, 114,   0,  16,   0, 
++      0,   0,   0,   0,  70,   2, 
++     16,   0,   0,   0,   0,   0, 
++     45,   0,   0,   8,  18,   0, 
++     16,   0,   1,   0,   0,   0, 
++      6,   0,  16,   0,   0,   0, 
++      0,   0,  38, 125,  32,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  45,   0,   0,   8, 
++     34,   0,  16,   0,   1,   0, 
++      0,   0,  86,   5,  16,   0, 
++      0,   0,   0,   0,  70, 126, 
++     32,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,  45,   0, 
++      0,   8,  66,   0,  16,   0, 
++      1,   0,   0,   0, 166,  10, 
++     16,   0,   0,   0,   0,   0, 
++    150, 124,  32,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,  10, 114,   0, 
++     16,   0,   0,   0,   0,   0, 
++     70,   2,  16,   0,   1,   0, 
++      0,   0,   6, 128,  48, 128, 
++     65,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      1,   0,   0,   0,   0,   0, 
++      0,  10, 130,   0,  16,   0, 
++      0,   0,   0,   0,  10, 128, 
++     48, 128,  65,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   1,   0,   0,   0, 
++      1,  64,   0,   0,   0,   0, 
++    128,  63,  14,  32,   0,   7, 
++    114,   0,  16,   0,   0,   0, 
++      0,   0,  70,   2,  16,   0, 
++      0,   0,   0,   0, 246,  15, 
++     16,   0,   0,   0,   0,   0, 
++     16,   0,   0,  10, 130,   0, 
++     16,   0,   0,   0,   0,   0, 
++     70,   2,  16,   0,   0,   0, 
++      0,   0,   2,  64,   0,   0, 
++    135,  22, 153,  62, 162,  69, 
++     22,  63, 213, 120, 233,  61, 
++      0,   0,   0,   0,   0,   0, 
++      0,   8, 114,   0,  16,   0, 
++      0,   0,   0,   0, 246,  15, 
++     16, 128,  65,   0,   0,   0, 
++      0,   0,   0,   0,  70,   2, 
++     16,   0,   0,   0,   0,   0, 
++     50,   0,   0,  11, 114,   0, 
++     16,   0,   0,   0,   0,   0, 
++     70,   2,  16,   0,   0,   0, 
++      0,   0, 166, 138,  48,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++    246,  15,  16,   0,   0,   0, 
++      0,   0,   0,   0,   0,  10, 
++    114,   0,  16,   0,   0,   0, 
++      0,   0,  70,   2,  16,   0, 
++      0,   0,   0,   0,   2,  64, 
++      0,   0,   0,   0, 128, 190, 
++      0,   0, 128, 190,   0,   0, 
++    128, 190,   0,   0,   0,   0, 
++     50,  32,   0,  14, 114,   0, 
++     16,   0,   0,   0,   0,   0, 
++     70,   2,  16,   0,   0,   0, 
++      0,   0, 246, 143,  48,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      2,  64,   0,   0,   0,   0, 
++    128,  62,   0,   0, 128,  62, 
++      0,   0, 128,  62,   0,   0, 
++      0,   0,  57,   0,   0,   9, 
++     18,   0,  16,   0,   1,   0, 
++      0,   0,  26, 128,  48,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   1,   0,   0,   0, 
++      1,  64,   0,   0,   0,   0, 
++    128,  63,  31,   0,   4,   3, 
++     10,   0,  16,   0,   1,   0, 
++      0,   0,  14,   0,   0,  12, 
++     18,   0,  16,   0,   1,   0, 
++      0,   0,   2,  64,   0,   0, 
++      0,   0, 128,  63,   0,   0, 
++    128,  63,   0,   0, 128,  63, 
++      0,   0, 128,  63,  26, 128, 
++     48,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   1,   0, 
++      0,   0,  47,   0,   0,   5, 
++    226,   0,  16,   0,   1,   0, 
++      0,   0,   6,   9,  16,   0, 
++      0,   0,   0,   0,  56,   0, 
++      0,   7, 114,   0,  16,   0, 
++      1,   0,   0,   0, 150,   7, 
++     16,   0,   1,   0,   0,   0, 
++      6,   0,  16,   0,   1,   0, 
++      0,   0,  25,   0,   0,   5, 
++    114,   0,  16,   0,   0,   0, 
++      0,   0,  70,   2,  16,   0, 
++      1,   0,   0,   0,  21,   0, 
++      0,   1,  16,   0,   0,  10, 
++    130,   0,  16,   0,   0,   0, 
++      0,   0,  70,   2,  16,   0, 
++      0,   0,   0,   0,   2,  64, 
++      0,   0, 135,  22, 153,  62, 
++    162,  69,  22,  63, 213, 120, 
++    233,  61,   0,   0,   0,   0, 
++    164,   0,   0,   7, 242, 224, 
++     33,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,  70,   5, 
++      2,   0,  70,  14,  16,   0, 
++      0,   0,   0,   0,  62,   0, 
++      0,   1,  83,  84,  65,  84, 
++    148,   0,   0,   0,  31,   0, 
++      0,   0,   2,   0,   0,   0, 
++      0,   0,   0,   0,   1,   0, 
++      0,   0,  15,   0,   0,   0, 
++      0,   0,   0,   0,   2,   0, 
++      0,   0,   2,   0,   0,   0, 
++      2,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   4,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   2,   0,   0,   0, 
++      0,   0,   0,   0,   1,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   1,   0, 
++      0,   0
 +};
 diff --git a/src/graphics/shared_memory.cpp b/src/graphics/shared_memory.cpp
 index 333becb..68c12b1 100644
@@ -6232,7 +6427,7 @@ index 333becb..68c12b1 100644
    std::pair<uint32_t, uint32_t> range(start, length);
    return RequestRanges(&range, 1);
 diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
-index a40436e..478deb7 100644
+index a40436e..6250b02 100644
 --- a/src/graphics/vulkan/command_processor.cpp
 +++ b/src/graphics/vulkan/command_processor.cpp
 @@ -9,6 +9,8 @@
@@ -6252,13 +6447,13 @@ index a40436e..478deb7 100644
  #include <rex/graphics/flags.h>
  #include <rex/graphics/pipeline/shader/shader.h>
  #include <rex/graphics/pipeline/shader/spirv_translator.h>
-@@ -495,6 +498,73 @@ void main() {
+@@ -495,6 +498,77 @@ void main() {
  )";
  }
  
-+// The compute gamma pass with colour adjustment (Vivid Colours / Black Level),
-+// as apply_gamma_color.cs.hlsl on D3D12: the stock pass, then black level,
-+// saturation and contrast. rb_swap reads the source red/blue swapped, for
++// The compute gamma pass with colour adjustment (Vivid Colours / Black Level /
++// Gamma), as apply_gamma_color.cs.hlsl on D3D12: the stock pass, then black
++// level, saturation, contrast and gamma. rb_swap reads the source red/blue swapped, for
 +// devices without image view swizzles.
 +std::string GetSwapApplyGammaColorComputeSource(bool pwl, bool fxaa_luma, bool rb_swap) {
 +  std::string s = R"(#version 450
@@ -6270,6 +6465,7 @@ index a40436e..478deb7 100644
 +  float xe_color_saturation;
 +  float xe_color_contrast;
 +  float xe_color_black;
++  float xe_color_gamma;
 +};
 +)";
 +  s += pwl ? "layout(set = 0, binding = 0) uniform utextureBuffer xe_apply_gamma_ramp;\n"
@@ -6294,8 +6490,11 @@ index a40436e..478deb7 100644
 +  rgb = clamp((rgb - xe_color_black) / (1.0 - xe_color_black), 0.0, 1.0);
 +  float luma = dot(rgb, kLumaWeights);
 +  rgb = luma + (rgb - luma) * xe_color_saturation;
-+  rgb = (rgb - 0.25) * xe_color_contrast + 0.25;  // pivot on a dark grey: the game is dark
-+  return clamp(rgb, 0.0, 1.0);
++  rgb = clamp((rgb - 0.25) * xe_color_contrast + 0.25, 0.0, 1.0);  // pivot on a dark grey: the game is dark
++  if (xe_color_gamma != 1.0) {
++    rgb = pow(rgb, vec3(1.0 / xe_color_gamma));  // black and white stay put
++  }
++  return rgb;
 +}
 +
 +void main() {
@@ -6326,7 +6525,7 @@ index a40436e..478deb7 100644
  bool CompileGlslToSpirvInternal(EShLanguage stage, std::string_view source,
                                  std::vector<uint32_t>& spirv_out, std::string& error_out) {
    static std::once_flag glslang_initialize_once;
-@@ -700,6 +770,31 @@ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuff
+@@ -700,6 +774,31 @@ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuff
        sample_counts->ZFail_A == kQueryFinished && sample_counts->ZFail_B == kQueryFinished;
    bool is_end = is_end_via_z_pass || is_end_via_z_fail;
  
@@ -6358,7 +6557,7 @@ index a40436e..478deb7 100644
    if (!is_end) {
      if (active_occlusion_query_.valid &&
          active_occlusion_query_.sample_count_address != sample_count_addr) {
-@@ -1844,6 +1939,38 @@ bool VulkanCommandProcessor::SetupContext() {
+@@ -1844,6 +1943,38 @@ bool VulkanCommandProcessor::SetupContext() {
                                      "swap gamma PWL FXAA-luma compute red/blue fallback");
    }
  
@@ -6397,7 +6596,7 @@ index a40436e..478deb7 100644
    // FXAA compute pipelines, compiled to SPIR-V at runtime.
    std::vector<uint32_t> swap_fxaa_spirv;
    std::string swap_fxaa_compile_error;
-@@ -1969,6 +2096,13 @@ void VulkanCommandProcessor::ShutdownContext() {
+@@ -1969,6 +2100,13 @@ void VulkanCommandProcessor::ShutdownContext() {
    ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device,
                                           swap_fxaa_extreme_pipeline_);
    ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device, swap_fxaa_pipeline_);
@@ -6411,7 +6610,7 @@ index a40436e..478deb7 100644
    ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device,
                                           swap_apply_gamma_compute_pwl_fxaa_luma_pipeline_);
    ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device,
-@@ -2285,6 +2419,9 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
+@@ -2285,6 +2423,9 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
  void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                                         uint32_t frontbuffer_height) {
    SCOPE_profile_cpu_f("gpu");
@@ -6421,7 +6620,7 @@ index a40436e..478deb7 100644
    vertex_buffers_in_sync_[0] = 0;
    vertex_buffers_in_sync_[1] = 0;
  
-@@ -2524,6 +2661,13 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+@@ -2524,6 +2665,13 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
                  "presentation path");
            }
          }
@@ -6435,7 +6634,7 @@ index a40436e..478deb7 100644
          bool use_compute_gamma = swap_apply_gamma_compute_pipeline != VK_NULL_HANDLE;
  
          // TODO(Triang3l): FXAA can result in more than 8 bits of precision.
-@@ -2684,7 +2828,10 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+@@ -2684,7 +2832,11 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
                uint32_t(swap_apply_gamma_compute_descriptor_sets.size()),
                swap_apply_gamma_compute_descriptor_sets.data(), 0, nullptr);
            SwapApplyGammaConstants swap_apply_gamma_constants = {
@@ -6443,11 +6642,12 @@ index a40436e..478deb7 100644
 +              {guest_output_width, guest_output_height},
 +              color.saturation,
 +              color.contrast,
-+              color.black};
++              color.black,
++              color.gamma};
            deferred_command_buffer_.CmdVkPushConstants(
                swap_apply_gamma_compute_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                sizeof(swap_apply_gamma_constants), &swap_apply_gamma_constants);
-@@ -4866,7 +5013,14 @@ bool VulkanCommandProcessor::BeginGuestOcclusionQuery(uint32_t sample_count_addr
+@@ -4866,7 +5018,14 @@ bool VulkanCommandProcessor::BeginGuestOcclusionQuery(uint32_t sample_count_addr
  
    DeferredCommandBuffer& command_buffer = deferred_command_buffer();
    command_buffer.CmdVkResetQueryPool(occlusion_query_pool_, host_index, 1);
@@ -6463,7 +6663,7 @@ index a40436e..478deb7 100644
    active_occlusion_query_.sample_count_address = sample_count_address;
    active_occlusion_query_.host_index = host_index;
    active_occlusion_query_.valid = true;
-@@ -4945,7 +5099,11 @@ void VulkanCommandProcessor::WriteGuestOcclusionResult(uint32_t sample_count_add
+@@ -4945,7 +5104,11 @@ void VulkanCommandProcessor::WriteGuestOcclusionResult(uint32_t sample_count_add
    if (!sample_counts) {
      return;
    }
@@ -6476,7 +6676,7 @@ index a40436e..478deb7 100644
    sample_counts->Total_A = clamped;
    sample_counts->Total_B = 0;
    sample_counts->ZPass_A = clamped;
-@@ -4956,6 +5114,116 @@ void VulkanCommandProcessor::WriteGuestOcclusionResult(uint32_t sample_count_add
+@@ -4956,6 +5119,116 @@ void VulkanCommandProcessor::WriteGuestOcclusionResult(uint32_t sample_count_add
    sample_counts->StencilFail_B = 0;
  }
  
@@ -6593,7 +6793,7 @@ index a40436e..478deb7 100644
  void VulkanCommandProcessor::InitializeTrace() {
    CommandProcessor::InitializeTrace();
  
-@@ -5478,6 +5746,9 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+@@ -5478,6 +5751,9 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
    }
  
    if (is_closing_frame) {

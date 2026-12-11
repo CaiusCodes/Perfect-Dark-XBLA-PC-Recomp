@@ -28,7 +28,7 @@ Free and open-source.
 - **Upscaling and sharpening:** AMD FSR 1 upscaling and adjustable sharpness (AMD CAS)
 - **Frame rate:** 60 FPS with improved frame pacing, V-Sync and an FPS counter
 - **Frame Smoothing:** extra in-between pictures for smoother motion on 120-240 Hz screens, while the game itself still runs at 60 (up to 2x on Vulkan)
-- **Picture options:** Vivid Colours, Black Level and Camera Bob
+- **Picture options:** Vivid Colours, Black Level, Gamma and Camera Bob
 - **Graphics switch:** swap between two looks on the fly with **G** or D-pad Down: the remaster, the original N64 look or an HD texture pack
 - **Instant settings:** most graphics settings apply at once; Render Scale and Graphics API restart the game
 

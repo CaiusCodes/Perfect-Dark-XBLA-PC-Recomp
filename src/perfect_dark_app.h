@@ -7605,6 +7605,14 @@ class PerfectDarkApp : public rex::ReXApp {
                           strlen(kColorLevelNames[i]) + 1);
         }
       }
+      if (!gamma_strings_) gamma_strings_ = mem->SystemHeapAlloc(32 + kGammaLevels * 16);
+      if (gamma_strings_) {
+        WriteGuestBytes(mem, gamma_strings_, "Gamma\n", 7);
+        for (int i = 0; i < kGammaLevels; ++i) {
+          WriteGuestBytes(mem, gamma_strings_ + 32 + uint32_t(i) * 16, kGammaNames[i],
+                          strlen(kGammaNames[i]) + 1);
+        }
+      }
       if (!sharp_strings_) sharp_strings_ = mem->SystemHeapAlloc(32 + kSharpLevels * 16);
       if (sharp_strings_) {
         WriteGuestBytes(mem, sharp_strings_, "Sharpness\n", 11);
@@ -7906,6 +7914,7 @@ class PerfectDarkApp : public rex::ReXApp {
         {"Sharpness", &PdLabelSharpness, &PdSharpnessMenuHandler, 0, 0},
         {"Vivid Colours", &PdColorLabel<0>, &PdColorMenuHandler<0>, 0, 0},
         {"Black Level", &PdColorLabel<1>, &PdColorMenuHandler<1>, 0, 0},
+        {"Gamma", &PdGammaLabel, &PdGammaMenuHandler, 0, 0},
         {"Show FPS", &PdLabelShowFps, &PdShowFpsMenuHandler, 0, 0},
         {"Frame Smoothing", &PdLabelFrameSmoothing, &PdFrameSmoothingMenuHandler, 0, 0},
         {"Graphics API", &PdLabelApi, &PdApiMenuHandler, 0, 0},
@@ -11539,6 +11548,67 @@ class PerfectDarkApp : public rex::ReXApp {
     rex::cvar::SetFlagByName("color_black_level", fmt::format("{}", kBlackLevel[index]));
     SavePcSettings();
     REXLOG_INFO("[color] Black Level {}", index);
+  }
+
+  // ---- Gamma (Settings > Graphics; issue #34, HANDOVER 4ek) ----------------
+  // The whole picture's gamma, after Vivid Colours / Black Level: output =
+  // input ^ (1 / gamma), so above 1.0 lifts the shadows and mid-tones of dark
+  // levels while black and white stay put. 1.0 (unchanged) by default. The SDK
+  // (Classic) and Plume both apply it in their output pass (color_gamma),
+  // live, and screenshots get it too.
+  static constexpr int kGammaLevels = 9;
+  static constexpr double kGammaValues[kGammaLevels] = {0.8, 0.9, 1.0, 1.1, 1.2,
+                                                        1.3, 1.4, 1.5, 1.6};
+  static constexpr int kGammaDefault = 2;  // 1.0
+  static constexpr const char* kGammaNames[kGammaLevels] = {
+      "0.8\n", "0.9\n", "1.0 (default)\n", "1.1\n", "1.2\n", "1.3\n", "1.4\n", "1.5\n", "1.6\n"};
+  static inline uint32_t gamma_strings_ = 0;  // guest: the label (32 bytes), 9 values (16 bytes)
+
+  static int GammaIndex() {
+    const double value = CvarDouble("color_gamma", 1.0);
+    int best = 0;
+    for (int i = 1; i < kGammaLevels; ++i) {
+      if (std::fabs(kGammaValues[i] - value) < std::fabs(kGammaValues[best] - value)) best = i;
+    }
+    return best;
+  }
+
+  static void ApplyGammaIndex(int index) {
+    if (index < 0 || index >= kGammaLevels) return;
+    rex::cvar::SetFlagByName("color_gamma", fmt::format("{}", kGammaValues[index]));
+    SavePcSettings();
+    REXLOG_INFO("[color] Gamma {}", kGammaValues[index]);
+  }
+
+  static void PdGammaLabel(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = gamma_strings_; }
+
+  // Same op protocol as PdResolutionMenuHandler.
+  static void PdGammaMenuHandler(PPCContext& ctx, uint8_t* /*base*/) {
+    PerfectDarkApp* app = current_instance_;
+    auto* mem = (app && app->runtime()) ? app->runtime()->memory() : nullptr;
+    const uint32_t op = ctx.r3.u32;
+    const uint32_t data = ctx.r5.u32;
+    uint32_t ret = 0;
+    switch (op) {
+      case 1:
+        if (mem) WriteGuestU32(mem, data, uint32_t(kGammaLevels));
+        break;
+      case 3: {
+        uint32_t i = mem ? ReadGuestU32(mem, data) : 0;
+        if (i >= uint32_t(kGammaLevels)) i = uint32_t(kGammaDefault);
+        ret = gamma_strings_ + 32 + i * 16;
+        break;
+      }
+      case 6:
+        if (mem) ApplyGammaIndex(int(ReadGuestU32(mem, data)));
+        break;
+      case 7:
+        if (mem) WriteGuestU32(mem, data, uint32_t(GammaIndex()));
+        break;
+      default:
+        break;
+    }
+    ctx.r3.u64 = ret;
   }
 
   // Same op protocol as PdResolutionMenuHandler; which = 0 Vivid, 1 Black Level.

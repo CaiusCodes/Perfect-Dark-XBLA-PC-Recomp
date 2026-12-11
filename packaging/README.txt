@@ -222,6 +222,11 @@ DISPLAY
   without losing the shadows above it. Each is Off, Light, Normal or Heavy,
   both start Off, and changes apply at once.
 
+  Gamma (Settings > Graphics, below Black Level) brightens or darkens the
+  picture's shadows and mid-tones while black and white stay put: above 1.0
+  lifts dark levels and rooms, below 1.0 darkens them. It goes from
+  0.8 to 1.6, starts at 1.0 (unchanged), and changes apply at once.
+
   Frame Smoothing (Settings > Graphics) shows more pictures a second than the
   game's 60, for high refresh rate screens: Off, Auto, 2x (up to 120 a second)
   or 4x (up to 240). The game itself still runs at 60 exactly as before, so

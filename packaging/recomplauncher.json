@@ -132,7 +132,7 @@
   },
   "looks": {
     "allowed": false,
-    "reason": "Not tested with this port's renderer yet. The game has its own Vivid Colours, Black Level, Sharpness and FSR settings under Settings > Graphics."
+    "reason": "Not tested with this port's renderer yet. The game has its own Vivid Colours, Black Level, Gamma, Sharpness and FSR settings under Settings > Graphics."
   },
   "system": {
     "windows": { "version": "10" },
