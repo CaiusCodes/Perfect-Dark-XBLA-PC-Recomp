@@ -59,7 +59,7 @@ A picture named with `-xbla` after the number (`0046-xbla.png`, `xbla\12A6-xbla.
 
 ## Detail textures
 
-A few N64 surfaces are drawn from two textures: the surface's own and a fine detail texture blended in close up. These are the dataDyne carpet (`0046`, with the carpet pile `0074`) and three of Grid's floors and walls (`0DA6`, `0DA8`, `0DA9`, also with `0074`). The remaster drew them from one texture with the detail built in, so in the remastered look the game draws a pack's `0074` into its picture for the surface, as the N64 does. Leave `0074` out (or give `0046` the detail itself in the pack's `xbla` folder) to draw the surface's picture alone.
+A few N64 surfaces are drawn from two textures: the surface's own and a fine detail texture blended in close up. These are the dataDyne carpet (`0046`, with the carpet pile `0074`) and three of Grid's floors and walls (`0DA6`, `0DA8`, `0DA9`, also with `0074`). The remaster drew them from one texture with the detail built in, so the game draws a pack's `0074` into its picture for the surface, as the N64 does, in both looks. Leave `0074` out (or give `0046` the detail itself in the pack's `xbla` folder) to draw the surface's picture alone. The N64 look without a pack does the same with the ROM's own two textures.
 
 ## Without the menus
 

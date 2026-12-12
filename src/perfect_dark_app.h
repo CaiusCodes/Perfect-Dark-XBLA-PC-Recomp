@@ -144,6 +144,8 @@ class PerfectDarkApp;
 
 namespace pd {
 uint64_t NativeFramesShown();  // pd_native_gpu.cpp: frames shown by Plume
+uint64_t NativePicturesShown();   // ... and the different pictures (Show FPS; Frame Rate above 60)
+double NativeDisplayRefreshHz();  // the game's screen's refresh rate (Frame Rate row)
 }
 
 // TEMP_MENU_SCAN: a self-contained, in-process guest-memory write-watch,
@@ -869,7 +871,7 @@ class PerfectDarkApp : public rex::ReXApp {
     SetGuestFrameStats([last_time = std::chrono::steady_clock::now(), last_frames = uint64_t(0),
                         fps = 0.0]() mutable {
       rex::ui::FrameStats stats;
-      const uint64_t frames = GameFramesShown();
+      const uint64_t frames = PicturesShown();
       const auto now = std::chrono::steady_clock::now();
       const double elapsed = std::chrono::duration<double>(now - last_time).count();
       if (last_frames == 0 || frames < last_frames) {
@@ -887,12 +889,34 @@ class PerfectDarkApp : public rex::ReXApp {
     });
   }
 
+  // Show FPS: the different pictures shown so far - under Plume with Frame Rate above 60 the blended
+  // ones too (repeats of a frame's real picture left out); at 60 the game's frames, as before.
+  static uint64_t PicturesShown() {
+    PerfectDarkApp* app = current_instance_;
+    auto* gs = (app && app->runtime()) ? app->runtime()->graphics_system() : nullptr;
+    return (gs ? gs->guest_frame_count() : 0) + pd::NativePicturesShown();
+  }
+
   // The game's frames so far: the Xenos command processor's swaps (Classic)
   // plus the frames Plume showed (only one of them counts in a run).
   static uint64_t GameFramesShown() {
     PerfectDarkApp* app = current_instance_;
     auto* gs = (app && app->runtime()) ? app->runtime()->graphics_system() : nullptr;
     return (gs ? gs->guest_frame_count() : 0) + pd::NativeFramesShown();
+  }
+
+  // Frame Smoothing (0.9.2b-0.9.2a, pd_frame_smoothing) became Frame Rate (pd_frame_rate) in 0.9.3:
+  // 1 Auto = the screen's rate (Display), 2x = 120, 3x = 180, 4x = 240. Done in memory at each start
+  // while the old line is still in perfect_dark.toml (and Frame Rate is at its default); the next save
+  // writes pd_frame_rate and drops pd_frame_smoothing (0, the default, isn't written).
+  static void MigrateFrameSmoothing() {
+    const int old = std::atoi(rex::cvar::GetFlagByName("pd_frame_smoothing").c_str());
+    if (old <= 0) return;
+    rex::cvar::SetFlagByName("pd_frame_smoothing", "0");
+    if (std::atoi(rex::cvar::GetFlagByName("pd_frame_rate").c_str()) != 60) return;
+    const int rate = old == 1 ? 1 : old * 60;
+    rex::cvar::SetFlagByName("pd_frame_rate", std::to_string(rate));
+    REXLOG_INFO("[settings] Frame Smoothing {} carried over as Frame Rate {}", old, rate == 1 ? "Display" : std::to_string(rate));
   }
 
   // Shader template fix-ups, applied right after default.xex is loaded and
@@ -3895,7 +3919,7 @@ class PerfectDarkApp : public rex::ReXApp {
   // like Stick Settings: four checkboxes, labelled with the title update's own words
   // in the game's five languages (Windows-1252, as the game's text). Labels in
   // advanced_strings_, 48 bytes each: the row, the page title, then the options.
-  static constexpr int kAdvancedLabels = 8;
+  static constexpr int kAdvancedLabels = 9;
   static constexpr uint32_t kAdvancedLabelSize = 48;
   static inline uint32_t advanced_strings_ = 0;
   static inline uint32_t advanced_dialog_ = 0;
@@ -3916,6 +3940,8 @@ class PerfectDarkApp : public rex::ReXApp {
          "Sensibilidad al apuntar\n", "Sensibilit\xE0" " mira\n"},
         {"Lock Sight\n", "Blick arretieren\n", "Verrouiller la vis\xE9" "e\n", "Fijar mirilla\n",
          "Aggancia bersaglio\n"},
+        // (8: on Control Options itself, not this page.)
+        {"Vibration\n", "Vibration\n", "Vibration\n", "Vibraci\xF3" "n\n", "Vibrazione\n"},
     };
     int lang = 0;
     switch (running_language_) {
@@ -3939,6 +3965,7 @@ class PerfectDarkApp : public rex::ReXApp {
       case 3: return "pd_legacy_controls";
       case 4: return "pd_secondary_fire_reset";
       case 7: return "pd_lock_sight";
+      case 8: return "input_vibration";  // (the SDK's: every controller)
       default: return "pd_swap_triggers";
     }
   }
@@ -3999,7 +4026,22 @@ class PerfectDarkApp : public rex::ReXApp {
     }
     if (op == 6 && mem && ctx.r5.u32) {
       const char* value = ReadGuestU32(mem, ctx.r5.u32) ? "true" : "false";
-      if (rex::cvar::GetFlagByName(name) != value && rex::cvar::SetFlagByName(name, value)) SavePcSettings();
+      if (rex::cvar::GetFlagByName(name) != value && rex::cvar::SetFlagByName(name, value)) {
+        SavePcSettings();
+        if (kWhich == 8) {
+          REXLOG_INFO("[input] Vibration {}", value[0] == 't' ? "on" : "off");
+          // Off: stop the motors now, not at the game's next request.
+          auto* input = app && app->runtime()
+                            ? dynamic_cast<rex::input::InputSystem*>(app->runtime()->input_system())
+                            : nullptr;
+          if (input && value[0] == 'f') {
+            for (uint32_t u = 0; u < 4; ++u) {
+              rex::input::X_INPUT_VIBRATION off{};
+              input->SetState(u, &off);
+            }
+          }
+        }
+      }
     }
     ctx.r3.u64 = 0;
   }
@@ -7059,6 +7101,29 @@ class PerfectDarkApp : public rex::ReXApp {
         const int id = num(0, -1);
         std::string name;
         for (size_t k = 1; k < c.args.size(); ++k) name += (name.empty() ? "" : " ") + c.args[k];
+        if (name == "N64") {  // the N64 look's picture as pd_native_gpu.cpp classic_bake_detail makes it
+          const pd::texpack::DetailLayer* d = pd::texpack::DetailLayerFor(id);
+          const pd::n64dec::Image* im = pd::n64tex::Get(id);
+          const pd::n64dec::Image* det = d ? pd::n64tex::Get(d->detail) : nullptr;
+          if (!im || !det) {
+            REXLOG_INFO("[test] detailbake {} N64: no ({}{})", id, d ? "" : "no detail layer ", im ? "" : "no N64 picture");
+          } else {
+            const uint8_t* lut = pd::n64tex::ColourLut(nullptr);
+            std::vector<uint8_t> rgba = im->rgba, drgba = det->rgba;
+            for (auto* v : {&rgba, &drgba})
+              for (size_t i = 0; i + 3 < v->size(); i += 4)
+                for (int k = 0; k < 3; ++k) (*v)[i + k] = lut[(*v)[i + k]];
+            uint32_t w = im->w, h = im->h;
+            const std::filesystem::path folder = std::filesystem::path(app->config_path()).parent_path() / "screenshots";
+            std::error_code ec;
+            std::filesystem::create_directories(folder, ec);
+            pd::texpack::WritePng(folder / fmt::format("detail-n64-{}-plain.png", id), rgba.data(), w, h);
+            pd::texpack::BakeDetail(rgba, w, h, drgba, det->w, det->h, *d);
+            pd::texpack::WritePng(folder / fmt::format("detail-n64-{}.png", id), rgba.data(), w, h);
+            REXLOG_INFO("[test] detailbake {} N64: {}x{} -> {}x{} with {} ({}x{})", id, im->w, im->h, w, h, d->detail,
+                        det->w, det->h);
+          }
+        } else {
         const auto index = pd::texpack::IndexFor(name);
         const pd::texpack::DetailLayer* d = pd::texpack::DetailLayerFor(id);
         const std::filesystem::path* base = index ? index->Picture(0, id) : nullptr;
@@ -7078,6 +7143,7 @@ class PerfectDarkApp : public rex::ReXApp {
           pd::texpack::BakeDetail(rgba, w, h, drgba, dw, dh, *d);
           pd::texpack::WritePng(folder / fmt::format("detail-{}.png", id), rgba.data(), w, h);
           REXLOG_INFO("[test] detailbake {} \"{}\": {}x{} with {} ({}x{})", id, name, w, h, d->detail, dw, dh);
+        }
         }
       } else if (c.verb == "dumpall") {  // as the Dump All Textures row
         const bool started = pd::texdump::StartDumpAll(
@@ -7623,7 +7689,7 @@ class PerfectDarkApp : public rex::ReXApp {
       }
       if (!smooth_strings_) smooth_strings_ = mem->SystemHeapAlloc(32 + kSmoothLevels * 16);
       if (smooth_strings_) {
-        WriteGuestBytes(mem, smooth_strings_, "Frame Smoothing\n", 17);
+        WriteGuestBytes(mem, smooth_strings_, "Frame Rate (Experimental)\n", 27);
         for (int i = 0; i < kSmoothLevels; ++i)
           WriteGuestBytes(mem, smooth_strings_ + 32 + uint32_t(i) * 16, kSmoothNames[i], strlen(kSmoothNames[i]) + 1);
       }
@@ -7916,7 +7982,7 @@ class PerfectDarkApp : public rex::ReXApp {
         {"Black Level", &PdColorLabel<1>, &PdColorMenuHandler<1>, 0, 0},
         {"Gamma", &PdGammaLabel, &PdGammaMenuHandler, 0, 0},
         {"Show FPS", &PdLabelShowFps, &PdShowFpsMenuHandler, 0, 0},
-        {"Frame Smoothing", &PdLabelFrameSmoothing, &PdFrameSmoothingMenuHandler, 0, 0},
+        {"Frame Rate (Experimental)", &PdLabelFrameSmoothing, &PdFrameSmoothingMenuHandler, 0, 0},
         {"Graphics API", &PdLabelApi, &PdApiMenuHandler, 0, 0},
     };
     for (RowDef& r : rows) {
@@ -8397,6 +8463,8 @@ class PerfectDarkApp : public rex::ReXApp {
         REXLOG_INFO("[menu_patch] Advanced Control dialog at 0x{:08X} (items 0x{:08X})", advanced_dialog, items);
       }
     }
+    const uint32_t vib_label = advanced_strings_ && fd ? fd->AllocateThunk(&PdLabelAdvanced<8>, 0) : 0;
+    const uint32_t vib_handler = fd ? fd->AllocateThunk(&PdAdvancedCheckbox<8>, 0) : 0;
     int help = 0, layout = 0;
     std::map<uint32_t, uint32_t> relocated;
     ForEachCommittedRegion(mem, [&](uint32_t region_addr, uint32_t region_size) {
@@ -8450,6 +8518,8 @@ class PerfectDarkApp : public rex::ReXApp {
         auto it = relocated.find(items);
         if (it == relocated.end()) {
           std::vector<std::array<uint32_t, 5>> built(rows.begin(), rows.end() - 1);
+          // Vibration (a checkbox, type 0x09), after the game's own options.
+          if (vib_label && vib_handler) built.push_back({0x09000000, 0, vib_label, 0, vib_handler});
           if (controls < 0) built.push_back({0x04000000, 0x00000004, kLayoutTid, 0, kButtonLayoutDialog});
           // A row that opens a page, as Button Layout's.
           if (stick_dialog) built.push_back({0x04000000, 0x00000004, stick_label, 0, stick_dialog});
@@ -8463,8 +8533,9 @@ class PerfectDarkApp : public rex::ReXApp {
           WriteGuestU32(mem, term, kTypeEnd << 24);
           for (int w = 1; w < 5; ++w) WriteGuestU32(mem, term + w * 4, 0);
           it = relocated.emplace(items, dest).first;
-          REXLOG_INFO("[menu_patch] Gamepad options array 0x{:08X} -> 0x{:08X}: {}Stick Settings row added",
-                      items, dest, controls < 0 ? "Button Layout and " : "");
+          REXLOG_INFO("[menu_patch] Gamepad options array 0x{:08X} -> 0x{:08X}: {}{}Stick Settings row added",
+                      items, dest, vib_label && vib_handler ? "Vibration, " : "",
+                      controls < 0 ? "Button Layout and " : "");
         }
         WriteGuestU32(mem, a + 8, it->second);
         ++layout;
@@ -9216,6 +9287,7 @@ class PerfectDarkApp : public rex::ReXApp {
     PdInstallCrashReport();
     ReportSettingsFile();
     EnsurePortSettings(config);
+    MigrateFrameSmoothing();
     // A test build (its version contains "test") is for one bug report: the
     // detailed log is always on and the pacing experiment always off, whatever
     // perfect_dark.toml says, so the player only has to play and send the log.
@@ -11437,31 +11509,53 @@ class PerfectDarkApp : public rex::ReXApp {
     ctx.r3.u64 = ret;
   }
 
-  // ---- Frame Smoothing (Settings > Graphics; pd-fps-wt FPS-NOTES.md) ----------
-  // Plume shows blended pictures between the game's 60 frames a second (pd_frame_smoothing in
-  // pd_native_gpu.cpp): Off, Auto (from the screen's refresh rate), 2x (120 a second), 4x (240).
-  // Applied from the next frame; saved. English, as the other PC rows.
-  static constexpr int kSmoothLevels = 4;
-  static constexpr int kSmoothValue[kSmoothLevels] = {0, 1, 2, 4};  // pd_frame_smoothing
-  static constexpr const char* kSmoothNames[kSmoothLevels] = {"Off\n", "Auto\n", "2x\n", "4x\n"};
-  static inline uint32_t smooth_strings_ = 0;  // guest: the label (32 bytes), 4 values (16 bytes each)
+  // ---- Frame Rate (Experimental) (Settings > Graphics, under Show FPS; FPS-NOTES.md 15) ----------
+  // Pictures a second Plume shows (pd_frame_rate in pd_native_gpu.cpp): 60 = the game's own frames
+  // (the path from before it); above, blended pictures in between - the game itself always runs at 60.
+  // Unlimited = as many as the PC draws; Display = the screen's refresh rate. A rate the screen can't
+  // show (over its rate by more than 3%) or Unlimited turns V-Sync off; V-Sync turned on with one set
+  // sets Display (SetPcVsync). Applied from the next frame; saved. English, as the other PC rows.
+  static constexpr int kSmoothLevels = 7;
+  static constexpr int kSmoothValue[kSmoothLevels] = {60, 90, 120, 144, 240, 0, 1};  // pd_frame_rate
+  static constexpr const char* kSmoothNames[kSmoothLevels] = {"60 (Default)\n", "90\n",        "120\n",    "144\n",
+                                                              "240\n",          "Unlimited\n", "Display\n"};
+  static inline uint32_t smooth_strings_ = 0;  // guest: the label (32 bytes), 7 values (16 bytes each)
+
+  static int FrameRateValue() { return std::atoi(rex::cvar::GetFlagByName("pd_frame_rate").c_str()); }
+
+  // Whether pd_frame_rate value v asks for more than the screen shows (V-Sync must be off for it).
+  // Only Plume draws the extra pictures: under Classic (gpu_native = false) the row changes nothing
+  // else, V-Sync included.
+  static bool FrameRateAboveScreen(int v) {
+    if (!PlumeRunning()) return false;
+    return v == 0 || (v > 60 && double(v) > pd::NativeDisplayRefreshHz() * 1.03);
+  }
 
   static int FrameSmoothingIndex() {
-    const int v = std::atoi(rex::cvar::GetFlagByName("pd_frame_smoothing").c_str());
+    const int v = FrameRateValue();
     for (int i = 0; i < kSmoothLevels; ++i)
       if (kSmoothValue[i] == v) return i;
-    return v == 3 ? 3 : 0;  // (3x, settable in the file, reads as 4x's row)
+    if (v > 1 && v < 60) return 0;
+    // (Another rate, set in the file: shown on the nearest listed one's row.)
+    int best = 0;
+    for (int i = 1; i <= 4; ++i)
+      if (std::abs(kSmoothValue[i] - v) < std::abs(kSmoothValue[best] - v)) best = i;
+    return best;
   }
 
   static void ApplyFrameSmoothingIndex(int index) {
-    // (Compared with the value, not the row: 3x from the file shows on 4x's row, and choosing 4x
-    // there must still set 4.)
-    if (index < 0 || index >= kSmoothLevels ||
-        kSmoothValue[index] == std::atoi(rex::cvar::GetFlagByName("pd_frame_smoothing").c_str()))
-      return;
-    rex::cvar::SetFlagByName("pd_frame_smoothing", std::to_string(kSmoothValue[index]));
+    // (Compared with the value, not the row: a rate from the file shows on the nearest row, and
+    // choosing that row there must still set its value.)
+    if (index < 0 || index >= kSmoothLevels || kSmoothValue[index] == FrameRateValue()) return;
+    const int v = kSmoothValue[index];
+    rex::cvar::SetFlagByName("pd_frame_rate", std::to_string(v));
+    const bool vsync_off = FrameRateAboveScreen(v) && GetPcVsync();
+    if (vsync_off) rex::cvar::SetFlagByName("vsync", "false");
     SavePcSettings();
-    REXLOG_INFO("[settings] Frame Smoothing {}", kSmoothValue[index]);
+    if (vsync_off) ApplyVsyncToSwapChain();
+    REXLOG_INFO("[settings] Frame Rate {}{}", v == 0 ? std::string("Unlimited") : v == 1 ? std::string("Display")
+                                                                                       : std::to_string(v),
+                vsync_off ? " (V-Sync turned off: the screen shows fewer)" : "");
   }
 
   static void PdLabelFrameSmoothing(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = smooth_strings_; }
@@ -11481,6 +11575,10 @@ class PerfectDarkApp : public rex::ReXApp {
         uint32_t i = mem ? ReadGuestU32(mem, data) : 0;
         if (i >= uint32_t(kSmoothLevels)) i = 0;
         ret = smooth_strings_ + 32 + i * 16;
+        if (mem && smooth_strings_ && kSmoothValue[i] == 1) {  // "Display (144)": the screen's rate now
+          const std::string s = fmt::format("Display ({})\n", std::lround(pd::NativeDisplayRefreshHz()));
+          if (s.size() < 16) WriteGuestBytes(mem, ret, s.c_str(), s.size() + 1);
+        }
         break;
       }
       case 6: {
@@ -11747,11 +11845,33 @@ class PerfectDarkApp : public rex::ReXApp {
     return value == "true" || value == "1";
   }
 
+  // Vulkan reads V-Sync only when its swap chain is made (vulkan_presenter.cpp): after a change, the
+  // swap chain is made again at once, as a window resize does (a Frame Rate above the screen would
+  // otherwise run into mailbox V-Sync until the next start). Direct3D 12 reads it every 32 presents.
+  static void ApplyVsyncToSwapChain() {
+    PerfectDarkApp* app = current_instance_;
+    if (!app) return;
+    app->app_context().CallInUIThreadDeferred([]() {
+      auto* graphics = ConcreteGraphics();
+      rex::ui::Presenter* presenter = graphics ? graphics->presenter() : nullptr;
+      if (!pd::native_vk::PresenterIsVulkan(presenter)) return;
+      presenter->OnSurfaceResizeFromUIThread();
+      REXLOG_INFO("[settings] V-Sync {}: Vulkan swap chain made again", GetPcVsync() ? "on" : "off");
+    });
+  }
+
   static void SetPcVsync(bool enabled) {
     // command_processor.cpp reads REXCVAR_GET(vsync) every loop iteration, so
-    // this takes effect on the next frame - no context reinit needed.
+    // this takes effect on the next frame - no context reinit needed. (Vulkan's
+    // swap chain reads it when made: ApplyVsyncToSwapChain makes it again.)
+    // V-Sync on with a Frame Rate the screen can't show: Frame Rate becomes Display.
+    if (enabled && FrameRateAboveScreen(FrameRateValue())) {
+      rex::cvar::SetFlagByName("pd_frame_rate", "1");
+      REXLOG_INFO("[settings] Frame Rate Display (V-Sync turned on)");
+    }
     if (rex::cvar::SetFlagByName("vsync", enabled ? "true" : "false")) {
       SavePcSettings();
+      ApplyVsyncToSwapChain();
     }
   }
 

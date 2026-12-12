@@ -14,6 +14,7 @@ Back in Game Mode it's in your library. Don't set a Proton version for it: it's 
 ## Playing in Game Mode
 
 - The game runs at 60 frames a second. Setting the screen to 60 Hz in the Quick Access menu (Performance) gives the smoothest motion.
+- **Settings → Graphics → Frame Rate (Experimental)** can show 90 pictures a second on a Deck OLED (Display), with the game itself still at 60; it starts at 60. The Windows build under Proton has less CPU time to spare on a Deck and can't always keep up above 60: use the Linux build for it.
 - The right stick's response starts at 1.2 on the Deck, for finer aiming near the centre. Change it under **Settings → Gamepad Controls → Control Options → Stick Settings**; your own choice is kept.
 - The extras the Windows setup offers (all cheats, 100% story completion, all multiplayer content) are lines in `resources/userdata/perfect_dark.toml`: set `pd_unlock_all_cheats`, `pd_story_complete` or `pd_unlock_all_multiplayer` to `true` while the game is closed. The language is in the game, under **Help & Options → Settings → Display Interface → Language**.
 

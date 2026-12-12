@@ -38,7 +38,7 @@ using rex::ui::vulkan::VulkanDevice;
 using rex::ui::vulkan::VulkanPresenter;
 namespace util = rex::ui::vulkan::util;
 
-constexpr uint32_t kFrames = 6;  // at most: 3 as before frame smoothing, 6 while it is on (SetFrames)
+constexpr uint32_t kFrames = 12;  // at most: 3 as before Frame Rate, 12 while it is above 60 (SetFrames)
 constexpr VkFormat kFrameFormat = VK_FORMAT_B8G8R8A8_UNORM;  // the renderer's scene format
 #if defined(_WIN32)
 constexpr VkExternalMemoryHandleTypeFlagBits kHandleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
@@ -80,7 +80,7 @@ struct State {
   VkImage rframe[kFrames] = {};
   VkDeviceMemory rmemory[kFrames] = {};
   bool rwritten[kFrames] = {};
-  int read_by[kFrames] = {-1, -1, -1, -1, -1, -1};  // the command slot whose fence ends the presenter's read
+  int read_by[kFrames] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};  // the command slot whose fence ends the presenter's read
   uint32_t next = 0;
   uint32_t frames = 3, made = 0;  // the ring in use (shared frames and present slots), and the frames made
   // Output pass.
@@ -572,7 +572,7 @@ bool SetFrames(uint32_t n) {
   n = std::clamp<uint32_t>(n, 3, kFrames);
   std::lock_guard lock(g_lock);
   if (!s.ready || n == s.frames) return s.ready;
-  for (uint32_t k = s.made; k < n; ++k) {  // (made once, kept: frame smoothing switched on again uses them)
+  for (uint32_t k = s.made; k < n; ++k) {  // (made once, kept: Frame Rate set above 60 again uses them)
     if (!make_shared_frame(k)) {
       REXKRNL_WARN("PDNATIVE Vulkan: sharing frame images with the presenter failed (frame smoothing)");
       return false;

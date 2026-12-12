@@ -6852,7 +6852,7 @@ index b52ae15..1fa9396 100644
        if (upload_buffer_previous != upload_buffer && !upload_regions_.empty()) {
          assert_true(upload_buffer_previous != VK_NULL_HANDLE);
 diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
-index e132acb..d6d84ed 100644
+index e132acb..a2c8054 100644
 --- a/src/input/input_system.cpp
 +++ b/src/input/input_system.cpp
 @@ -13,6 +13,7 @@
@@ -6863,7 +6863,27 @@ index e132acb..d6d84ed 100644
  #include <rex/input/flags.h>
  #include <rex/input/input_driver.h>
  #include <rex/input/input_system.h>
-@@ -57,9 +58,18 @@ void InputSystem::SetActiveCallback(std::function<bool()> callback) {
+@@ -22,10 +23,19 @@
+ #include <rex/input/xinput/xinput_input_driver.h>
+ #include <rex/logging.h>
+ 
++#include <atomic>
++
+ REXCVAR_DEFINE_STRING(input_backend, "sdl", "Input", "Input backend: sdl, xinput")
+     .allowed({"sdl", "xinput"});
+ 
+ REXCVAR_DEFINE_BOOL(guide_button, false, "Input", "Enable guide button pass-through");
++REXCVAR_DEFINE_BOOL(input_vibration, true, "Input",
++                    "Controller vibration (rumble). Off: the game's vibration reaches every controller as "
++                    "\"motors off\"")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++REXCVAR_DEFINE_BOOL(input_vibration_trace, false, "Input",
++                    "Test: log each change in the vibration the game asks for (and whether it is sent on)")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ namespace rex::input {
+ 
+ InputSystem::InputSystem(rex::ui::Window* window) : window_(window) {}
+@@ -57,9 +67,18 @@ void InputSystem::SetActiveCallback(std::function<bool()> callback) {
    }
  }
  
@@ -6882,7 +6902,7 @@ index e132acb..d6d84ed 100644
  
    bool any_connected = false;
    for (auto& driver : drivers_) {
-@@ -76,6 +86,7 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
+@@ -76,6 +95,7 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
  
  X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
    SCOPE_profile_cpu_f("hid");
@@ -6890,7 +6910,7 @@ index e132acb..d6d84ed 100644
  
    bool any_connected = false;
    bool first_result = true;
-@@ -88,6 +99,9 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+@@ -88,6 +108,9 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
        any_connected = true;
      }
      if (result == X_ERROR_SUCCESS) {
@@ -6900,7 +6920,7 @@ index e132acb..d6d84ed 100644
        if (first_result) {
          merged = state;
          first_result = false;
-@@ -120,6 +134,10 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+@@ -120,6 +143,10 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
      return any_connected ? X_ERROR_EMPTY : X_ERROR_DEVICE_NOT_CONNECTED;
    }
  
@@ -6911,15 +6931,28 @@ index e132acb..d6d84ed 100644
    if (out_state) {
      *out_state = merged;
    }
-@@ -128,6 +146,7 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+@@ -128,6 +155,20 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
  
  X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration) {
    SCOPE_profile_cpu_f("hid");
 +  rex::diag::SlowCallTimer timer("input SetState", 2.0, user_index);
++
++  // Vibration off (input_vibration): every request becomes "motors off", which also stops
++  // a vibration already running at the game's next request.
++  X_INPUT_VIBRATION off{};
++  if (vibration && REXCVAR_GET(input_vibration_trace) && user_index < 4) {
++    static std::atomic<uint32_t> last[4] = {~0u, ~0u, ~0u, ~0u};
++    const uint16_t left = vibration->left_motor_speed, right = vibration->right_motor_speed;
++    const uint32_t asked = uint32_t(left) << 16 | right;
++    if (last[user_index].exchange(asked) != asked)
++      REXLOG_INFO("[input] vibration asked, user {}: {}/{}{}", user_index, left, right,
++                  REXCVAR_GET(input_vibration) ? "" : " (Vibration off: 0/0 sent)");
++  }
++  if (vibration && !REXCVAR_GET(input_vibration)) vibration = &off;
  
    bool any_connected = false;
    for (auto& driver : drivers_) {
-@@ -145,18 +164,28 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
+@@ -145,18 +186,28 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
  X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
                                     X_INPUT_KEYSTROKE* out_keystroke) {
    SCOPE_profile_cpu_f("hid");

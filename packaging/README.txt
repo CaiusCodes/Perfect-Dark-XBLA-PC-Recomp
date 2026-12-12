@@ -149,7 +149,8 @@ KEYBOARD AND MOUSE
   Title screen          Any key or a left click starts.
 
 An Xbox controller works too. Settings > Gamepad Controls > Control Options has
-two pages of PC options for it:
+a Vibration box (untick it to switch the controller's rumble off, for every
+controller; on by default) and two pages of PC options:
   Stick Settings        Right / Left Stick Dead Zone (how far a stick moves before
                         it counts) and Right / Left Stick Response (higher is
                         slower near the centre for precise aiming; full tilt is
@@ -227,15 +228,17 @@ DISPLAY
   lifts dark levels and rooms, below 1.0 darkens them. It goes from
   0.8 to 1.6, starts at 1.0 (unchanged), and changes apply at once.
 
-  Frame Smoothing (Settings > Graphics) shows more pictures a second than the
-  game's 60, for high refresh rate screens: Off, Auto, 2x (up to 120 a second)
-  or 4x (up to 240). The game itself still runs at 60 exactly as before, so
-  gameplay, difficulty and online play are unchanged; the extra pictures are
-  drawn between the game's own frames. Auto matches your screen (nothing below
-  100 Hz), and no setting sends more pictures than your screen can show. It
-  adds a little input delay (about 9 ms at 2x) and uses spare graphics card
-  power: a busy PC shows fewer extra pictures, never a slower game. It starts
-  Off, is off in split-screen, and Vulkan shows up to 2x.
+  Frame Rate (Experimental) (Settings > Graphics, under Show FPS) sets how
+  many pictures a second you see: 60 (Default), 90, 120, 144, 240, Unlimited
+  or Display (your screen's refresh rate). The game itself always runs at 60
+  exactly as before, so gameplay, difficulty and online play are unchanged;
+  above 60 the extra pictures are drawn between the game's own frames. It adds
+  about one game frame of input delay (15-25 ms in tests) and uses spare
+  graphics card power: a busy PC shows fewer extra pictures, never
+  a slower game. A rate above your screen's (or Unlimited) turns V-Sync off,
+  so the picture can tear; turning V-Sync back on sets Display. Show FPS counts
+  the pictures you see. Off in split-screen and in menus; Vulkan shows up to
+  240. At 60 nothing changes from earlier versions.
 
   F12 saves a screenshot to resources\userdata\screenshots.
 
@@ -339,6 +342,14 @@ TEXTURE PACKS AND N64 TEXTURES
   pack version comes with a newer game version. If the list is empty, import
   packs you downloaded yourself with Import Texture Pack...
 
+  What a pack changes depends on what it holds. PD Ultimate Plus HD and XBLA
+  Plus HD have pictures for the N64's textures and for the remaster's own
+  (characters, guns, the Carrington Institute's desk monitors and the other
+  things the remaster redrew). PD Forever Plus HD and the two compact (Quest)
+  packs have pictures for the N64's textures only: with them, the rooms and
+  many props change, while the things the remaster redrew keep the remaster's
+  pictures.
+
   N64 textures: once the ROM is imported, choose N64 for Texture Pack 1 or 2
   (importing it doesn't change them). N64 mode draws the N64's textures,
   characters, guns, props, level rooms, skies (with the N64's star field where
@@ -434,10 +445,12 @@ TEXTURE PACKS AND N64 TEXTURES
   surface's own and a fine "detail" texture blended in close up: the dataDyne
   carpet (0046, with the carpet pile 0074) and three of Grid's floors and
   walls (0DA6, 0DA8, 0DA9, also with 0074). The remaster drew them from one
-  texture with the detail built in, so in the remastered look the game draws
-  a pack's 0074 into its picture for the surface, as the N64 does. Leave
-  0074 out (or give 0046 the detail itself in the pack's "xbla" folder) to
-  draw the surface's picture alone.
+  texture with the detail built in, so the game draws a pack's 0074 into its
+  picture for the surface, as the N64 does, in both looks. Leave 0074 out (or
+  give 0046 the detail itself in the pack's "xbla" folder) to draw the
+  surface's picture alone. The N64 look without a pack does the same with
+  the ROM's own two textures, so the carpet has its fine pile close up as on
+  an N64.
 
   Packs made from version 0.9.2's dump (decimal numbers like "0123.png" or
   "0123 wall.png", in its remastered and n64 folders) still work as before. A

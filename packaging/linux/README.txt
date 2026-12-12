@@ -68,6 +68,10 @@ it is a Linux program.
 
 The game runs at 60 frames per second. In Game Mode, setting the screen to
 60 Hz in the Quick Access menu (Performance) gives the smoothest motion.
+Frame Rate (Experimental) (Settings > Graphics) can show 90 pictures a second
+on a Deck OLED (Display), with the game itself still at 60; it starts at 60.
+The Windows build under Proton has less CPU time to spare on a Deck, so above
+60 it can't always keep up; use this build for it.
 
 On the Deck the right stick's response starts at 1.2 (Settings > Gamepad
 Controls > Control Options > Stick Settings), for finer aiming near the

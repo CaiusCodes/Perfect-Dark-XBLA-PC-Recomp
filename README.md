@@ -27,7 +27,7 @@ Free and open-source.
 - **Render scale:** 1x, 2x or 3x the Xbox's 1280 x 720
 - **Upscaling and sharpening:** AMD FSR 1 upscaling and adjustable sharpness (AMD CAS)
 - **Frame rate:** 60 FPS with improved frame pacing, V-Sync and an FPS counter
-- **Frame Smoothing:** extra in-between pictures for smoother motion on 120-240 Hz screens, while the game itself still runs at 60 (up to 2x on Vulkan)
+- **Frame Rate (Experimental):** 90, 120, 144, 240, Unlimited or your screen's refresh rate, with in-between pictures for smoother motion, while the game itself still runs at 60, so gameplay and network play are unchanged (60 by default)
 - **Picture options:** Vivid Colours, Black Level, Gamma and Camera Bob
 - **Graphics switch:** swap between two looks on the fly with **G** or D-pad Down: the remaster, the original N64 look or an HD texture pack
 - **Instant settings:** most graphics settings apply at once; Render Scale and Graphics API restart the game
@@ -38,7 +38,7 @@ Free and open-source.
 - **Mouse menu navigation:** point, click and scroll through the menus
 - **Mouse-steered gadgets:** the CamSpy, the hoverbike and the Slayer's guided rocket
 - **Dynamic input prompts:** on-screen tips show your keyboard keys when no controller is connected
-- **Controller support:** Xbox controllers with the original console controls
+- **Controller support:** Xbox controllers with the original console controls, with vibration you can switch off
 - **Stick Settings:** dead zone and response curve for each stick, for finer aiming (on a Steam Deck the right stick starts at 1.2)
 - **Advanced Control:** the options from Rare's 2010 Xbox 360 update: Legacy, Southpaw, Swap Triggers, Secondary Fire Reset, Lock Sight and Aim Sensitivity
 - **N64 explosions:** explosions last as long as on the N64, as in Rare's 2010 update
@@ -73,7 +73,7 @@ Everything is under **Settings → Graphics → Texture Packs**. Both need Plume
 - **Download Texture Packs...:** download the Perfect Dark Plus HD packs from inside the game. Only pack versions approved for this game version can be downloaded, each checked against a checksum built into the game.
 - **Import Texture Pack...:** one file picker for your own N64 Perfect Dark ROM (PAL or NTSC-U, any byte order), a texture pack's `.zip` or folder, or pictures named by texture number.
 - **N64 mode:** draws the N64's textures, characters, guns, props, level rooms, skies, star fields and water from your ROM. The HUD, fonts and menus keep their current look, and in a network match each player can use either look.
-- **HD texture packs:** packs made for the N64 PC port load as they are, including the [Perfect Dark Plus HD](https://github.com/retro-foundry/Perfect-Dark-Plus-HD-Textures) packs. N64 emulator HD packs (Rice / GLideN64 hi-res naming) work too.
+- **HD texture packs:** packs made for the N64 PC port load as they are, including the [Perfect Dark Plus HD](https://github.com/retro-foundry/Perfect-Dark-Plus-HD-Textures) packs. N64 emulator HD packs (Rice / GLideN64 hi-res naming) work too. PD Ultimate Plus HD and XBLA Plus HD also cover what the remaster redrew (characters, guns and more); PD Forever Plus HD and the compact (Quest) packs cover the N64's textures, so those things keep the remaster's look with them.
 
 No N64 game data is included: N64 mode only reads the ROM you import, and texture packs are their makers' work. Making your own pack? See [Texture packs for pack makers](docs/texture-packs.md).
 
