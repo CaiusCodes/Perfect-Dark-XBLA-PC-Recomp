@@ -859,6 +859,27 @@ bool PdMusicSkipRestop(uint8_t* base, uint32_t seqp) {
   return true;
 }
 
+// Bloom (Settings > Graphics; issue #35). The milky full-screen glow over bright lights is the
+// game's "overexposure" (N64 sky_render_overexposure, sub_8223AB58 here): the sun's and every
+// lamp's glare add to the player's overexposure values (sky_set_overexposure, sub_8223AA70) and
+// a nearly see-through rectangle over the whole view shows them, easing by 8 a frame - so it
+// pulses as flares come and go behind walls. Off skips only that rectangle: the flare sprites
+// stay, and the values are still kept and cleared as before. Night vision and the IR scanner
+// keep it (their white-out in bright light is the gadget's own effect, bondview.c).
+REXCVAR_DEFINE_BOOL(pd_bloom, true, "PerfectDark",
+                    "The milky full-screen glow over bright lights and lens flares (the game's overexposure); "
+                    "night vision and the IR scanner keep theirs when off");
+
+// Before the overexposure rectangle is drawn (r11 = the current player): true skips it.
+bool PdSkipOverexposure(uint8_t* base, uint32_t player) {
+  if (REXCVAR_GET(pd_bloom) || player == 0) return false;
+  auto load = [&](uint32_t a) { return _byteswap_ulong(*reinterpret_cast<const uint32_t*>(base + a)); };
+  // USINGDEVICE: not dead (+224), devicesactive (+196) & ~devicesinhibit (+7292);
+  // DEVICE_NIGHTVISION 0x1, DEVICE_IRSCANNER 0x8.
+  const bool gadget = load(player + 224) == 0 && (load(player + 196) & ~load(player + 7292) & 0x9) != 0;
+  return !gadget;
+}
+
 uint32_t PdOsCountStep(uint32_t real_step) {
   const int rate = PdHighFpsRate();
   // one frame of the N64 count (46.875 MHz): 781250 at 60 Hz

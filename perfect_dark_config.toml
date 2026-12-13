@@ -122,6 +122,16 @@ name = "PdHookMusicRestop"
 registers = ["r3"]
 jump_address_on_true = 0x822400C4
 
+# Bloom (Settings > Graphics, pd_bloom, main.cpp; issue #35): the milky full-screen glow over
+# bright lights is the overexposure rectangle (N64 sky_render_overexposure = sub_8223AB58).
+# Placed after its value > 0 test, where r11 is the current player; true skips the draw and
+# goes to the code that keeps and clears the values (0x8223AF14).
+[[midasm_hook]]
+address = 0x8223AC90
+name = "PdHookOverexposure"
+registers = ["r11"]
+jump_address_on_true = 0x8223AF14
+
 # ---- Controls -----------------------------------------------------------------------
 
 # Auto-Aim off in new and restored control settings (PC aims with the mouse).

@@ -28,6 +28,7 @@ int PdHighFpsRate();
 uint32_t PdAudioUpdatePool(uint32_t count);
 void PdMusicQueueTickWait();
 bool PdMusicSkipRestop(uint8_t* base, uint32_t seqp);
+bool PdSkipOverexposure(uint8_t* base, uint32_t player);
 bool PdMenuSkipScanWanted(uint32_t dialog);
 void PdMenuSkipNote(uint32_t item, uint32_t skipped);
 bool PdExtraAllCheats();
@@ -134,6 +135,12 @@ void PdHookMusicQueueTick() {
 }
 bool PdHookMusicRestop(PPCRegister& r3) {
   return PdMusicSkipRestop(HookBase(), r3.u32);
+}
+
+// Bloom off (pd_bloom, main.cpp): in sky_render_overexposure after its "anything to show" test
+// (r11 = the current player); true jumps past the full-screen rectangle to the bookkeeping.
+bool PdHookOverexposure(PPCRegister& r11) {
+  return PdSkipOverexposure(HookBase(), r11.u32);
 }
 
 void PdHookGpuWaitBackoff() {

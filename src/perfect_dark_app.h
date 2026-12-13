@@ -7679,6 +7679,8 @@ class PerfectDarkApp : public rex::ReXApp {
                           strlen(kGammaNames[i]) + 1);
         }
       }
+      if (!bloom_label_) bloom_label_ = mem->SystemHeapAlloc(16);
+      if (bloom_label_) WriteGuestBytes(mem, bloom_label_, "Bloom\n", 7);
       if (!sharp_strings_) sharp_strings_ = mem->SystemHeapAlloc(32 + kSharpLevels * 16);
       if (sharp_strings_) {
         WriteGuestBytes(mem, sharp_strings_, "Sharpness\n", 11);
@@ -7981,6 +7983,7 @@ class PerfectDarkApp : public rex::ReXApp {
         {"Vivid Colours", &PdColorLabel<0>, &PdColorMenuHandler<0>, 0, 0},
         {"Black Level", &PdColorLabel<1>, &PdColorMenuHandler<1>, 0, 0},
         {"Gamma", &PdGammaLabel, &PdGammaMenuHandler, 0, 0},
+        {"Bloom", &PdLabelBloom, &PdBloomMenuHandler, 0, 0},
         {"Show FPS", &PdLabelShowFps, &PdShowFpsMenuHandler, 0, 0},
         {"Frame Rate (Experimental)", &PdLabelFrameSmoothing, &PdFrameSmoothingMenuHandler, 0, 0},
         {"Graphics API", &PdLabelApi, &PdApiMenuHandler, 0, 0},
@@ -11679,6 +11682,27 @@ class PerfectDarkApp : public rex::ReXApp {
   }
 
   static void PdGammaLabel(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = gamma_strings_; }
+
+  // ---- Bloom (Settings > Graphics; issue #35) --------------------------------
+  // The milky full-screen glow over bright lights and lens flares (the game's
+  // overexposure; pd_bloom and its codegen hook, main.cpp). On by default, as
+  // the game shipped; Off leaves the flares themselves and night vision's /
+  // the IR scanner's white-out. Live, both renderers.
+  static inline uint32_t bloom_label_ = 0;  // guest: "Bloom\n" (16 bytes)
+  static void PdLabelBloom(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = bloom_label_; }
+  static bool GetPcBloom() {
+    const std::string value = rex::cvar::GetFlagByName("pd_bloom");
+    return value != "false" && value != "0";
+  }
+  static void SetPcBloom(bool enabled) {
+    if (rex::cvar::SetFlagByName("pd_bloom", enabled ? "true" : "false")) {
+      SavePcSettings();
+      REXLOG_INFO("[settings] Bloom {}", enabled ? "on" : "off");
+    }
+  }
+  static void PdBloomMenuHandler(PPCContext& ctx, uint8_t*) {
+    PdTwoStateHandler(ctx, kStrOff, kStrOn, &GetPcBloom, &SetPcBloom);
+  }
 
   // Same op protocol as PdResolutionMenuHandler.
   static void PdGammaMenuHandler(PPCContext& ctx, uint8_t* /*base*/) {
