@@ -800,6 +800,65 @@ uint32_t PdAudioUpdatePool(uint32_t count) {
   return bigger;
 }
 
+// Defection's intro script waits for its music in a loop with no yield: "music event
+// queue empty? go on; tick the queue (configure_environment AIENVCMD_TICKMUSICQUEUE);
+// again" (the N64 decomp's setupame.c func0422_intro; Rare's PAL final dropped the loop).
+// When the intro track needs a music player that is still busy, each tick stops that
+// player again (the play-event handler, sub_8223FE80) and returns "not yet". On the N64
+// the audio thread preempted the loop. Here the game thread went round thousands of times
+// a millisecond: the stop events filled the player's 512-entry event queue, the player's
+// own STOP and tick events were dropped, and the game thread and the audio thread both
+// spun for ever. That is the hang on Retry after Exit Game in Defection (every time, at
+// any frame rate, in 0.9.2a too; the log fills with "tw/td trap hit (type 22)").
+REXCVAR_DEFINE_BOOL(pd_music_loop_fix, true, "PerfectDark",
+                    "Defection's intro waits for its music without flooding the music player's "
+                    "event queue (the hang on Retry after Exit Game)");
+
+// AIENVCMD_TICKMUSICQUEUE, before the tick: a tick that follows another within 100 ms
+// (the loop going round) first sleeps 0.5 ms, so the audio thread runs in between, as it
+// did on the N64. The first tick of a wait doesn't sleep. Game thread only. A wait still
+// going after 1 s is logged each second (a hang would show here).
+namespace {
+std::atomic<uint32_t> g_music_restops_skipped{0};
+}
+void PdMusicQueueTickWait() {
+  if (!REXCVAR_GET(pd_music_loop_fix)) return;
+  using clock = std::chrono::steady_clock;
+  static clock::time_point start{}, last{};
+  static uint32_t sleeps = 0, waits = 0;
+  static int64_t logged_s = 0;
+  const clock::time_point now = clock::now();
+  if (last != clock::time_point{} && now - last < std::chrono::milliseconds(100)) {
+    if (sleeps++ == 0 && waits++ < 20)
+      REXLOG_INFO("[music] the intro waits for a music player to stop (pd_music_loop_fix)");
+    SleepHalfMillisecond();
+    const int64_t s = std::chrono::duration_cast<std::chrono::seconds>(clock::now() - start).count();
+    if (s >= 1 && s != logged_s) {
+      logged_s = s;
+      REXLOG_WARN("[music] the intro has waited {} s for a music player to stop ({} ticks, {} repeated stops skipped)",
+                  s, sleeps + 1, g_music_restops_skipped.load());
+    }
+  } else {
+    start = now;
+    sleeps = 0;
+    logged_s = 0;
+    g_music_restops_skipped = 0;
+  }
+  last = clock::now();
+}
+
+// The play-event handler is about to stop a busy music player (sub_8224E270): true skips
+// it while the player is already stopping (state 2 at +40; 0 stopped, 1 playing). The
+// player's handler acts on a stop only while playing (sub_82270498, event 17), so this
+// stop would do nothing but take a place in the player's event queue.
+bool PdMusicSkipRestop(uint8_t* base, uint32_t seqp) {
+  if (!REXCVAR_GET(pd_music_loop_fix) || seqp == 0) return false;
+  const uint32_t state = _byteswap_ulong(*reinterpret_cast<const uint32_t*>(base + seqp + 40));
+  if (state != 2) return false;
+  ++g_music_restops_skipped;
+  return true;
+}
+
 uint32_t PdOsCountStep(uint32_t real_step) {
   const int rate = PdHighFpsRate();
   // one frame of the N64 count (46.875 MHz): 781250 at 60 Hz

@@ -237,7 +237,7 @@ DISPLAY
   graphics card power: a busy PC shows fewer extra pictures, never
   a slower game. A rate above your screen's (or Unlimited) turns V-Sync off,
   so the picture can tear; turning V-Sync back on sets Display. Show FPS counts
-  the pictures you see. Off in split-screen and in menus; Vulkan shows up to
+  the pictures you see, in play and in the menus. Off in split-screen; Vulkan shows up to
   240. At 60 nothing changes from earlier versions.
 
   F12 saves a screenshot to resources\userdata\screenshots.

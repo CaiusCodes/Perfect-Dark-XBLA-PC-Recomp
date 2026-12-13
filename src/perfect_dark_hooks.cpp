@@ -26,6 +26,8 @@ bool PdIdleSleep();
 void PdNetFrameWaitBackoff();
 int PdHighFpsRate();
 uint32_t PdAudioUpdatePool(uint32_t count);
+void PdMusicQueueTickWait();
+bool PdMusicSkipRestop(uint8_t* base, uint32_t seqp);
 bool PdMenuSkipScanWanted(uint32_t dialog);
 void PdMenuSkipNote(uint32_t item, uint32_t skipped);
 bool PdExtraAllCheats();
@@ -122,6 +124,16 @@ void PdHookTimerR3FromR10(PPCRegister& r3, PPCRegister& r10) {
 
 void PdHookAudioUpdatePool(PPCRegister& r11) {
   r11.u64 = PdAudioUpdatePool(r11.u32);
+}
+
+// Defection's intro music wait (pd_music_loop_fix, main.cpp): before configure_environment's
+// AIENVCMD_TICKMUSICQUEUE tick (`bl musicTickEvents`), and before the play-event handler's
+// `bl` to stop a busy music player (r3 = the player): true skips that stop.
+void PdHookMusicQueueTick() {
+  PdMusicQueueTickWait();
+}
+bool PdHookMusicRestop(PPCRegister& r3) {
+  return PdMusicSkipRestop(HookBase(), r3.u32);
 }
 
 void PdHookGpuWaitBackoff() {

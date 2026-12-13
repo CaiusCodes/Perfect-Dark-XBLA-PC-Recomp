@@ -262,16 +262,39 @@ REXCVAR_DEFINE_INT32(gpu_native_interp_max_pictures, 8, "GPU",
                      "Frame Rate: most pictures drawn for one game frame (2-8; 8 = 480 a second; Vulkan 4)")
     .range(2, 8);
 REXCVAR_DEFINE_BOOL(gpu_native_interp_keep_cadence, true, "GPU",
-                    "Frame Rate: a frame without in-between pictures (a cut, loading, paused) is presented on "
+                    "Frame Rate: a frame without in-between pictures (a cut, loading) is presented on "
                     "each of its picture times, so the screen's refreshes stay even");
+REXCVAR_DEFINE_BOOL(gpu_native_interp_room_boxes, true, "GPU",
+                    "Frame Rate: in-between pictures cut each room to both frames' boxes for it (the doorway it is "
+                    "seen through, from the last frame's camera and the newer one), not the newer one's alone "
+                    "(false: holes in rooms seen through a doorway during a quick turn)");
+REXCVAR_DEFINE_BOOL(gpu_native_interp_view_fit, true, "GPU",
+                    "Frame Rate: in-between pictures place the things that came into view this frame (no partner in "
+                    "the last frame) by the camera's turn, fitted to the rest (false: where the newer frame has "
+                    "them; a quick turn left a gap beside them)");
+REXCVAR_DEFINE_BOOL(gpu_native_interp_in_place, true, "GPU",
+                    "Frame Rate: a draw whose partner sat elsewhere while a look-alike with another texture sat where "
+                    "it is now is drawn as the newer frame has it (a dialog that takes the focus takes the focused "
+                    "title bar's texture; false: its title bar flashed half-way to the old one's place)");
+REXCVAR_DEFINE_BOOL(gpu_native_interp_menus, true, "GPU",
+                    "Frame Rate: in-between pictures also while the game's clock is stopped (the menus, the pause "
+                    "menu), so they run at the chosen rate too (false = the game's 60 there)");
 REXCVAR_DEFINE_DOUBLE(gpu_native_interp_alpha, 0.0, "GPU",
                       "Frame interpolation test: if above 0, every in-between frame is this far towards the "
                       "newer frame (1 = the newer's matrices: a replay that should match it); below 0, that many "
                       "frames further back than the last (what is blended shows plainly); 0 = evenly spaced");
+REXCVAR_DEFINE_BOOL(gpu_native_interp_debug_holes, false, "GPU",
+                    "Frame Rate test: in-between pictures clear to magenta, so a hole in them (nothing drawn there) "
+                    "shows as magenta in a shot");
+REXCVAR_DEFINE_INT32(gpu_native_test_burst, 0, "GPU",
+                     "Test (Direct3D 12): the next N pictures handed to the presenter (at most 90: 0.75 s at 120), "
+                     "each one, saved as <exe>\\burst\\b<burst>-<picture>.bmp with burst<burst>.txt (each picture's "
+                     "game frame, real or in-between, its blend); set back to 0 when started");
 REXCVAR_DEFINE_INT32(gpu_native_interp_debug, 0, "GPU",
                      "Frame interpolation test: 1 = show only the in-between frames (screenshots see them), "
                      "2 = log every pairing decision of the next frame, 3 = a line per frame (pairs, cuts), "
-                     "4 = 3 and a line per draw that jumped (not blended), every frame");
+                     "4 = 3 and a line per draw that jumped (not blended), every frame, 5 = 3 and a line per draw "
+                     "(with its first vertex), every frame");
 REXCVAR_DEFINE_BOOL(gpu_native_interp_vertices, true, "GPU",
                     "Frame interpolation test: blend the positions of draws whose vertices the CPU transformed "
                     "(PD's rooms, sky and most props); off = they stay where the newer frame has them");
@@ -392,6 +415,11 @@ uint32_t kGuestW = 1280, kGuestH = 720;
 // (gpu_native_api = vulkan makes OnPreSetup start it on Vulkan).
 bool g_vulkan = false;
 uint32_t g_scene_scale = 1, g_scene_w = kGuestW, g_scene_h = kGuestH;
+// Set while a draw's scissor from the game's own window scissor is being set (the recorder keeps it with the
+// draw's record for the in-between pictures: gpu_native_interp_room_boxes).
+bool g_scissor_from_game = false;
+bool g_interp_replaying = false;  // (set while interp_replay replays the recording: gpu_native_interp_debug_holes)
+uint32_t g_scissor_op = UINT32_MAX;  // where the recorder put it in its ops (UINT32_MAX: not recorded)
 constexpr RenderFormat kSceneFormat = RenderFormat::B8G8R8A8_UNORM;
 
 // A vertex input. For declarations: stream = D3D stream, type = D3DDECLTYPE.
@@ -883,6 +911,7 @@ struct RecList final : RenderCommandList {
     real->setScissors(r, n);
     if (!rec) return;
     std::vector<RenderRect> rr(r, r + n);
+    if (g_scissor_from_game) g_scissor_op = uint32_t(ops.size());  // (the draw's record: interp_replay may widen it)
     ops.emplace_back([rr = std::move(rr)](RenderCommandList* l) { l->setScissors(rr.data(), uint32_t(rr.size())); });
   }
   void setFramebuffer(const RenderFramebuffer* f) override {
@@ -898,7 +927,9 @@ struct RecList final : RenderCommandList {
     if (!rec) return;
     std::vector<RenderRect> rr(r, r + n);
     ops.emplace_back([=, rr = std::move(rr)](RenderCommandList* l) {
-      l->clearColor(i, c, rr.empty() ? nullptr : rr.data(), uint32_t(rr.size()));
+      const bool holes = g_interp_replaying && REXCVAR_GET(gpu_native_interp_debug_holes);
+      l->clearColor(i, holes ? RenderColor(1.0f, 0.0f, 1.0f, 1.0f) : c, rr.empty() ? nullptr : rr.data(),
+                    uint32_t(rr.size()));
     });
   }
   void clearDepthStencil(bool d, bool s, float dv, uint32_t sv, const RenderRect* r, uint32_t n) override {
@@ -980,6 +1011,14 @@ struct InterpDraw {
   uint32_t vstride = 0, vpos = 0, vpos_n = 0;  // bytes a vertex, the position's offset in it, its floats (3-4)
   uint32_t vb_op = UINT32_MAX;  // index in g_rec.ops of its setVertexBuffers
   bool vblend = false;          // (pairing) its positions are blended with its partner's
+  // Its scissor as the game set it (the window scissor: the box of the doorway a room is seen through)
+  // and where that is in g_rec.ops; sc_both (pairing): the box around its own and its partner's, for
+  // the in-between pictures (gpu_native_interp_room_boxes).
+  RenderRect sc, sc_both;
+  uint32_t sc_op = UINT32_MAX;
+  bool sc_widen = false;
+  bool vest = false;  // (pairing) no partner: its last-frame places come from the camera's turn (interp_fit_view)
+  float vmoved = 0;   // (pairing) how far its vertices moved from its partner's, over their size (0: not, or no partner)
   // How its first kMatchFloats constants changed since its partner (interp_pair_frame): the next
   // frame's nearest-pairs test moves it on by that much first (interp_distance; GoldenEye's lesson 4).
   static constexpr uint32_t kMatchFloats = 36;
@@ -1075,6 +1114,15 @@ struct Interp {
   uint64_t vblended = 0, vstuck = 0;   // pairs whose vertices were blended, and new ones that couldn't be
   uint64_t voverflow = 0;              // pictures whose blended vertices didn't all fit kInterpVerts
   uint64_t vswapped = 0, vno_op = 0;   // draws replayed with blended vertices; vblend draws without a vertex-buffer op
+  uint64_t sc_widened = 0;             // draws whose room box the in-between pictures widen to both frames' (room_boxes)
+  uint32_t sc_widened_frame = 0;       // (this frame's paired ones)
+  uint64_t in_place = 0;               // pairs drawn as the newer frame has them: another's texture taken in place
+  // The camera's turn this frame (interp_fit_view): a position's x y w now ~ view_h x the last frame's;
+  // view_inv its inverse; depth follows w by view_dz (z ~ view_dz w + c). view_ok: fitted well enough to
+  // place the draws without a partner (vest).
+  double view_h[9] = {}, view_inv[9] = {}, view_dz = 0;
+  bool view_ok = false;
+  uint64_t view_fits = 0, view_placed = 0;  // frames fitted, draws placed by it (the 600-frame line)
   bool dump_replay = false;            // (debug 2: the next replay logs its first blended vertices)
   double replay_ms = 0;
 } g_interp;
@@ -1086,6 +1134,10 @@ uint32_t interp_parts();
 uint64_t g_interp_consts_most = 0, g_interp_verts_most = 0;
 
 void present_to_presenter(uint32_t k);
+// What the next picture handed to the presenter is (gpu_native_test_burst): its game frame, -1 real or
+// the in-between picture's index, its blend. Set just before present_to_presenter, on its thread.
+struct BurstTag { uint64_t frame = 0; int32_t sub = -1; float alpha = 1; double at = 0; };
+BurstTag g_burst_tag;
 void precise_wait_until(double target_ms);
 double now_ms();
 // Pictures that went to the screen (with Frame Rate above 60, more than the game's frames), and of
@@ -1104,7 +1156,7 @@ void note_picture(bool repeat = false) {
 // with their times and goes on. (PD's presenter shows each frame refreshed at once: no pacing of its
 // own to turn off, unlike GoldenEye's.)
 struct PresentQueue {
-  struct Item { double at; uint32_t k; bool repeat = false; };
+  struct Item { double at; uint32_t k; bool repeat = false; uint64_t frame = 0; int32_t sub = -1; float alpha = 1; };
   std::mutex mutex;
   std::condition_variable cv;
   std::deque<Item> items;
@@ -1150,6 +1202,7 @@ void present_thread_main() {
       if (g.out.ready && g.out.ready->GetCompletedValue() < g.out.tex_ready[it.k])
         g_pq.gpu_late.fetch_add(1, std::memory_order_relaxed);
 #endif
+      g_burst_tag = {it.frame, it.sub, it.alpha, t};
       present_to_presenter(it.k);
       note_picture(it.repeat);
     }
@@ -1189,14 +1242,14 @@ void present_thread_main() {
     g_pq.cv.notify_all();
   }
 }
-void present_at(double at, uint32_t k, bool repeat = false) {
+void present_at(double at, uint32_t k, bool repeat = false, uint64_t frame = 0, int32_t sub = -1, float alpha = 1) {
   {
     std::lock_guard<std::mutex> lock(g_pq.mutex);
     if (!g_pq.started) {
       g_pq.started = true;
       std::thread(present_thread_main).detach();
     }
-    g_pq.items.push_back({at, k, repeat});
+    g_pq.items.push_back({at, k, repeat, frame, sub, alpha});
     ++g_pq.in_use[k];
   }
   g_pq.cv.notify_all();
@@ -1847,12 +1900,95 @@ bool update_gamma_ramp(ID3D12GraphicsCommandList* list, uint32_t a) {
   return o.ramp_ready;
 }
 
+// Test (gpu_native_test_burst): consecutive pictures as handed to the presenter, copied into a
+// readback buffer on its queue, written out once the last is done (a thread of its own).
+struct Burst {
+  ID3D12Resource* rb = nullptr;
+  uint32_t slots = 0, want = 0, got = 0, number = 0, pitch = 0;
+  uint64_t done_value = 0;
+  std::vector<BurstTag> tags;
+  std::atomic<bool> writing{false};
+} g_burst;
+void burst_write(ID3D12Fence* done, uint64_t value, uint32_t w, uint32_t h) {
+  while (done->GetCompletedValue() < value) Sleep(2);
+  const std::wstring dir = exe_dir() + L"\\burst";
+  CreateDirectoryW(dir.c_str(), nullptr);
+  uint8_t* mapped = nullptr;
+  D3D12_RANGE range{0, SIZE_T(g_burst.pitch) * h * g_burst.got};
+  if (SUCCEEDED(g_burst.rb->Map(0, &range, reinterpret_cast<void**>(&mapped)))) {
+    std::string list;
+    for (uint32_t i = 0; i < g_burst.got; ++i) {
+      wchar_t name[64];
+      swprintf(name, 64, L"\\b%u-%03u.bmp", g_burst.number, i);
+      if (FILE* f = _wfopen((dir + name).c_str(), L"wb")) {
+        const uint32_t image = w * h * 4;
+        uint8_t hd[54] = {'B', 'M'};
+        auto put = [&](int at, uint32_t v) { std::memcpy(hd + at, &v, 4); };
+        put(2, 54 + image); put(10, 54); put(14, 40); put(18, w); put(22, uint32_t(-int32_t(h)));
+        hd[26] = 1; hd[28] = 32; put(34, image);
+        std::fwrite(hd, 1, 54, f);
+        const uint8_t* src = mapped + SIZE_T(g_burst.pitch) * h * i;
+        for (uint32_t y = 0; y < h; ++y) std::fwrite(src + SIZE_T(y) * g_burst.pitch, 1, SIZE_T(w) * 4, f);
+        std::fclose(f);
+      }
+      const BurstTag& tg = g_burst.tags[i];
+      list += fmt::format("{:03} frame {} {} alpha {:.3f} at {:.2f}\n", i, tg.frame,
+                          tg.sub < 0 ? std::string("real") : fmt::format("in-between {}", tg.sub), tg.alpha,
+                          tg.at - g_burst.tags[0].at);
+    }
+    D3D12_RANGE none{0, 0};
+    g_burst.rb->Unmap(0, &none);
+    wchar_t name[48];
+    swprintf(name, 48, L"\\burst%u.txt", g_burst.number);
+    if (FILE* f = _wfopen((dir + name).c_str(), L"wb")) {
+      std::fwrite(list.data(), 1, list.size(), f);
+      std::fclose(f);
+    }
+  }
+  REXKRNL_INFO("PDNATIVE test burst {}: {} pictures written", g_burst.number, g_burst.got);
+  g_burst.want = g_burst.got = 0;
+  g_burst.tags.clear();
+  g_burst.writing = false;
+}
+
 // Hands shared frame k to the presenter: its queue waits for our copy, then
 // converts the frame into the guest output it paints (with FSR, the overlays).
 void present_to_presenter(uint32_t k) {
   Native::Out& o = g.out;
+  if (const int32_t want = REXCVAR_GET(gpu_native_test_burst); want > 0 && !g_burst.writing) {
+    rex::cvar::SetFlagByName("gpu_native_test_burst", "0");
+    const uint32_t pitch = (uint32_t(g_scene_w) * 4 + 255) & ~255u;
+    const uint32_t n = uint32_t(std::min(want, 90));
+    if (!g_burst.rb || g_burst.slots < n || g_burst.pitch != pitch) {
+      if (g_burst.rb) g_burst.rb->Release();
+      g_burst.rb = nullptr;
+      D3D12_HEAP_PROPERTIES heap{};
+      heap.Type = D3D12_HEAP_TYPE_READBACK;
+      D3D12_RESOURCE_DESC bd{};
+      bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+      bd.Width = UINT64(pitch) * g_scene_h * n;
+      bd.Height = 1;
+      bd.DepthOrArraySize = 1;
+      bd.MipLevels = 1;
+      bd.SampleDesc.Count = 1;
+      bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+      if (FAILED(o.pdev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                 nullptr, IID_PPV_ARGS(&g_burst.rb))))
+        g_burst.rb = nullptr;
+      g_burst.slots = g_burst.rb ? n : 0;
+      g_burst.pitch = pitch;
+    }
+    if (g_burst.rb) {
+      g_burst.want = n;
+      g_burst.got = 0;
+      ++g_burst.number;
+      g_burst.writing = true;
+      REXKRNL_INFO("PDNATIVE test burst {}: the next {} pictures", g_burst.number, n);
+    }
+  }
+  const BurstTag tag = g_burst_tag;
   o.presenter->RefreshGuestOutput(g_scene_w, g_scene_h, g_scene_w, g_scene_h,
-                                  [k, &o](rex::ui::Presenter::GuestOutputRefreshContext& context) {
+                                  [k, &o, tag](rex::ui::Presenter::GuestOutputRefreshContext& context) {
     auto& c = static_cast<rex::ui::d3d12::D3D12Presenter::D3D12GuestOutputRefreshContext&>(context);
     context.SetIs8bpc(true);
     const uint32_t a = o.next_list;
@@ -1899,8 +2035,23 @@ void present_to_presenter(uint32_t k) {
     o.list->SetComputeRoot32BitConstants(0, sizeof(constants) / 4, &constants, 0);
     o.list->SetComputeRootDescriptorTable(1, gpu);
     o.list->Dispatch((g_scene_w + 7) / 8, (g_scene_h + 7) / 8, 1);
+    const bool burst = g_burst.writing && g_burst.got < g_burst.want;
+    if (burst) {  // (gpu_native_test_burst)
+      D3D12_RESOURCE_BARRIER b = transition(o.ptex[k], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                            D3D12_RESOURCE_STATE_COPY_SOURCE);
+      o.list->ResourceBarrier(1, &b);
+      D3D12_TEXTURE_COPY_LOCATION to{}, from{};
+      to.pResource = g_burst.rb;
+      to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+      to.PlacedFootprint.Offset = UINT64(g_burst.pitch) * g_scene_h * g_burst.got;
+      to.PlacedFootprint.Footprint = {DXGI_FORMAT_B8G8R8A8_UNORM, UINT(g_scene_w), UINT(g_scene_h), 1, g_burst.pitch};
+      from.pResource = o.ptex[k];
+      from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+      o.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    }
     D3D12_RESOURCE_BARRIER back[2] = {
-        transition(o.ptex[k], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+        transition(o.ptex[k], burst ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                   D3D12_RESOURCE_STATE_COMMON),
         transition(dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kOutState)};
     o.list->ResourceBarrier(2, back);
     o.list->Close();
@@ -1920,6 +2071,11 @@ void present_to_presenter(uint32_t k) {
     o.pqueue->ExecuteCommandLists(1, lists);
     o.pqueue->Signal(o.done_p, ++o.done_value);
     o.list_done[a] = o.tex_done[k] = o.done_value;
+    if (burst) {
+      g_burst.tags.push_back(tag);
+      if (++g_burst.got == g_burst.want)
+        std::thread(burst_write, o.done_p, o.done_value, uint32_t(g_scene_w), uint32_t(g_scene_h)).detach();
+    }
     return true;
   });
 }
@@ -5008,7 +5164,14 @@ void set_common_state(uint32_t dev) {
       const int32_t k = int32_t(g_scene_scale), w = int32_t(g_scene_w), h = int32_t(g_scene_h);
       scissor = RenderRect(std::min(l * k, w), std::min(t * k, h), std::min(r * k, w), std::min(b * k, h));
     }
+    g_scissor_from_game = true;
+    g_scissor_op = UINT32_MAX;
     g.cmd->setScissors(&scissor, 1);
+    g_scissor_from_game = false;
+    if (g_interp.next_pending && g_scissor_op != UINT32_MAX) {  // (kept with the draw's record: room boxes)
+      g_interp.next.sc = scissor;
+      g_interp.next.sc_op = g_scissor_op;
+    }
   }
 
   // Constants: guest big-endian floats -> little-endian.
@@ -6207,15 +6370,73 @@ uint64_t interp_key(const InterpDraw& d) {
   uint64_t k = d.vs * 0x9E3779B97F4A7C15ull ^ (d.ps + 0x632BE59BD9B4E019ull);
   k ^= (uint64_t(d.prim) << 56) ^ (uint64_t(d.count) << 24) ^ uint64_t(d.tex0) * 0xC2B2AE3D27D4EB4Full;
   // The viewport too: in split-screen each player's view draws the same models with its own camera,
-  // and pairing by order alone would blend one view's draw towards the other's camera.
-  k ^= uint64_t(d.vp) * 0x165667B19E3779F9ull;
+  // and pairing by order alone would blend one view's draw towards the other's camera. Only for a view
+  // of split-screen's size (at most 60% of the screen, as interp_views): a film's bars sliding in or out
+  // change the viewport every frame, and with it in the key nothing paired - every frame of the slide a
+  // cut, Show FPS 50-100 (the user, 2026-12-12, the Carrington Institute's intro: 58 cuts in 10 s).
+  if (d.vp_area <= 0.6f) k ^= uint64_t(d.vp) * 0x165667B19E3779F9ull;
   return d.up ? ~k : k;  // (UP draws never pair with the others)
+}
+
+// (gpu_native_interp_debug 5) A draw's first kept vertex position and its vertex constants' first values.
+std::string interp_first_vertex(const InterpDraw& d) {
+  std::string s;
+  if (!d.verts.empty() && d.vstride && d.vpos + 16 <= d.verts.size()) {
+    float f[4];
+    std::memcpy(f, &d.verts[d.vpos], 16);
+    s = fmt::format(" [v0 {:.1f} {:.1f} {:.2f} {:.2f}]", f[0], f[1], f[2], f[3]);
+  }
+  if (d.c.size() >= 4) s += fmt::format(" [c0 {:.3f} {:.3f} {:.3f} {:.3f}]", d.c[0], d.c[1], d.c[2], d.c[3]);
+  return s;
 }
 
 // Whether two draws' kept vertices (InterpDraw::verts) have the same layout and count.
 inline bool interp_same_verts(const InterpDraw& a, const InterpDraw& b) {
   return !a.verts.empty() && a.verts.size() == b.verts.size() && a.vstride == b.vstride && a.vpos == b.vpos &&
          a.vpos_n == b.vpos_n;
+}
+
+enum class VertChange { None, Blend, Jump, Stuck };
+VertChange interp_vertex_change(const InterpDraw& a, const InterpDraw& b, float* rms = nullptr);
+
+// Whether all of a draw's kept vertices have the same w: drawn flat on the screen (a menu, the HUD),
+// not in the world (whose w is each vertex's depth).
+bool interp_flat(const InterpDraw& d) {
+  if (d.vpos_n != 4 || d.verts.empty() || !d.vstride) return false;
+  const size_t n = d.verts.size() / d.vstride;
+  float w0;
+  std::memcpy(&w0, &d.verts[d.vpos + 12], 4);
+  if (!(w0 > 0)) return false;
+  for (size_t v = 1; v < n; ++v) {
+    float w;
+    std::memcpy(&w, &d.verts[v * d.vstride + d.vpos + 12], 4);
+    if (!(std::fabs(w - w0) <= 1e-4f * w0)) return false;
+  }
+  return true;
+}
+
+// For a draw whose partner (its key's: the same texture) was far from where it is now: whether the
+// last frame had a look-alike of another texture (the same shaders, vertex count and viewport) where it
+// is now. Then the game moved a texture from one thing to another rather than moving the thing: in a
+// menu, the dialog that takes the focus takes the focused title bar's texture as the old dialog goes,
+// and the new dialog's title bar paired with the old one's (the only one with that texture) - blended
+// half-way between the two, a flash across the top of the dialog in one in-between picture each time a
+// menu opened (the user, 2026-12-12: "flicker at the top blue bar after entering one of the menus").
+// Pairing it with the look-alike instead would blend the two textures' constants: drawn as the newer
+// frame has it.
+bool interp_swapped_in_place(const InterpDraw& b, uint32_t ai) {
+  const Interp& I = g_interp;
+  for (uint32_t j = 0; j < I.prev.size(); ++j) {
+    if (j == ai) continue;
+    const InterpDraw& c = I.prev[j];
+    if (c.up || c.tex0 == b.tex0 || c.vs != b.vs || c.ps != b.ps || c.prim != b.prim || c.count != b.count ||
+        c.vp != b.vp || !interp_same_verts(c, b))
+      continue;
+    float moved = 1;
+    const VertChange k = interp_vertex_change(c, b, &moved);
+    if (k == VertChange::None || (k == VertChange::Blend && moved < 0.02f)) return true;
+  }
+  return false;
 }
 
 // How far apart two draws' matrices are: the first 9 registers (c0-c8: the camera's projection and
@@ -6303,8 +6524,7 @@ RegChange interp_reg_change(const InterpDraw& a, const InterpDraw& b, uint32_t r
 // their RMS size - a turn of ~30 degrees or a step over half the distance, the matrix rules' Turn
 // and Step for vertices. Stuck: new vertices that can't be blended (another layout, or no copy of
 // the last frame's): drawn as recorded, as before.
-enum class VertChange { None, Blend, Jump, Stuck };
-VertChange interp_vertex_change(const InterpDraw& a, const InterpDraw& b, float* rms = nullptr) {
+VertChange interp_vertex_change(const InterpDraw& a, const InterpDraw& b, float* rms) {
   if (a.vdata == b.vdata) return VertChange::None;
   if (!interp_same_verts(a, b)) return VertChange::Stuck;
   const size_t n = b.verts.size() / b.vstride;
@@ -6425,6 +6645,125 @@ void interp_match(std::vector<uint32_t>& partner) {
 // whose vertex constants differ and didn't jump: a register that turned or stepped
 // (interp_reg_change) makes the draw a jump, drawn as recorded. False when a quarter of the pairs
 // jumped (a cut: the frame is shown as it is), most draws have no partner, or nothing paired.
+// 3x3 inverse (row-major); false if singular.
+bool interp_invert3(const double* m, double* out) {
+  const double c00 = m[4] * m[8] - m[5] * m[7], c01 = m[5] * m[6] - m[3] * m[8], c02 = m[3] * m[7] - m[4] * m[6];
+  const double det = m[0] * c00 + m[1] * c01 + m[2] * c02;
+  double scale = 0;
+  for (int i = 0; i < 9; ++i) scale = std::max(scale, std::fabs(m[i]));
+  if (!(std::fabs(det) > 1e-9 * scale * scale * scale)) return false;
+  const double r = 1.0 / det;
+  out[0] = c00 * r; out[1] = (m[2] * m[7] - m[1] * m[8]) * r; out[2] = (m[1] * m[5] - m[2] * m[4]) * r;
+  out[3] = c01 * r; out[4] = (m[0] * m[8] - m[2] * m[6]) * r; out[5] = (m[2] * m[3] - m[0] * m[5]) * r;
+  out[6] = c02 * r; out[7] = (m[1] * m[6] - m[0] * m[7]) * r; out[8] = (m[0] * m[4] - m[1] * m[3]) * r;
+  return true;
+}
+
+// The camera's turn this frame, for the draws without a partner. PD draws its rooms and most props with
+// positions the CPU has already transformed (clip coordinates, InterpDraw::verts), so a draw that came
+// into view this frame (a part of a room at the picture's edge or through a doorway in a turn) has no
+// last-frame place to blend from: drawn where the newer frame has it while its neighbours are blended
+// part of the way back, a quick turn opened a gap beside it (the sky or the room behind showed; the
+// user, 2026-12-12). Turning about the eye maps every clip position's x y w by one 3x3 matrix (the
+// projection, the turn and the projection's inverse, all linear); depth is the projection's straight
+// line in w (z = a w + b, the same both frames). (A 4x4 fit over x y z w was tried first: z and w are
+// nearly proportional, so its inverse was ill-conditioned and threw walls across the picture.) Fitted
+// by least squares (up to 64 vertices a draw) to the blended pairs, twice - the second time without the
+// draws the first fit misses by over 1% (they moved on their own: guards, doors, the gun; walking's
+// parallax) - its inverse gives each new draw's last-frame place. Only for draws drawn with the shaders
+// of a well-fitted one (rooms, props: not a muzzle flash, which stays on screen), and only when most of
+// what blended fits.
+void interp_fit_view() {
+  Interp& I = g_interp;
+  I.view_ok = false;
+  bool any = false;
+  for (const InterpDraw& d : I.cur) any |= d.vest;
+  if (!any || !REXCVAR_GET(gpu_native_interp_view_fit)) return;
+  static std::vector<uint32_t> use;  // indices into I.pairs
+  use.clear();
+  for (uint32_t k = 0; k < I.pairs.size(); ++k) {
+    const InterpDraw& b = I.cur[I.pairs[k].first];
+    const InterpDraw& a = I.prev[I.pairs[k].second];
+    if (b.vblend && b.vpos_n == 4 && !b.up && interp_same_verts(a, b)) use.push_back(k);
+  }
+  const size_t candidates = use.size();
+  if (candidates < 4) return;
+  auto pos = [](const InterpDraw& d, size_t v, double* out) {  // x y w, z
+    float f[4];
+    std::memcpy(f, &d.verts[v * d.vstride + d.vpos], 16);
+    out[0] = f[0]; out[1] = f[1]; out[2] = f[3]; out[3] = f[2];
+    return std::isfinite(f[0]) && std::isfinite(f[1]) && std::isfinite(f[2]) && std::isfinite(f[3]) && f[3] > 1e-4f;
+  };
+  auto miss = [&](uint32_t k, const double* h) {  // how far h misses one pair's x y w, over their size (RMS)
+    const InterpDraw& a = I.prev[I.pairs[k].second];
+    const InterpDraw& b = I.cur[I.pairs[k].first];
+    const size_t n = b.verts.size() / b.vstride, step = std::max<size_t>(1, n / 64);
+    double e2 = 0, s2 = 0;
+    for (size_t v = 0; v < n; v += step) {
+      double o[4], w[4];
+      if (!pos(a, v, o) || !pos(b, v, w)) continue;
+      for (int r = 0; r < 3; ++r) {
+        const double p = h[r * 3] * o[0] + h[r * 3 + 1] * o[1] + h[r * 3 + 2] * o[2];
+        e2 += (p - w[r]) * (p - w[r]);
+        s2 += w[r] * w[r];
+      }
+    }
+    return s2 > 0 ? std::sqrt(e2 / s2) : 1.0;
+  };
+  double h[9];
+  double sw = 0, sz = 0, sww = 0, swz = 0, sn = 0;  // (depth's line in w, from the kept draws' newer positions)
+  for (int pass = 0; pass < 2; ++pass) {
+    double soo[9] = {}, sno[9] = {};
+    size_t nv = 0;
+    sw = sz = sww = swz = sn = 0;
+    for (uint32_t k : use) {
+      const InterpDraw& a = I.prev[I.pairs[k].second];
+      const InterpDraw& b = I.cur[I.pairs[k].first];
+      const size_t n = b.verts.size() / b.vstride, step = std::max<size_t>(1, n / 64);
+      for (size_t v = 0; v < n; v += step) {
+        double o[4], w[4];
+        if (!pos(a, v, o) || !pos(b, v, w)) continue;
+        for (int r = 0; r < 3; ++r)
+          for (int c = 0; c < 3; ++c) {
+            soo[r * 3 + c] += o[r] * o[c];
+            sno[r * 3 + c] += w[r] * o[c];
+          }
+        sw += w[2]; sz += w[3]; sww += w[2] * w[2]; swz += w[2] * w[3]; sn += 1;
+        ++nv;
+      }
+    }
+    double inv[9];
+    if (nv < 16 || !interp_invert3(soo, inv)) return;
+    for (int r = 0; r < 3; ++r)
+      for (int c = 0; c < 3; ++c)
+        h[r * 3 + c] = sno[r * 3] * inv[c] + sno[r * 3 + 1] * inv[3 + c] + sno[r * 3 + 2] * inv[6 + c];
+    if (pass == 1) break;
+    std::erase_if(use, [&](uint32_t k) { return !(miss(k, h) < 0.01); });
+    if (use.size() * 2 < candidates || use.size() < 4) return;  // (most of what blended doesn't follow one turn)
+  }
+  const double den = sn * sww - sw * sw;
+  if (!(std::fabs(den) > 1e-9 * std::max(1.0, sn * sww)) || !interp_invert3(h, I.view_inv)) return;
+  I.view_dz = (sn * swz - sw * sz) / den;
+  std::memcpy(I.view_h, h, sizeof(h));
+  // The shaders of the well-fitted draws: a new draw is placed only if it is drawn as one of them is.
+  static std::vector<uint64_t> kinds;
+  kinds.clear();
+  for (uint32_t k : use) {
+    const InterpDraw& b = I.cur[I.pairs[k].first];
+    kinds.push_back(b.vs * 31 + b.ps);
+  }
+  std::sort(kinds.begin(), kinds.end());
+  uint32_t placed = 0;
+  for (InterpDraw& d : I.cur) {
+    if (!d.vest) continue;
+    d.vest = std::binary_search(kinds.begin(), kinds.end(), d.vs * 31 + d.ps);
+    placed += d.vest ? 1 : 0;
+  }
+  I.view_ok = placed > 0;
+  ++I.view_fits;
+  I.view_placed += placed;
+}
+
 bool interp_pair_frame();
 bool interp_pair() {  // (timed: the game thread's pairing time counts in its budget, interp_budget_subs)
   const double t0 = now_ms();
@@ -6444,11 +6783,12 @@ bool interp_pair_frame() {
   uint32_t vblend_n = 0, vstuck_n = 0;  // pairs with their vertices blended, with new ones that can't be
   float max_turn = 0, max_move = 0;  // (the largest row change and translation step, for debug 3)
   const int32_t debug = REXCVAR_GET(gpu_native_interp_debug);
-  const bool dbg = debug == 2 || debug == 4;  // a line per draw (4: jumped ones only, every frame)
+  const bool dbg = debug == 2 || debug == 4 || debug == 5;  // a line per draw (4: jumped ones only, every frame)
   if (debug == 2) rex::cvar::SetFlagByName("gpu_native_interp_debug", "0");  // (one frame)
   I.dump_replay = debug == 2;
   // Debug 3 and 4 also count what the rule before 2026-12-08 would have said (any step over 300 units).
-  const bool dbg3 = debug == 3 || debug == 4;
+  const bool dbg3 = debug == 3 || debug == 4 || debug == 5;
+  const bool menus = g32(0x82648C2Cu) == 0;  // (g_Vars lvupdate240: the game's clock stopped - menus, the pause menu)
   uint32_t old_jumped = 0, new_vertices = 0;  // (pairs whose vertex data changed: moved by the CPU, not by constants)
   static uint64_t old_last_cut = UINT64_MAX - 1;
   static std::vector<std::string> unpaired_lines;  // (debug 4: logged if the frame is a cut)
@@ -6456,10 +6796,11 @@ bool interp_pair_frame() {
   for (uint32_t i = 0; i < I.cur.size(); ++i) {
     const InterpDraw& b = I.cur[i];
     auto unpaired = [&](const char* why) {
-      if (debug == 2 || debug == 4) {
-        std::string line = fmt::format("PDNATIVE interp draw {}{} vs {:016X} ps {:016X} prim {} n {} tex {:08X}: {}", i,
-                                       b.up ? " (UP)" : "", b.vs, b.ps, b.prim, b.count, b.tex0, why);
-        if (debug == 2) REXKRNL_INFO("{}", line); else unpaired_lines.push_back(std::move(line));
+      if (debug == 2 || debug == 4 || debug == 5) {
+        std::string line = fmt::format("PDNATIVE interp draw {}{} vs {:016X} ps {:016X} prim {} n {} tex {:08X}: {}{}", i,
+                                       b.up ? " (UP)" : "", b.vs, b.ps, b.prim, b.count, b.tex0, why,
+                                       debug == 5 ? interp_first_vertex(b) : std::string());
+        if (debug != 4) REXKRNL_INFO("{}", line); else unpaired_lines.push_back(std::move(line));
       }
     };
     // UP draws (vertices given with the draw: the HUD, text, sprites, corona tests) pair too, among
@@ -6467,10 +6808,28 @@ bool interp_pair_frame() {
     // flares carry the camera in theirs, so blending moves them with the blended camera. What their
     // vertices hold (a crosshair's place on screen) stays as the newer frame has it.
     const uint32_t ai = partner[i];
-    if (ai == UINT32_MAX) { unpaired("no partner (or more than the last frame had)"); continue; }
+    if (ai == UINT32_MAX) {
+      unpaired("no partner (or more than the last frame had)");
+      I.cur[i].vest = !b.up && b.vpos_n == 4 && !b.verts.empty() && b.vb_op != UINT32_MAX;  // (interp_fit_view)
+      continue;
+    }
     const InterpDraw& a = I.prev[ai];
     if (a.bytes != b.bytes || a.c.size() != b.c.size()) { unpaired("constants of another size"); continue; }
     ++paired;
+    // The game cuts each room to the box of the doorway it is seen through, from its own camera. An
+    // in-between picture's camera is between the two frames' cameras, and so is that doorway: cut to the
+    // newer box alone, the part of the room the turn hadn't brought into it yet was missing and the sky or
+    // the room behind showed through the floor and walls in a quick turn (the user, 2026-12-12). The box
+    // around both frames' boxes holds it at every camera between them; the walls around the doorway still
+    // hide the rest (depth). A cut-scene's letterbox is the same in both.
+    if (b.sc_op != UINT32_MAX && a.sc_op != UINT32_MAX && REXCVAR_GET(gpu_native_interp_room_boxes)) {
+      InterpDraw& w = I.cur[i];
+      w.sc_both = RenderRect(std::min(a.sc.left, b.sc.left), std::min(a.sc.top, b.sc.top),
+                             std::max(a.sc.right, b.sc.right), std::max(a.sc.bottom, b.sc.bottom));
+      w.sc_widen = w.sc_both.left != b.sc.left || w.sc_both.top != b.sc.top || w.sc_both.right != b.sc.right ||
+                   w.sc_both.bottom != b.sc.bottom;
+      if (w.sc_widen) { ++I.sc_widened; ++I.sc_widened_frame; }
+    }
     const bool vchanged = a.vdata != b.vdata;
     if (vchanged) ++new_vertices;
     // The same vertices as the last frame (a vertex-cache hit: nothing decoded, no copy): its copy,
@@ -6511,6 +6870,28 @@ bool interp_pair_frame() {
     // CPU-transformed draws: their positions (InterpDraw::verts).
     float vrms = 0;
     const VertChange vc = jump ? VertChange::None : interp_vertex_change(a, b, &vrms);
+    if (vc == VertChange::Blend) I.cur[i].vmoved = vrms;
+    // The same, when the look-alike's vertices weren't kept (a vertex-cache hit): a flat draw (a menu's)
+    // standing still in the last frame and over a tenth of its size away in this one was swapped, not
+    // moved (a dialog's opening grows it a little each frame). Both only in the menus (the game's clock
+    // stopped): a wall facing the camera is flat too, and in play the rules took parts of rooms out of a
+    // quick turn's blend (holes, measured).
+    if (vc == VertChange::Blend && vrms > 0.1f && menus && REXCVAR_GET(gpu_native_interp_in_place) &&
+        ((a.vmoved < 0.02f && interp_flat(a) && interp_flat(b)) ||
+         interp_swapped_in_place(b, ai))) {  // (drawn as the newer frame has it, its own box)
+      InterpDraw& w = I.cur[i];
+      if (w.sc_widen) {
+        w.sc_widen = false;
+        --I.sc_widened;
+        --I.sc_widened_frame;
+      }
+      ++I.in_place;
+      if (debug == 2 || debug == 5)
+        REXKRNL_INFO("PDNATIVE interp draw {} tex {:08X}: paired with {} (moved {:.3f}), but a look-alike of another "
+                     "texture was in its place, or it was flat and standing still: drawn as the newer frame has it",
+                     i, b.tex0, ai, vrms);
+      continue;
+    }
     if (vc == VertChange::Jump) {
       jump = true;
       ++jumps_vert;
@@ -6521,8 +6902,8 @@ bool interp_pair_frame() {
     } else if (vc == VertChange::Stuck) {
       ++vstuck_n;
     }
-    if (debug == 2 || (debug == 4 && jump))
-      REXKRNL_INFO("PDNATIVE interp draw {}{} vs {:016X} ps {:016X} prim {} n {} tex {:08X}: paired with {}, {} regs,{}{}{}", i,
+    if (debug == 2 || debug == 5 || (debug == 4 && jump))
+      REXKRNL_INFO("PDNATIVE interp draw {}{} vs {:016X} ps {:016X} prim {} n {} tex {:08X}: paired with {}, {} regs,{}{}{}{}", i,
                    b.up ? " (UP)" : "", b.vs, b.ps, b.prim, b.count, b.tex0, ai, regs,
                    jump ? " JUMP" : (differs || vc == VertChange::Blend) ? " blended" : " same",
                    vc == VertChange::Blend ? fmt::format(" (vertices, moved {:.3f})", vrms)
@@ -6532,7 +6913,7 @@ bool interp_pair_frame() {
                                                            : b.verts.empty() ? "this frame's not copied"
                                                                              : "another layout")
                                              : std::string(),
-                   why_jump);
+                   why_jump, debug == 5 ? interp_first_vertex(b) + " was" + interp_first_vertex(a) : std::string());
     if (jump) { ++jumped; continue; }
     {  // its change, for the next frame's pairing (interp_distance; a jump leaves it unknown)
       InterpDraw& w = I.cur[i];
@@ -6544,6 +6925,33 @@ bool interp_pair_frame() {
     }
     if (differs || vc == VertChange::Blend) I.pairs.emplace_back(i, ai);
   }
+  // A room's draws share its box: a part of the room with no partner (it came into view this frame)
+  // takes the box its paired neighbours widened to (all of theirs, if they differ).
+  if (I.sc_widened_frame && REXCVAR_GET(gpu_native_interp_room_boxes)) {
+    static std::vector<std::pair<uint64_t, uint32_t>> boxes;  // (the newer box, packed) -> a widened draw
+    boxes.clear();
+    auto pack = [](const RenderRect& r) {
+      return uint64_t(uint16_t(r.left)) << 48 | uint64_t(uint16_t(r.top)) << 32 | uint64_t(uint16_t(r.right)) << 16 |
+             uint64_t(uint16_t(r.bottom));
+    };
+    for (uint32_t i = 0; i < I.cur.size(); ++i)
+      if (I.cur[i].sc_widen) boxes.emplace_back(pack(I.cur[i].sc), i);
+    std::sort(boxes.begin(), boxes.end());
+    for (uint32_t i = 0; i < I.cur.size(); ++i) {
+      InterpDraw& d = I.cur[i];
+      if (partner[i] != UINT32_MAX || d.sc_op == UINT32_MAX || d.sc_widen) continue;
+      const uint64_t key = pack(d.sc);
+      auto it = std::lower_bound(boxes.begin(), boxes.end(), std::make_pair(key, 0u));
+      for (; it != boxes.end() && it->first == key; ++it) {
+        const RenderRect& u = I.cur[it->second].sc_both;
+        if (!d.sc_widen) { d.sc_both = d.sc; d.sc_widen = true; ++I.sc_widened; }
+        d.sc_both = RenderRect(std::min(d.sc_both.left, u.left), std::min(d.sc_both.top, u.top),
+                               std::max(d.sc_both.right, u.right), std::max(d.sc_both.bottom, u.bottom));
+      }
+    }
+  }
+  I.sc_widened_frame = 0;
+  interp_fit_view();
   I.vblended += vblend_n;
   I.vstuck += vstuck_n;
   I.draws += I.cur.size();
@@ -6633,6 +7041,10 @@ bool interp_replay(uint32_t sub, float alpha, uint32_t k, uint32_t* k_out = null
   vop_draw.resize(g_rec.ops.size());
   const uint64_t vpart = (uint64_t(g.slot) * interp_parts() + sub) * kInterpVerts;
   uint64_t vat = 0;
+  static std::vector<uint32_t> sc_draw;  // a setScissors op -> its draw, whose box is widened (UINT32_MAX: as recorded)
+  sc_draw.assign(g_rec.ops.size(), UINT32_MAX);
+  for (uint32_t d = 0; d < I.cur.size(); ++d)
+    if (I.cur[d].sc_widen && I.cur[d].sc_op < sc_draw.size()) sc_draw[I.cur[d].sc_op] = d;
   for (const auto& [bi, ai] : I.pairs) {
     const InterpDraw& a = I.prev[ai];
     const InterpDraw& b = I.cur[bi];
@@ -6710,12 +7122,55 @@ bool interp_replay(uint32_t sub, float alpha, uint32_t k, uint32_t* k_out = null
     at += b.bytes;
     g_interp_consts_most = std::max(g_interp_consts_most, at);
   }
+  // The draws that came into view this frame: their last-frame places from the camera's turn
+  // (interp_fit_view), blended like the pairs'.
+  if (I.view_ok && I.verts_ptr && REXCVAR_GET(gpu_native_interp_vertices))
+    for (uint32_t bi = 0; bi < I.cur.size(); ++bi) {
+      const InterpDraw& b = I.cur[bi];
+      if (!b.vest || b.vb_op >= vat_op.size() || vat_op[b.vb_op] != UINT64_MAX) continue;
+      vat = (vat + 15) & ~15ull;
+      if (vat + b.verts.size() > kInterpVerts) { ++I.voverflow; break; }
+      uint8_t* vout = I.verts_ptr + vpart + vat;
+      std::memcpy(vout, b.verts.data(), b.verts.size());
+      const size_t n = b.verts.size() / b.vstride;
+      const double* q = I.view_inv;
+      for (size_t v = 0; v < n; ++v) {
+        const size_t o = v * b.vstride + b.vpos;
+        float pb[4];
+        std::memcpy(pb, &b.verts[o], 16);
+        if (!(pb[3] > 1e-4f)) continue;  // (behind the eye: the newer)
+        const double x = q[0] * pb[0] + q[1] * pb[1] + q[2] * pb[3];
+        const double y = q[3] * pb[0] + q[4] * pb[1] + q[5] * pb[3];
+        const double w = q[6] * pb[0] + q[7] * pb[1] + q[8] * pb[3];
+        if (!(w > 1e-4)) continue;
+        const float pa[4] = {float(x), float(y), float(pb[2] + I.view_dz * (w - pb[3])), float(w)};
+        float dd = 0, ma = 0, mb = 0;
+        for (int r = 0; r < 4; ++r) {
+          dd += (pb[r] - pa[r]) * (pb[r] - pa[r]);
+          ma += pa[r] * pa[r];
+          mb += pb[r] * pb[r];
+        }
+        if (!(dd <= 0.25f * std::max(ma, mb))) continue;  // (or NaN: the newer)
+        float po[4];
+        for (int r = 0; r < 4; ++r) po[r] = pa[r] + (pb[r] - pa[r]) * alpha;
+        std::memcpy(vout + o, po, 16);
+      }
+      vat_op[b.vb_op] = vpart + vat;
+      vop_draw[b.vb_op] = bi;
+      vat += b.verts.size();
+      g_interp_verts_most = std::max(g_interp_verts_most, vat);
+    }
   RenderCommandList* l = I.lists[s][sub].get();
   l->begin();
   const bool timed = !g_vulkan && I.gpu_times;  // (D3D12: its GPU time, for the lead, the budget and Unlimited)
   if (timed) l->writeTimestamp(I.gpu_times.get(), (s * Interp::kSubMax + sub) * 2);
   if (sub == 0) interp_keep_resolves(l, true);
+  g_interp_replaying = true;
   for (uint32_t i = 0; i < g_rec.ops.size(); ++i) {
+    if (sc_draw[i] != UINT32_MAX) {  // its room's box from both frames (gpu_native_interp_room_boxes)
+      l->setScissors(&I.cur[sc_draw[i]].sc_both, 1);
+      continue;
+    }
     if (vat_op[i] != UINT64_MAX) {  // the blended vertices in place of the draw's own
       const InterpDraw& d = I.cur[vop_draw[i]];
       const RenderVertexBufferView view(RenderBufferReference(I.verts.get(), vat_op[i]), uint32_t(d.verts.size()));
@@ -6734,6 +7189,7 @@ bool interp_replay(uint32_t sub, float alpha, uint32_t k, uint32_t* k_out = null
       l->setGraphicsRootDescriptor(RenderBufferReference(I.consts.get(), off), 0);
     }
   }
+  g_interp_replaying = false;
   RenderTexture* src = front->second.texture.get();
   l->barriers(RenderBarrierStage::COPY, RenderTextureBarrier(src, RenderTextureLayout::COPY_SOURCE));
   if (g_vulkan) {  // into the Vulkan hand-off's next shared frame
@@ -7306,6 +7762,9 @@ void interp_frame_done() {
                      fmt::format(", {:.1f} draws a picture replayed with blended vertices{}",
                                  I.shown ? double(I.vswapped) / I.shown : 0.0,
                                  I.vno_op ? fmt::format(" ({} without their vertex op)", I.vno_op) : std::string()) +
+                     fmt::format(", {:.1f} draws a frame in both frames' room boxes, the turn fitted in {} frames ({:.1f} new "
+                                 "draws placed a frame), {} drawn in place (another's texture taken)", I.sc_widened / 600.0,
+                                 I.view_fits, I.view_fits ? double(I.view_placed) / I.view_fits : 0.0, I.in_place) +
                      (I.feedback ? fmt::format(", {} frames read the last frame's picture (kept real)", I.feedback)
                                  : std::string()));
     {  // pictures made and shown, and their timing
@@ -7333,7 +7792,7 @@ void interp_frame_done() {
     }
     I.shown = I.cuts = I.bad = I.held = I.paused = I.busy = I.split = I.trimmed = I.draws = I.paired = I.blended =
         I.jumped = 0;
-    I.overflow = I.feedback = I.vblended = I.vstuck = I.voverflow = I.vswapped = I.vno_op = 0;
+    I.overflow = I.feedback = I.vblended = I.vstuck = I.voverflow = I.vswapped = I.vno_op = I.sc_widened = I.view_fits = I.view_placed = I.in_place = 0;
     I.match_order = I.match_nearest = 0;
     I.replay_ms = I.pair_sum = 0;
   }
@@ -7377,9 +7836,11 @@ uint32_t interp_views() {
   return views;
 }
 
-// Whether this frame's blended pictures are left out: the first 2 s of a stage (loading: shaders,
-// textures), a frame that came very late (over 2.5 frames after the last one: a real hitch, whose
-// window isn't joined to the last), the game paused (nothing moves), split-screen, or the GPU still
+// Whether this frame's blended pictures are left out: the first quarter of a second of a stage (its
+// first frames: nothing to pair with, the loading's last textures; until 2026-12-12 2 s, which the user
+// saw as Show FPS climbing slowly after every load - a load's slow frames are held by the next rule), a
+// frame that came very late (over 2.5 frames after the last one: a real hitch, whose
+// window isn't joined to the last), split-screen, or the GPU still
 // busy with the last frame's pictures. The extra work must never make the game late: the game
 // catches a late frame up with a bigger step, as at 60, and Frame Rate must never be the cause.
 // A frame a little late (20 ms to 2.5 frames: the PC busy with something else for a moment) is
@@ -7397,11 +7858,15 @@ bool interp_hold(double net_wait_ms) {
   I.last_frame_ms = now;
   const uint32_t stage_frames = g32(0x82648BF8u + 0x0C);  // g_Vars lvframenum, from the stage's start
   I.late = I.frame_interval_ms > 20.0;
-  const bool hold = stage_frames < 120 || I.frame_interval_ms > 2.5 * 1000.0 / game_rate_hz() ||
+  const bool hold = stage_frames < 15 || I.frame_interval_ms > 2.5 * 1000.0 / game_rate_hz() ||
                     (I.late && I.work_avg_ms + I.pair_ms + I.per_sub_ms * I.subs > 8.0);
   if (hold) { ++I.held; return true; }
-  // Paused (g_Vars lvupdate240, 0x82648C2C, is 0): nothing moves.
-  if (g32(0x82648C2Cu) == 0) { ++I.paused; return true; }
+  // The game's clock stopped (g_Vars lvupdate240, 0x82648C2C, is 0): the menus and the pause menu. The
+  // world stands still there but the menus move (dialogs open and close, the highlight pulses, the front
+  // end's background drifts), so they are blended too and run at the chosen rate, as the player expects
+  // from Show FPS; what didn't move is drawn the same. (Until 2026-12-12 these frames were held: menus at
+  // 60. gpu_native_interp_menus = false brings that back.)
+  if (g32(0x82648C2Cu) == 0 && !REXCVAR_GET(gpu_native_interp_menus)) { ++I.paused; return true; }
   // An effect reading the last frame's picture (a resolve from an earlier frame sampled: the front
   // end's trails at their first draw): counted only. The replays put back what they rewrite
   // (interp_keep_resolves), so it reads the real frame's picture, as at 60.
@@ -7658,16 +8123,17 @@ void present_frame() {
         for (uint32_t i = 0; i < npics; ++i) {
           const Interp::Picture& pic = pics[i];
           if (pic.k == UINT32_MAX || (pic.real && !show_real)) continue;
-          present_at(pic.at, pic.k, pic.repeat);
+          present_at(pic.at, pic.k, pic.repeat, g.frames, pic.real ? -1 : int32_t(pic.sub), pic.alpha);
           last_k = pic.k;
         }
       } else {
         g_interp.last_scheduled = std::max(now_ms(), g_interp.last_scheduled + 0.05);
-        present_at(g_interp.last_scheduled, real_k);
+        present_at(g_interp.last_scheduled, real_k, false, g.frames);
       }
       pictures_noted = true;
       g.out.next = (last_k + 1) % g.out.count;
     } else {
+      g_burst_tag = {g.frames, -1, 1.0f, now_ms()};
       present_to_presenter(g.out.next);
       g.out.next = (g.out.next + 1) % g.out.ring;  // (3, as before Frame Rate)
     }

@@ -107,6 +107,21 @@ name = "PdHookAudioUpdatePool"
 registers = ["r11"]
 after_instruction = true
 
+# Defection's intro script waits for its music in a loop with no yield (configure_environment
+# AIENVCMD_TICKMUSICQUEUE, sub_82144560 case 11): on Retry each pass stopped a still-busy music
+# player again and the stops flooded its event queue; the game and audio threads hung
+# (pd_music_loop_fix, main.cpp). A short sleep before each repeated tick, and no repeated stop
+# while the player is already stopping (the play-event handler sub_8223FE80, `bl` to the stop).
+[[midasm_hook]]
+address = 0x82144764
+name = "PdHookMusicQueueTick"
+
+[[midasm_hook]]
+address = 0x822400C0
+name = "PdHookMusicRestop"
+registers = ["r3"]
+jump_address_on_true = 0x822400C4
+
 # ---- Controls -----------------------------------------------------------------------
 
 # Auto-Aim off in new and restored control settings (PC aims with the mouse).
