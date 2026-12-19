@@ -28,13 +28,15 @@ Free and open-source.
 - **Upscaling and sharpening:** AMD FSR 1 upscaling and adjustable sharpness (AMD CAS)
 - **Frame rate:** 60 FPS with improved frame pacing, V-Sync and an FPS counter
 - **Frame Rate (Experimental):** 90, 120, 144, 240, Unlimited or your screen's refresh rate, with in-between pictures for smoother motion, while the game itself still runs at 60, so gameplay and network play are unchanged (60 by default)
-- **Picture options:** Vivid Colours, Black Level, Gamma, Bloom and Camera Bob
+- **Picture options:** Vivid Colours, Black Level, Gamma, Bloom, Shield Shimmer and Camera Bob
+- **Square crosshair:** optionally draw the crosshair and aiming box as tall as they are wide
 - **Graphics switch:** swap between two looks on the fly with **G** or D-pad Down: the remaster, the original N64 look or an HD texture pack
 - **Instant settings:** most graphics settings apply at once; Render Scale and Graphics API restart the game
 
 ### Controls & Quality of Life
 
 - **Keyboard and mouse:** raw mouse input, adjustable sensitivity and fully rebindable keys, including Mouse 4 and Mouse 5
+- **Crouch keys:** Ctrl for the half crouch and Z for the full crouch, toggled or held, or the original single key
 - **Mouse menu navigation:** point, click and scroll through the menus
 - **Mouse-steered gadgets:** the CamSpy, the hoverbike and the Slayer's guided rocket
 - **Dynamic input prompts:** on-screen tips show your keyboard keys when no controller is connected
@@ -44,6 +46,8 @@ Free and open-source.
 - **N64 explosions:** explosions last as long as on the N64, as in Rare's 2010 update
 - **Native PC settings menus:** graphics, keyboard, mouse and controller settings inside the game's own menus
 - **Skippable cutscenes:** with the mouse or a controller
+- **Start-up options:** leave out any of the logos and the intro film, and a quieter "Press START" prompt
+- **Subtitle options:** cut-scene subtitles in the black bar below the picture, with matched speaker colours
 - **Five languages:** English, French, German, Italian and Spanish
 - **Local achievements and leaderboards:** all 20 achievements, and your own times and scores, kept on your PC
 - **Built-in updates:** check for and install new versions from the game, on Windows and Linux
@@ -124,7 +128,7 @@ Playing on a Steam Deck? See [Steam Deck setup](docs/steam-deck.md).
 
 ## Controls
 
-Open the PC settings from the main menu under **Help & Options → Settings**. Keys and mouse buttons can be customised under **Settings → Keyboard & Mouse**, and Xbox controllers use the original console controls, with extra options under **Settings → Gamepad Controls → Control Options**.
+Open the PC settings from the main menu under **Help & Options → Settings**. Keys and mouse buttons can be customised under **Settings → Keyboard & Mouse**, and Xbox controllers use the original console controls, with extra options under **Settings → Gamepad Controls**.
 
 <details>
 <summary><b>Default keyboard and mouse controls</b></summary>
@@ -143,7 +147,8 @@ Open the PC settings from the main menu under **Help & Options → Settings**. K
 | F | Secondary fire |
 | Q (hold) | Weapon menu |
 | Mouse Wheel | Next / previous weapon |
-| Ctrl | Crouch |
+| Ctrl | Crouch (half; press again to stand) |
+| Z | Full crouch |
 | Tab | Objectives |
 | G | Switch graphics (Texture Pack 1 / Texture Pack 2) |
 | Esc | Pause / back |

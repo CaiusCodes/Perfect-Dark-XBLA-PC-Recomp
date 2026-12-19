@@ -35,6 +35,50 @@ name = "PdHookLegalScreenCompare"
 registers = ["r11", "cr6", "xer"]
 after_instruction = true
 
+# Start-up screens (Settings > Start-Up, issue #38; main.cpp, HANDOVER 4eq). The title drawing
+# sub_8224A348's tail call (`b`) to the Product Identification screen's drawing, mode 0 (no
+# stack frame there, so returning is safe); where sub_8224AB38 applies the next title mode
+# (r11, before `cmpwi cr6,r11,0`); mode 6's start-up sub_82249D40 testing the film word
+# (r11 = 0x8264982C, before `cmpwi cr6,r11,0`).
+[[midasm_hook]]
+address = 0x8224A3A8
+name = "PdHookTitleLegalDraw"
+return_on_true = true
+
+# The Rare logo: its drawing (mode 5's tail call, `b 0x82249898`) and the start of its tick
+# sub_8224A9A8, which sets "fast forward" while it is off (main.cpp).
+[[midasm_hook]]
+address = 0x8224A3D8
+name = "PdHookTitleRareDraw"
+return_on_true = true
+
+[[midasm_hook]]
+address = 0x8224A9A8
+name = "PdHookTitleRareTick"
+
+# The start of the 4J / Perfect Dark logo's tick sub_8224A528: with the 4J logo off, the
+# skip to the finished logo comes on the first tick (main.cpp).
+# Crouch Keys (issue #44, HANDOVER 4es): in the walking code (sub_821044B8), just before the game
+# reads the left stick's click count (lwz r9,104(r30)); the keyboard's crouch keys for the player
+# on controller 0 (PerfectDarkApp::CrouchKeysTick).
+[[midasm_hook]]
+address = 0x8210471C
+name = "PdHookCrouchKeys"
+
+[[midasm_hook]]
+address = 0x8224A528
+name = "PdHookTitleFourJTick"
+
+[[midasm_hook]]
+address = 0x8224AD18
+name = "PdHookTitleNextMode"
+registers = ["r11"]
+
+[[midasm_hook]]
+address = 0x82249D74
+name = "PdHookTitleFilmCount"
+registers = ["r11"]
+
 # ---- Game clock and CPU use ---------------------------------------------------------
 
 # osGetCount (sub_8224FB60), once a frame: the stutter log's game steps, and the
@@ -131,6 +175,55 @@ address = 0x8223AC90
 name = "PdHookOverexposure"
 registers = ["r11"]
 jump_address_on_true = 0x8223AF14
+
+# Title Prompt (Settings > Start-Up, pd_title_prompt_bar, main.cpp; issue #40): the title film's
+# "Press START To Play" is footer-prompt entry 13 (text 0x8C48). Before the footer drawer
+# sub_822BC248 calls sub_822C0520 (r5 = text id, r7 = y; both of its paths reach this `bl`),
+# and before sub_822C0240 passes its fixed white (r9) to the text renderer sub_82236F38.
+[[midasm_hook]]
+address = 0x822BC608
+name = "PdHookTitlePromptPlace"
+registers = ["r5", "r7"]
+
+[[midasm_hook]]
+address = 0x822C03FC
+name = "PdHookTitlePromptColour"
+registers = ["r9"]
+
+# Cut-scene subtitles (Settings > Display Interface > Subtitles, issue #39): the hudmsg drawing sub_821A8F28 at
+# loc_821A9168 (`lwz r11,840(r31)`), with the message's y in r4 and at r1 + 116, its text colour
+# in r30 and the message in r31 (main.cpp).
+[[midasm_hook]]
+address = 0x821A9168
+name = "PdHookSubtitleDraw"
+registers = ["r1", "r4", "r30", "r31"]
+
+# Crosshair (Settings > Display Interface, issue #43): the small cross sub_821E8790 before its first call
+# (`bl 0x82303f50`; r31 = x, r30 = y), the aiming box sub_821E62A8 at its start (r4 = x, r5 = y,
+# r6 = radius), and the start of the HUD rectangle routine sub_8224FD20, which writes their
+# rectangles itself while they are drawn (main.cpp).
+[[midasm_hook]]
+address = 0x821E87DC
+name = "PdHookCrosshairStart"
+registers = ["r30", "r31"]
+
+[[midasm_hook]]
+address = 0x821E62A8
+name = "PdHookAimBoxStart"
+registers = ["r4", "r5", "r6"]
+
+[[midasm_hook]]
+address = 0x8224FD20
+name = "PdHookHudRect"
+registers = ["r3", "r4", "r5", "r6", "r7"]
+return_on_true = true
+
+# Shield Shimmer (Settings > Graphics > Colour & Effects, issue #41): chr_render_shield (sub_8210F610) after it counts
+# the chr's shimmer frames (loc_8210F678, r31 = the chr): Off keeps the count out of the shimmer.
+[[midasm_hook]]
+address = 0x8210F678
+name = "PdHookShieldShimmer"
+registers = ["r31"]
 
 # ---- Controls -----------------------------------------------------------------------
 

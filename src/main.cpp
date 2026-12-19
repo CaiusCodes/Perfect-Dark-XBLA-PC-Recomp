@@ -880,6 +880,293 @@ bool PdSkipOverexposure(uint8_t* base, uint32_t player) {
   return !gadget;
 }
 
+// Settings > Start-Up > Title Prompt (issue #40). The title film's "Press START To Play" is entry
+// 13 of the game's footer-prompt table (0x82603AE8, 20-byte entries; text id 0x8C48, no button
+// icon), drawn by the footer drawer sub_822BC248 through sub_822C0520 -> sub_822C0240, which
+// passes the text renderer (sub_82236F38) a fixed white. Bottom Bar draws it in grey and moves it
+// down into the middle of the film's lower black bar; Original leaves it over the picture.
+// The prompt slides up from y 242 to 178 over its first eight frames (the footer's 640x220
+// space, 3.27 pixels a unit at 720p). Moved, it rests at 213: the lowest the text renderer
+// allows (from 214 it draws the line 8 higher), where the whole line, the "y" of "Play"
+// included, is centred on the bar and the capitals' middle is 2.5 pixels above the bar's at
+// 720p (684.5 / 687; HANDOVER 4eq). There is no room below the bar to slide in from, so it is
+// drawn 35 lower but never past 213: it simply appears in the bar.
+// The grey: #737373 on screen, as asked. The game's text path darkens mid greys (0x73 itself
+// showed as 101; white stays 255), so the colour given is 0x81, measured as 116 at the
+// default colour settings.
+REXCVAR_DEFINE_BOOL(pd_title_prompt_bar, false, "PerfectDark",
+                    "Title film: 'Press START To Play' in grey, centred in the bottom black bar (issue #40)");
+// The version number in the corner of the title film (DrawTitleVersion).
+REXCVAR_DEFINE_BOOL(pd_show_version, true, "PerfectDark",
+                    "The version number in the bottom-left corner of the title film");
+// Test aids: where the moved prompt rests (y in the footer's 640x220 space), and its colour.
+REXCVAR_DEFINE_INT32(pd_title_prompt_y, 0, "PerfectDark",
+                     "Test aid: the y the moved title prompt rests at (0 = built in)");
+REXCVAR_DEFINE_INT32(pd_title_prompt_rgba, 0, "PerfectDark",
+                     "Test aid: the moved title prompt's colour as 0xRRGGBBAA (0 = built in)");
+
+constexpr int32_t kTitlePromptRestY = 178;         // where the game's prompt rests
+constexpr int32_t kTitlePromptBarY = 213;          // the middle of the lower bar
+constexpr uint32_t kTitlePromptGrey = 0x818181FFu;  // shows as #737373
+static bool g_title_prompt_draw = false;            // set for the one sub_822C0240 call that follows
+
+// Before the footer drawer's `bl sub_822C0520` (r5 = the entry's text id, r7 = its y).
+uint32_t PdTitlePromptY(uint32_t text_id, uint32_t y) {
+  constexpr uint32_t kTitlePromptTid = 0x8C48;
+  g_title_prompt_draw = false;
+  if (text_id != kTitlePromptTid) return y;
+  if (!REXCVAR_GET(pd_title_prompt_bar)) return y;
+  g_title_prompt_draw = true;
+  const int32_t test_y = REXCVAR_GET(pd_title_prompt_y);
+  const int32_t rest = test_y ? test_y : kTitlePromptBarY;
+  return uint32_t(std::min(int32_t(y) + rest - kTitlePromptRestY, rest));
+}
+
+// Before sub_822C0240's `bl` to the text renderer (r9 = the colour, 0xRRGGBBAA).
+uint32_t PdTitlePromptColour(uint32_t colour) {
+  if (!g_title_prompt_draw) return colour;
+  g_title_prompt_draw = false;
+  const int32_t test = REXCVAR_GET(pd_title_prompt_rgba);
+  return test ? uint32_t(test) : kTitlePromptGrey;
+}
+
+// Settings > Display Interface > Subtitles > Cutscene Position and Cutscene Colours (issue #39): cut-scene subtitles, hudmsg
+// type 11 (the type table 0x825D94E8, 36-byte entries; entry 11 centred, "below the viewport").
+// With cut-scene subtitles on, the game raises the film's picture to leave a tall black bar under
+// it and hangs the subtitle from the bar's top edge: y 180 in the 640x220 HUD space (3.27 pixels
+// a unit at 720p; the picture ends at 588 px), 17 units of height a line, up to two lines.
+// Bottom Bar centres the lines in the bar (y to 220): measured at 720p, a line's letters run from
+// 2.3 units below y (capitals) to 8.1 (descenders), and a second line comes 8 units lower, so the
+// block's middle is y + 5.2 (+ 4 for two lines). y becomes 195 for one line, 191 for two: the
+// middle at 655 / 654 px, the bar's at 654.5.
+// Subtitle Colours: the palette (0x825D93A4, N64 g_HudmsgColours) is drawn at alpha 0xA0 and
+// shows the grey (entry 6, CCCCCC) as #737373, the blue (9, 55AAFF, Joanna) as #255D96 and the
+// yellow (4, FFFF55) as #969625. Matched draws the blue as #2F77BF and the yellow as #76761D,
+// the reporter's values at the grey's brightness. The blue is out of reach at alpha 0xA0, so both
+// are drawn at full alpha (scaled by the subtitle's fade as before), with the colours measured to
+// show those values (3F83C6 and 82822D; the text path is not linear: 55AAFF at 0xA0, (53, 107,
+// 160) in effect, shows as (37, 93, 150)). Other colours are left as they are.
+// Hooked in the hudmsg drawing (sub_821A8F28) at 0x821A9168, where the message's y is in r4 and
+// on the stack (r1 + 116), r30 is the text colour with its fade applied and r31 the message
+// (XBLA layout: +28 x, +30 y, +32 width, +34 height, +36 text, +840 type).
+REXCVAR_DEFINE_BOOL(pd_subtitle_bar, false, "PerfectDark",
+                    "Cut-scene subtitles centred in the bottom black bar (issue #39)");
+REXCVAR_DEFINE_BOOL(pd_subtitle_colours, false, "PerfectDark",
+                    "Cut-scene subtitles: blue and yellow at the grey's brightness (issue #39)");
+// Test aids: a y for every cut-scene subtitle, and a colour.
+REXCVAR_DEFINE_INT32(pd_subtitle_y, 0, "PerfectDark", "Test aid: the y of cut-scene subtitles (0 = built in)");
+REXCVAR_DEFINE_INT32(pd_subtitle_rgba, 0, "PerfectDark",
+                     "Test aid: cut-scene subtitles' colour as 0xRRGGBBAA (0 = built in)");
+
+void PdSubtitleDraw(uint8_t* base, uint32_t sp, uint32_t msg, uint32_t& y, uint32_t& colour) {
+  constexpr uint32_t kCutsceneSubtitle = 11;
+  constexpr int32_t kHudBottom = 220;  // the HUD space's height
+  constexpr int32_t kLineHeight = 17;  // the message's height a line
+  auto load32 = [&](uint32_t a) { return _byteswap_ulong(*reinterpret_cast<uint32_t*>(base + a)); };
+  auto load16 = [&](uint32_t a) { return int32_t(_byteswap_ushort(*reinterpret_cast<uint16_t*>(base + a))); };
+  if (load32(msg + 840) != kCutsceneSubtitle) return;
+
+  const int32_t test_y = REXCVAR_GET(pd_subtitle_y);
+  if (test_y || REXCVAR_GET(pd_subtitle_bar)) {
+    const int32_t from = int32_t(y);
+    const int32_t lines = std::clamp((load16(msg + 34) + kLineHeight / 2) / kLineHeight, 1, 2);
+    int32_t to = test_y ? test_y : (from + kHudBottom) / 2 - 5 - 4 * (lines - 1);
+    if (!test_y && (from >= kHudBottom || to < from)) to = from;  // not in a bar: left alone
+    if (to != from) {
+      y = uint32_t(to);
+      *reinterpret_cast<uint32_t*>(base + sp + 116) = _byteswap_ulong(y);
+      static bool logged[3] = {};  // once a run for one line, once for two
+      if (!logged[lines]) {
+        logged[lines] = true;
+        REXLOG_INFO("[subtitle] cut-scene subtitle of {} line(s) moved into the bar: y {} -> {}", lines, from, to);
+      }
+    }
+  }
+
+  const int32_t test_c = REXCVAR_GET(pd_subtitle_rgba);
+  if (test_c) {
+    colour = uint32_t(test_c);
+  } else if (REXCVAR_GET(pd_subtitle_colours)) {
+    const uint32_t rgb = colour >> 8, alpha = colour & 0xFF;
+    uint32_t matched = 0;
+    if (rgb == 0x55AAFFu) matched = 0x3F83C6u;       // blue -> #2F77BF on screen
+    else if (rgb == 0xFFFF55u) matched = 0x82822Du;  // yellow -> #76761D
+    if (matched) colour = (matched << 8) | std::min<uint32_t>(255, alpha * 255 / 0xA0);
+  }
+}
+
+// Settings > Display Interface > Crosshair (issue #43): Original / Square. A HUD unit (the 640x220 space the
+// sight is drawn in) is 2 px across and 3.27 px down at 720p on a 16:9 picture, k = 640 / (220 x
+// aspect) x-units per y-unit (1.64 at 16:9, 2.18 at Aspect Ratio 4:3). 4J doubled the N64's
+// horizontal sizes for the 640-wide space, which leaves the sight about a fifth wider than tall
+// on 16:9. Two parts of it are made square:
+//  - the small cross, sub_821E8790 (the N64's sight_draw_target): eight thin rectangles around
+//    the cross's position (x, y), each arm twice (a long faint one and a short one over it):
+//      right x+4..x+13 / x+4..x+9, left x-12..x-3 / x-8..x-3 (rows y..y+1),
+//      down y+2..y+7 / y+2..y+5, up y-6..y-1 / y-4..y-1 (columns x..x+1).
+//    Its horizontal arms start 7 px from the middle against 4.9, reach 26 px against 21.3 and
+//    are 3.3 px thick against 2. Square keeps the vertical arms and gives the horizontal ones
+//    their gap, reach and thickness in pixels.
+//  - the aiming box while aiming, sub_821E62A8 (the N64's sight_draw_aimer; r4 = x, r5 = y,
+//    r6 = radius, 8 or 6 on a target): 16 rectangles, the four long lines towards the screen
+//    edges, the box (x +-2 radius, y +-radius, so 66 x 56 px at 720p) and its corner marks.
+//    Square scales its x positions near the box (within 2 radius + 1.5) around the middle by
+//    k / 2, keeps the vertical lines one x-unit wide and thins the horizontal lines to match;
+//    the long lines keep their outer ends.
+// Both go through the HUD rectangle routine sub_8224FD20 (an N64 G_FILLRECT, 10.2 fixed point,
+// always given whole units), hooked at its start: while they are drawn it writes their
+// rectangles itself, at quarter-unit precision. A cross rectangle other than the expected one
+// ends the cross's replacement and is drawn as the game asked. Other sights (zoom-range frame,
+// Classic, Skedar, Maian) are left as they are.
+REXCVAR_DEFINE_BOOL(pd_square_crosshair, false, "PerfectDark",
+                    "The crosshair and the aiming box unstretched (as tall as wide; issue #43)");
+
+namespace {
+int g_cross_rect = -1;  // which of the cross's eight rectangles comes next (-1: not drawing it)
+int32_t g_cross_x = 0, g_cross_y = 0;
+int g_aim_rects = 0;  // the aiming box's rectangles still to come
+int32_t g_aim_x = 0, g_aim_y = 0, g_aim_radius = 0;
+
+float PdHudUnitRatio() {  // k: HUD x-units per y-unit, in pixels
+  return 640.0f / (220.0f * (PdAspect43() ? 4.0f / 3.0f : 16.0f / 9.0f));
+}
+
+void PdWriteHudRect(uint8_t* base, uint32_t gdl, float x1, float y1, float x2, float y2) {
+  auto q = [](float v) { return uint32_t(std::clamp(std::lround(v * 4.0f), 0L, 4095L)); };
+  const uint32_t w0 = 0xF6000000u | (q(x2) << 12) | q(y2);
+  const uint32_t w1 = (q(x1) << 12) | q(y1);
+  *reinterpret_cast<uint32_t*>(base + gdl) = _byteswap_ulong(w0);
+  *reinterpret_cast<uint32_t*>(base + gdl + 4) = _byteswap_ulong(w1);
+}
+
+bool PdCrossRect(uint8_t* base, uint32_t gdl, int32_t x1, int32_t y1, int32_t x2, int32_t y2) {
+  struct Rect {
+    int32_t x1, y1, x2, y2;
+  };
+  static constexpr Rect kGame[8] = {{4, 0, 13, 1},  {4, 0, 9, 1},   {-12, 0, -3, 1}, {-8, 0, -3, 1},
+                                    {0, 2, 1, 7},   {0, 2, 1, 5},   {0, -6, 1, -1},  {0, -4, 1, -1}};
+  const int i = g_cross_rect;
+  const Rect& want = kGame[i];
+  if (x1 - g_cross_x != want.x1 || y1 - g_cross_y != want.y1 || x2 - g_cross_x != want.x2 ||
+      y2 - g_cross_y != want.y2) {
+    g_cross_rect = -1;
+    return false;
+  }
+  g_cross_rect = i == 7 ? -1 : i + 1;
+  if (i >= 4) return false;  // a vertical arm: as the game draws it
+  const float k = PdHudUnitRatio();
+  const float cx = float(g_cross_x) + 0.5f, cy = float(g_cross_y) + 0.5f;
+  // Horizontal arm: the vertical arm's gap (1.5) and ends (4.5 short, 6.5 long), in x-units, as
+  // thick as a vertical arm is wide (one x-unit: 1/k y-units), around the cross's middle.
+  const float in = 1.5f * k, out = ((i & 1) ? 4.5f : 6.5f) * k;
+  PdWriteHudRect(base, gdl, i < 2 ? cx + in : cx - out, cy - 0.5f / k, i < 2 ? cx + out : cx - in,
+                 cy + 0.5f / k);
+  static bool logged = false;
+  if (!logged) {
+    logged = true;
+    REXLOG_INFO("[crosshair] square cross drawn (k {:.3f})", k);
+  }
+  return true;
+}
+
+bool PdAimRect(uint8_t* base, uint32_t gdl, int32_t x1, int32_t y1, int32_t x2, int32_t y2) {
+  --g_aim_rects;
+  if (x2 <= x1 || y2 <= y1) return false;
+  const float k = PdHudUnitRatio(), s = k / 2.0f;  // the box's x radius is twice its y radius
+  const float cx = float(g_aim_x) + 0.5f, reach = 2.0f * float(g_aim_radius) + 1.5f;
+  auto tx = [&](float x) { return std::fabs(x - cx) <= reach ? cx + (x - cx) * s : x; };
+  float fx1, fx2, fy1 = float(y1), fy2 = float(y2);
+  if (x2 - x1 == 1) {
+    // A vertical line: one x-unit wide, its middle moved; its ends meet the thinned lines.
+    const float c = tx(float(x1) + 0.5f);
+    fx1 = c - 0.5f;
+    fx2 = c + 0.5f;
+    if (y2 - y1 > 1) {
+      fy1 += 0.5f - 0.5f / k;
+      fy2 -= 0.5f - 0.5f / k;
+    }
+  } else {
+    fx1 = tx(float(x1) + 0.5f) - 0.5f;
+    fx2 = tx(float(x2) - 0.5f) + 0.5f;
+  }
+  if (y2 - y1 == 1) {
+    // A horizontal line: as thick as a vertical line is wide.
+    fy1 = float(y1) + 0.5f - 0.5f / k;
+    fy2 = float(y1) + 0.5f + 0.5f / k;
+  }
+  PdWriteHudRect(base, gdl, fx1, fy1, fx2, fy2);
+  static bool logged = false;
+  if (!logged && g_aim_rects == 0) {
+    logged = true;
+    REXLOG_INFO("[crosshair] square aiming box drawn (radius {}, k {:.3f})", g_aim_radius, k);
+  }
+  return true;
+}
+}  // namespace
+
+// Before sub_821E8790's first call (r31 = the cross's x, r30 = its y, HUD units).
+void PdCrosshairStart(int32_t x, int32_t y) {
+  g_aim_rects = 0;  // (the box draws 16 on every path; drawn before the cross)
+  g_cross_rect = REXCVAR_GET(pd_square_crosshair) ? 0 : -1;
+  g_cross_x = x;
+  g_cross_y = y;
+}
+
+// At the start of sub_821E62A8, the aiming box (r4 = x, r5 = y, r6 = radius).
+void PdAimBoxStart(int32_t x, int32_t y, int32_t radius) {
+  const bool on = REXCVAR_GET(pd_square_crosshair) && radius > 0 && radius < 40;
+  g_aim_rects = on ? 16 : 0;
+  g_aim_x = x;
+  g_aim_y = y;
+  g_aim_radius = radius;
+}
+
+// At the start of sub_8224FD20 (r3 = where the command goes, r4..r7 = x1, y1, x2, y2): true when
+// the command was written here.
+bool PdCrosshairRect(uint8_t* base, uint32_t gdl, int32_t x1, int32_t y1, int32_t x2, int32_t y2) {
+  if (g_aim_rects > 0) return PdAimRect(base, gdl, x1, y1, x2, y2);
+  if (g_cross_rect >= 0) return PdCrossRect(base, gdl, x1, y1, x2, y2);
+  return false;
+}
+
+// Settings > Graphics > Colour & Effects > Shield Shimmer (issue #41): On / Off. A character with a shield (body
+// armour, Jo Shield, Dr. Caroll in Extraction, Enemy Shields...) shows see-through boxes over a
+// few body parts for 10 frames in every 301 it is drawn: chr_render_shield (sub_8210F610) counts
+// the chr's cmcount (u16 at +392, as the N64's) up to 300 and back to 0, and draws the shield
+// while it is under 10; the boxes' colour (shieldhit_render_component, sub_8210D198) is also
+// see-through unless it is under 10. A bullet hit (CHRH2FLAG_SHIELDHIT, +402) draws the shield
+// too. Off keeps the count at 10 or more (hook at loc_8210F678, after the count, r31 = the chr),
+// so the shimmer never starts and a hit looks as it does outside the shimmer in the original.
+// Nothing else reads the count (the set-up sub_821115D0 writes a random start).
+REXCVAR_DEFINE_BOOL(pd_shield_shimmer, true, "PerfectDark",
+                    "The shield's periodic shimmer on shielded characters (Off: only bullet hits show; issue #41)");
+
+void PdShieldShimmerTick(uint8_t* base, uint32_t chr) {
+  if (REXCVAR_GET(pd_shield_shimmer) || !chr) return;
+  uint16_t* count = reinterpret_cast<uint16_t*>(base + chr + 392);
+  if (_byteswap_ushort(*count) >= 10) return;
+  *count = _byteswap_ushort(uint16_t(10));
+  static bool logged = false;
+  if (!logged) {
+    logged = true;
+    REXLOG_INFO("[shield] shimmer left out (chr {:08X})", chr);
+  }
+}
+
+// Crouch Keys (issue #44; HANDOVER 4es): with Toggle (default) or Hold the keyboard's Crouch key
+// is the half crouch and Full Crouch (Z) the full one; One Key keeps the 360's single key that
+// steps through both. Controllers are unchanged. PerfectDarkApp::CrouchKeysTick, from a hook in
+// the walking code (0x8210471C, just before the game reads the left stick's click).
+REXCVAR_DEFINE_STRING(pd_crouch_keys, "toggle", "PerfectDark",
+                      "Keyboard crouch: toggle (Crouch = half crouch, Full Crouch = full crouch, press "
+                      "again to stand), hold (crouched while held) or one_key (Crouch steps through "
+                      "both, as on the Xbox 360)");
+REXCVAR_DEFINE_STRING(pd_key_full_crouch, "Z", "PerfectDark",
+                      "The Full Crouch key(s), comma-separated (Settings > Keyboard & Mouse)");
+void PdCrouchKeysTick(uint8_t* base) {
+  PerfectDarkApp::CrouchKeysTick(base);
+}
+
 uint32_t PdOsCountStep(uint32_t real_step) {
   const int rate = PdHighFpsRate();
   // one frame of the N64 count (46.875 MHz): 781250 at 60 Hz
@@ -1024,8 +1311,107 @@ REXCVAR_DEFINE_INT32(pd_legal_screen_ticks, 180, "PerfectDark",
                      "60ths of a second (the game's own is 180)")
     .range(0, 600);
 
+// Settings > Start-Up: the start-up screens, each can be left out (issue #38). The title
+// sequence is a chain of title modes (mode 0x825EC20C, next 0x825EC210, delayed 0x825EC218;
+// the tick sub_8224AED8, the mode switch in sub_8224AB38, drawing sub_8224A348). Seen on
+// screen (HANDOVER 4eq): 0 the Product Identification screen ("Game Info"), 1 a controller
+// check (an instant), 5 the Rare logo, 3 the Microsoft Game Studios logo, 4 the 4J Studios logo
+// turning into the Perfect Dark logo, then 6, which loads the intro film (stage 48), or the
+// Carrington Institute (38) once a button has been pressed. Title words at 0x82649828 + (the
+// code's `lis -32155` = 0x8265): 0x8264982C the film word (set by the Rare logo's start-up,
+// cleared by a button press; mode 6 plays the film while it is set), 0x82649830 "pressed",
+// 0x82649834 "fast forward" (cleared as each mode starts), 0x8264983C the title timer.
+REXCVAR_DEFINE_BOOL(pd_show_game_info, true, "PerfectDark",
+                    "Start-up: the Xbox 360 Product Identification screen (off: black until loaded)");
+REXCVAR_DEFINE_BOOL(pd_show_rare_logo, true, "PerfectDark", "Start-up: the Rare logo");
+REXCVAR_DEFINE_BOOL(pd_show_mgs_logo, true, "PerfectDark", "Start-up: the Microsoft Game Studios logo");
+REXCVAR_DEFINE_BOOL(pd_show_4j_logo, true, "PerfectDark",
+                    "Start-up: the 4J Studios logo (off: straight to the finished Perfect Dark logo)");
+REXCVAR_DEFINE_BOOL(pd_show_pd_logo, true, "PerfectDark", "Start-up: the Perfect Dark logo");
+REXCVAR_DEFINE_BOOL(pd_show_intro_film, true, "PerfectDark",
+                    "Start-up: the intro film with Press START (off: straight to the menus)");
+
+// Game Info off: the screen still waits for the game to finish loading (the legal tick's
+// other test), only not 180 ticks, and draws nothing.
 int32_t PdLegalScreenTicks() {
-  return REXCVAR_GET(pd_legal_screen_ticks);
+  return REXCVAR_GET(pd_show_game_info) ? REXCVAR_GET(pd_legal_screen_ticks) : 0;
+}
+bool PdSkipLegalDraw() {
+  return !REXCVAR_GET(pd_show_game_info);
+}
+
+// The Rare logo is not left out by its mode: its start-up sets the film word and its first
+// tick starts the title music, which plays on under the other logos. Off, it is not drawn
+// and each tick sets "fast forward", so it hands over to the next logo as soon as the music
+// has started (the N64 title_tick_rare_logo: a few frames).
+bool PdSkipRareLogoDraw() {
+  return !REXCVAR_GET(pd_show_rare_logo);
+}
+void PdRareLogoTick(uint8_t* base) {
+  if (!REXCVAR_GET(pd_show_rare_logo)) *reinterpret_cast<uint32_t*>(base + 0x82649834) = _byteswap_ulong(1u);
+}
+
+// Where the next title mode is applied (r11, 0x8224AD18): the Microsoft logo off passes to
+// mode 4. 4J off with the Perfect Dark logo on starts mode 4 as a button press would ("pressed"),
+// which its tick turns into the skip to the finished logo (N64 title_skip_to_pd_title); the
+// film still follows, as only a real press clears the film word. Both off: mode 6. 4J on with
+// the Perfect Dark logo off: a press restarts mode 4 with "pressed" set (the skip to the
+// finished logo), which goes to mode 6 instead; without a press PdFourJLogoTick ends it.
+uint32_t PdTitleNextMode(uint8_t* base, uint32_t mode) {
+  const uint32_t asked = mode;
+  if (mode == 3 && !REXCVAR_GET(pd_show_mgs_logo)) mode = 4;
+  if (mode == 4 && REXCVAR_GET(pd_show_4j_logo) && !REXCVAR_GET(pd_show_pd_logo) &&
+      _byteswap_ulong(*reinterpret_cast<uint32_t*>(base + 0x82649830)) != 0) {
+    mode = 6;
+  }
+  if (mode == 4 && !REXCVAR_GET(pd_show_4j_logo)) {
+    if (!REXCVAR_GET(pd_show_pd_logo)) {
+      mode = 6;
+    } else {
+      *reinterpret_cast<uint32_t*>(base + 0x82649830) = _byteswap_ulong(1u);
+      REXLOG_INFO("[title] 4J Studios logo left out: mode 4 starts as if a button was pressed");
+    }
+  }
+  if (mode != asked) REXLOG_INFO("[title] start-up screen {} left out: mode {}", asked, mode);
+  return mode;
+}
+
+// The start of the 4J / Perfect Dark logo's tick (sub_8224A528): with "pressed" set it skips to
+// the finished logo once the title timer passes 60 (the byte 0x82649829 notes the skip is
+// done). 4J off: the timer is put at 60 until then, so the skip comes on the first tick and
+// the 4J logo is never seen.
+// 4J on, Perfect Dark off: the 4J cube starts turning into the Perfect Dark mark at timer
+// 327-333 (seen, `scen\opt\boot-4j-timer.txt`), so at 320 the mode ends the way it does when
+// the logo is over: the flag 0x8264988C, which the logo's drawing (sub_82246E18) sets 60 ticks
+// after the logo is complete (and the tick itself past timer 950 when the word 0x825D3570 is
+// set; it was 0 in the tests). The tick then asks for mode 6: the film.
+constexpr int32_t kFourJLogoEnd = 320;
+void PdFourJLogoTick(uint8_t* base) {
+  auto* words = base + 0x82649828;
+  if (REXCVAR_GET(pd_show_4j_logo)) {
+    if (REXCVAR_GET(pd_show_pd_logo)) return;
+    const int32_t timer = int32_t(_byteswap_ulong(*reinterpret_cast<uint32_t*>(words + 0x14)));
+    auto* time_up = reinterpret_cast<uint32_t*>(base + 0x8264988C);
+    if (timer < kFourJLogoEnd || *time_up != 0) return;
+    *time_up = _byteswap_ulong(1u);
+    REXLOG_INFO("[title] Perfect Dark logo left out: mode 4 ends after the 4J logo (timer {})", timer);
+    return;
+  }
+  if (!REXCVAR_GET(pd_show_pd_logo)) return;
+  const bool pressed = _byteswap_ulong(*reinterpret_cast<uint32_t*>(words + 8)) != 0;
+  if (!pressed || words[1] != 0) return;
+  auto* timer = reinterpret_cast<uint32_t*>(words + 0x14);
+  if (int32_t(_byteswap_ulong(*timer)) < 60) *timer = _byteswap_ulong(60u);
+}
+
+// In mode 6's start-up (sub_82249D40, r11 = the film word): 0 loads the Institute, not the film.
+// The word itself is cleared too, as a button press clears it: a stage loaded while it is set
+// counts as the attract demo and goes back to the title after 5 s (seen: the Institute and the
+// title in turn every 5 s).
+uint32_t PdTitleFilmCount(uint8_t* base, uint32_t count) {
+  if (REXCVAR_GET(pd_show_intro_film)) return count;
+  *reinterpret_cast<uint32_t*>(base + 0x8264982C) = 0;
+  return 0;
 }
 
 // Multiplayer music (HANDOVER 4ar). Every PC picks the Combat Simulator track

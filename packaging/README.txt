@@ -137,18 +137,24 @@ KEYBOARD AND MOUSE
   Previous weapon       Mouse wheel down
   Weapon menu           Q (hold, move the mouse towards an item, release)
   Secondary fire        F
-  Crouch                Ctrl
+  Crouch                Ctrl (half crouch; press again to stand)
+  Full crouch           Z (press again to stand; Ctrl goes to the half crouch)
   Objectives            Tab
   Pause                 Esc
   Switch graphics       G (Texture Pack 1 / Texture Pack 2, Settings > Graphics >
                         Texture Packs; nothing until Texture Pack 2 is set)
   Mouse sensitivity     1.5, invert look off
+  Crouch keys           Settings > Keyboard & Mouse > Crouch Keys: Toggle (as
+                        above), Hold (crouched while the key is held) or One
+                        Key (Ctrl steps through standing, half crouch and full
+                        crouch, as on the Xbox 360). A controller's crouch is the
+                        same in every case: the left stick's click steps.
   In menus              Point with the mouse to highlight, left button selects,
                         right button goes back, wheel moves a row at a time.
                         W / S and E still work.
   Title screen          Any key or a left click starts.
 
-An Xbox controller works too. Settings > Gamepad Controls > Control Options has
+An Xbox controller works too. Settings > Gamepad Controls has
 a Vibration box (untick it to switch the controller's rumble off, for every
 controller; on by default) and two pages of PC options:
   Stick Settings        Right / Left Stick Dead Zone (how far a stick moves before
@@ -182,13 +188,28 @@ CHANGING KEYS
   says "Press a key...", press the key, mouse button (the side buttons too:
   Mouse 4 and Mouse 5) or mouse wheel you want.
   Esc cancels. If the key already belongs to another action, the two swap.
-  Changes apply at once and are saved. Mouse Sensitivity and Invert Look are
-  on the same page. Esc, F4, F7 and F9 are reserved and cannot be bound.
+  Changes apply at once and are saved. Mouse Sensitivity, Invert Look and
+  Crouch Keys are on the same page. Esc, F4, F7 and F9 are reserved and cannot be bound.
 
 DISPLAY
+  Help & Options > Settings has these pages:
+    Audio               the game's sound and music volumes
+    Graphics            the window and the picture (below), with two pages of its
+                        own: Colour & Effects and Texture Packs
+    Display Interface   what is drawn over the view (sight, crosshair, ammo...),
+                        Camera Bob, Bodies Stay, Screen Split, Language, and a
+                        Subtitles page
+    Keyboard & Mouse    mouse sensitivity and the keys (see CONTROLS)
+    Gamepad Controls    the controller, with Button Layout, Stick Settings and
+                        Advanced Control pages
+    Online              your player name and address for network play
+    Cheats              the game's cheats
+    Start-Up            the title screen and the screens before it (below)
+    Check for Updates   see UPDATING
+
   Settings > Graphics adds Resolution (1280 x 720 up to 3840 x 2160),
-  Game Display (Windowed / Fullscreen), Vsync and Show FPS. Changes apply
-  immediately.
+  Game Display (Windowed / Fullscreen), Vsync, Frame Rate and Show FPS.
+  Changes apply immediately.
 
   The game is drawn by Plume, a renderer that draws it natively with
   DirectX 12, or with Vulkan: Settings > Graphics > Graphics API (the game
@@ -217,18 +238,27 @@ DISPLAY
   any Render Scale and helps most at 1x. Changes apply at once. The old
   "Sharpen" choice carries over as Sharpness Low.
 
-  Vivid Colours and Black Level (Settings > Graphics) adjust the finished
+  Vivid Colours and Black Level (Settings > Graphics > Colour & Effects) adjust the finished
   picture, which was made for old TVs and can look flat on a modern screen.
   Vivid Colours makes colours richer; Black Level makes black truly black
   without losing the shadows above it. Each is Off, Light, Normal or Heavy,
   both start Off, and changes apply at once.
 
-  Gamma (Settings > Graphics, below Black Level) brightens or darkens the
-  picture's shadows and mid-tones while black and white stay put: above 1.0
-  lifts dark levels and rooms, below 1.0 darkens them. It goes from
-  0.8 to 1.6, starts at 1.0 (unchanged), and changes apply at once.
+  Gamma (Settings > Graphics > Colour & Effects, below Black Level) brightens
+  or darkens the picture's shadows and mid-tones while black and white stay
+  put: above 1.0 lifts dark levels and rooms, below 1.0 darkens them. It goes
+  from 0.8 to 1.6, starts at 1.0 (unchanged), and changes apply at once.
 
-  Frame Rate (Experimental) (Settings > Graphics, under Show FPS) sets how
+  Bloom (Colour & Effects, On or Off, starts On) is the milky glow that covers
+  the whole screen when lights and lens flares are in view. Off removes it;
+  the flares themselves stay, and so does night vision's and the IR scanner's
+  glare.
+
+  Shield Shimmer (Colour & Effects, On or Off, starts On) is the red boxes
+  that flicker over a shielded character every few seconds. Off leaves them
+  out; a bullet hitting a shield still flashes.
+
+  Frame Rate (Experimental) (Settings > Graphics, under Vsync) sets how
   many pictures a second you see: 60 (Default), 90, 120, 144, 240, Unlimited
   or Display (your screen's refresh rate). The game itself always runs at 60
   exactly as before, so gameplay, difficulty and online play are unchanged;
@@ -241,6 +271,26 @@ DISPLAY
   240. At 60 nothing changes from earlier versions.
 
   F12 saves a screenshot to resources\userdata\screenshots.
+
+  Crosshair (Settings > Display Interface, Original or Square, starts
+  Original): the game draws its small cross and the aiming box a little
+  wider than tall on a widescreen picture. Square draws them as tall as they
+  are wide, at 16:9 and at Aspect Ratio 4:3. The zoom frame on scoped weapons
+  keeps the screen's shape.
+
+  Settings > Display Interface > Subtitles has the game's In-Game Subtitles
+  and Cutscene Subtitles boxes, and two choices for cut-scene subtitles, both
+  starting Original: Cutscene Position (Bottom Bar puts them in the black bar
+  under the picture, where they cover nothing) and Cutscene Colours (Matched
+  shows the blue and yellow speakers as bright as the grey ones).
+
+  Settings > Start-Up changes the title screen and the screens before it.
+  Title Prompt (Original or Bottom Bar) shows "Press START To Play" in grey in
+  the black bar under the film instead of over it; Show Version (On or Off)
+  is the version number in the film's corner. Game Info Screen, Rare Logo,
+  Microsoft Logo, 4J Studios Logo, Perfect Dark Logo and Intro Film (each On
+  or Off) leave out that screen when the game starts. Every row starts as the
+  game shipped.
 
   Bodies Stay (Settings > Display Interface, Off or On, starts Off) keeps the
   bodies of the guards you defeat in the solo missions and co-op, instead of

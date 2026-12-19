@@ -17,6 +17,13 @@
 // main.cpp
 bool PdSkipArcadeLogo();
 int32_t PdLegalScreenTicks();
+bool PdSkipLegalDraw();
+bool PdSkipRareLogoDraw();
+void PdRareLogoTick(uint8_t* base);
+void PdFourJLogoTick(uint8_t* base);
+void PdCrouchKeysTick(uint8_t* base);
+uint32_t PdTitleNextMode(uint8_t* base, uint32_t mode);
+uint32_t PdTitleFilmCount(uint8_t* base, uint32_t count);
 bool PdSmoothGameClock();
 uint32_t PdOsCountStep(uint32_t real_step);
 void PdNoteGameFrame(uint8_t* base);
@@ -28,6 +35,13 @@ int PdHighFpsRate();
 uint32_t PdAudioUpdatePool(uint32_t count);
 void PdMusicQueueTickWait();
 bool PdMusicSkipRestop(uint8_t* base, uint32_t seqp);
+uint32_t PdTitlePromptY(uint32_t text_id, uint32_t y);
+uint32_t PdTitlePromptColour(uint32_t colour);
+void PdSubtitleDraw(uint8_t* base, uint32_t sp, uint32_t msg, uint32_t& y, uint32_t& colour);
+void PdCrosshairStart(int32_t x, int32_t y);
+void PdAimBoxStart(int32_t x, int32_t y, int32_t radius);
+void PdShieldShimmerTick(uint8_t* base, uint32_t chr);
+bool PdCrosshairRect(uint8_t* base, uint32_t gdl, int32_t x1, int32_t y1, int32_t x2, int32_t y2);
 bool PdSkipOverexposure(uint8_t* base, uint32_t player);
 bool PdMenuSkipScanWanted(uint32_t dialog);
 void PdMenuSkipNote(uint32_t item, uint32_t skipped);
@@ -97,6 +111,33 @@ void PdHookLegalScreenCompare(PPCRegister& r11, PPCCRRegister& cr6, PPCXERRegist
   cr6.compare<int32_t>(r11.s32, PdLegalScreenTicks(), xer);
 }
 
+// Start-up screens (Settings > Start-Up, issue #38; main.cpp). The title drawing's tail calls to
+// the Product Identification screen's and the Rare logo's drawing (true returns, the display
+// list as it was); the Rare logo's tick (its start); the next title mode where it is applied
+// (r11); mode 6's film word (r11).
+bool PdHookTitleLegalDraw() {
+  return PdSkipLegalDraw();
+}
+bool PdHookTitleRareDraw() {
+  return PdSkipRareLogoDraw();
+}
+void PdHookTitleRareTick() {
+  PdRareLogoTick(HookBase());
+}
+// Crouch Keys (issue #44): sub_821044B8, before `lwz r9,104(r30)` (the left stick's click count).
+void PdHookCrouchKeys() {
+  PdCrouchKeysTick(HookBase());
+}
+void PdHookTitleFourJTick() {
+  PdFourJLogoTick(HookBase());
+}
+void PdHookTitleNextMode(PPCRegister& r11) {
+  r11.u64 = PdTitleNextMode(HookBase(), r11.u32);
+}
+void PdHookTitleFilmCount(PPCRegister& r11) {
+  r11.u64 = PdTitleFilmCount(HookBase(), r11.u32);
+}
+
 // ---- Game clock and CPU use -------------------------------------------------------
 
 // osGetCount after `lwz r11,92(r1)` (r11 = the counter units since the last call).
@@ -141,6 +182,46 @@ bool PdHookMusicRestop(PPCRegister& r3) {
 // (r11 = the current player); true jumps past the full-screen rectangle to the bookkeeping.
 bool PdHookOverexposure(PPCRegister& r11) {
   return PdSkipOverexposure(HookBase(), r11.u32);
+}
+
+// Title Prompt (Settings > Start-Up, pd_title_prompt_bar, main.cpp; issue #40): before the footer
+// drawer's `bl sub_822C0520` (r5 = the entry's text id, r7 = its y), and before sub_822C0240's
+// `bl` to the text renderer (r9 = the colour).
+void PdHookTitlePromptPlace(PPCRegister& r5, PPCRegister& r7) {
+  r7.u64 = PdTitlePromptY(r5.u32, r7.u32);
+}
+void PdHookTitlePromptColour(PPCRegister& r9) {
+  r9.u64 = PdTitlePromptColour(r9.u32);
+}
+
+// Cut-scene subtitles (Settings > Display Interface > Subtitles, issue #39; main.cpp): in the hudmsg drawing sub_821A8F28 before
+// `lwz r11,840(r31)` at loc_821A9168 (r1 = its stack, y at r1 + 116 and in r4; r30 = the text
+// colour; r31 = the message).
+void PdHookSubtitleDraw(PPCRegister& r1, PPCRegister& r4, PPCRegister& r30, PPCRegister& r31) {
+  uint32_t y = r4.u32, colour = r30.u32;
+  PdSubtitleDraw(HookBase(), r1.u32, r31.u32, y, colour);
+  r4.u64 = y;
+  r30.u64 = colour;
+}
+
+// Crosshair (Settings > Display Interface, issue #43; main.cpp): the small cross sub_821E8790 before its first
+// call (r31 = x, r30 = y), the aiming box sub_821E62A8 at its start (r4 = x, r5 = y, r6 = radius),
+// and the start of the HUD rectangle routine sub_8224FD20 (r3 = the command, r4..r7 = x1, y1, x2,
+// y2; a leaf without a stack frame, so returning there is safe).
+void PdHookCrosshairStart(PPCRegister& r30, PPCRegister& r31) {
+  PdCrosshairStart(r31.s32, r30.s32);
+}
+void PdHookAimBoxStart(PPCRegister& r4, PPCRegister& r5, PPCRegister& r6) {
+  PdAimBoxStart(r4.s32, r5.s32, r6.s32);
+}
+bool PdHookHudRect(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5, PPCRegister& r6, PPCRegister& r7) {
+  return PdCrosshairRect(HookBase(), r3.u32, r4.s32, r5.s32, r6.s32, r7.s32);
+}
+
+// Shield Shimmer (Settings > Graphics > Colour & Effects, issue #41; main.cpp): chr_render_shield (sub_8210F610) after
+// it counts the chr's shimmer frames (loc_8210F678, r31 = the chr; both paths pass the label).
+void PdHookShieldShimmer(PPCRegister& r31) {
+  PdShieldShimmerTick(HookBase(), r31.u32);
 }
 
 void PdHookGpuWaitBackoff() {

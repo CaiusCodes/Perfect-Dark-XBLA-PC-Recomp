@@ -103,6 +103,7 @@ REXCVAR_DECLARE(bool, pd_trace_stick_look);
 REXCVAR_DECLARE(bool, pd_test_camspy_mouse);
 REXCVAR_DECLARE(bool, pd_keyboard_prompts);
 REXCVAR_DECLARE(bool, pd_menu_mouse);
+REXCVAR_DECLARE(bool, pd_show_version);
 REXCVAR_DECLARE(int32_t, pd_mp_facing_delay_ms);
 REXCVAR_DECLARE(int32_t, pd_deadzone_right);
 REXCVAR_DECLARE(int32_t, pd_deadzone_left);
@@ -4051,6 +4052,9 @@ class PerfectDarkApp : public rex::ReXApp {
     if (dynamic_cast<const rex::input::mnk::MnkInputDriver*>(&driver)) {
       // The mouse on the CamSpy (StickLookActive): its height in kicks.
       if (camspy_mouse_height_) pad.thumb_ry = CamSpyHeight(pad.thumb_ry);
+      // Crouch Keys Toggle / Hold: the Crouch key is not the left stick's click (CrouchKeysTick).
+      constexpr uint16_t kLeftThumb = 0x0040;  // XINPUT_GAMEPAD_LEFT_THUMB
+      if (CrouchKeysMode() != kCrouchOneKey) pad.buttons = uint16_t(uint16_t(pad.buttons) & ~kLeftThumb);
       return;
     }
     // D-pad Down in play: the graphics switch (pd_n64_textures_pad). The press
@@ -4277,7 +4281,10 @@ class PerfectDarkApp : public rex::ReXApp {
         {"Use / Activate", "keybind_a", "E"},
         {"Next Weapon", "keybind_y", "WheelUp"},
         {"Previous Weapon", "keybind_b", "WheelDown"},
+        // Crouch Keys (issue #44): with Toggle or Hold, Crouch is the half crouch and Full Crouch
+        // the full one (CrouchKeysTick); with One Key, Crouch steps through both as on the 360.
         {"Crouch", "keybind_lstick_press", "Control"},
+        {"Full Crouch", "pd_key_full_crouch", "Z"},
         {"Zoom", "keybind_rstick_press", "MMB"},
         {"Weapon Menu", "keybind_left_shoulder", "Q"},
         {"Secondary Fire", "keybind_right_shoulder", "F"},
@@ -4296,7 +4303,7 @@ class PerfectDarkApp : public rex::ReXApp {
   // does the looking, they ship unbound, and a row that always reads "-" only
   // makes the page longer. The binds themselves still exist for anyone who
   // wants them in perfect_dark.toml.
-  static constexpr int kBindRowCount = 17;
+  static constexpr int kBindRowCount = 18;
 
   // Each binding row is a dropdown. Entry 0 is the current key - it is what the
   // row shows, because op 7 always reports it as selected - and the rest are
@@ -6853,6 +6860,8 @@ class PerfectDarkApp : public rex::ReXApp {
           pd::TestInputDriver::Keystroke(it->second.second);
         }
         test_next_ = now + std::chrono::milliseconds(ms + 350);
+      } else if (c.verb == "ckeys") {  // ckeys <mask>: Crouch (1) / Full Crouch (2) held; -1 = the keyboard
+        test_crouch_keys_ = num(0, -1);
       } else if (c.verb == "stick") {
         const int ms = num(2, 100);
         pd::TestInputDriver::Stick(int16_t(num(0, 0)), int16_t(num(1, 0)), ms);
@@ -7261,6 +7270,28 @@ class PerfectDarkApp : public rex::ReXApp {
           ++found;
         }
         REXLOG_INFO("[test] findtext {}: {} found", word, found);
+      } else if (c.verb == "findslot") {  // findslot <word>: text table slots whose string has it ('_' for spaces), ids or not
+        // 4J's strings (the title prompt among them) sit in table slots no text id reaches.
+        std::string word = arg(0);
+        for (char& ch : word) if (ch == '_') ch = ' ';
+        constexpr uint32_t kBankStarts = 0x825F76A8, kTablePtr = 0x825F77D0;
+        const uint32_t table = ReadGuestU32(mem, kTablePtr);
+        uint32_t slots = 0;
+        for (uint32_t bank = 0; bank < 70; ++bank) slots = std::max(slots, ReadGuestU32(mem, kBankStarts + bank * 4) + 1024);
+        slots = std::min<uint32_t>(slots, 0x20000);
+        int found = 0;
+        for (uint32_t slot = 0; table >= 0x40000000 && table < 0xA0000000 && slot < slots && found < 20; ++slot) {
+          const uint32_t ptr = ReadGuestU32(mem, table + slot * 4);
+          if (ptr < 0x30000000 || ptr >= 0xA0000000) continue;
+          const auto* p = mem->TranslateVirtual<const char*>(ptr);
+          std::string s;
+          for (int i = 0; p && i < 120 && p[i]; ++i) s += p[i] >= 0x20 && p[i] < 0x7F ? p[i] : '.';
+          if (s.find(word) == std::string::npos) continue;
+          REXLOG_INFO("[test] slot {} (0x{:X}, offset 0x{:X}) at {:08X}: {}", slot, slot, slot * 4, ptr, s);
+          ++found;
+        }
+        REXLOG_INFO("[test] findslot {}: table {:08X}, {} slots, {} found; bank 70 starts at slot {}", word, table, slots,
+                    found, ReadGuestU32(mem, kBankStarts + 69 * 4));
       } else if (c.verb == "retext") {  // retext <string> <text...>: loaded strings that are exactly <string> ('_' for spaces) show <text>
         std::string text, want = arg(0);
         for (size_t i = 1; i < c.args.size(); ++i) text += (i > 1 ? " " : "") + c.args[i];
@@ -7381,7 +7412,7 @@ class PerfectDarkApp : public rex::ReXApp {
     // the Institute straight from the title stage, which then looked like the
     // film (user, 2026-10-27): once START has been given, no label until the
     // title sequence comes round again, and never over the Institute.
-    const bool film = menu_attract_ && !menu_mouse_active_ && stage != 0 &&
+    const bool film = REXCVAR_GET(pd_show_version) && menu_attract_ && !menu_mouse_active_ && stage != 0 &&
                       stage != kStageTitle && stage != kStageInstitute &&
                       stage == film_stage && !title_start_pressed_;
     if (!film) {
@@ -7961,6 +7992,7 @@ class PerfectDarkApp : public rex::ReXApp {
     }
 
     BuildExperimentalPage(mem, fd);
+    BuildOtherPage(mem, fd);
     struct RowDef {
       const char* name;
       PPCFunc* label_fn;
@@ -7968,24 +8000,22 @@ class PerfectDarkApp : public rex::ReXApp {
       uint32_t label_addr;   // filled in below
       uint32_t handler_addr;
     };
-    // Settings > Graphics, top to bottom: the screen (window mode first, as
-    // resolution depends on it), the picture's sharpness in the order it is
-    // made (render, scale up, sharpen), colour, the FPS overlay, the API; the
-    // game's own rows follow (2-Player Screen Split moved to Display Options).
+    // Settings > Graphics, top to bottom (menu clean-up, HANDOVER 4er): the screen (window
+    // mode first, as resolution depends on it), its pace (Vsync, Frame Rate, which turns Vsync
+    // off above the screen's rate, and Show FPS to see it), the picture's sharpness in the
+    // order it is made (render, scale up, sharpen), the API; then two pages: Colour & Effects
+    // (Vivid Colours, Black Level, Gamma, Bloom, Shield Shimmer; BuildOtherPage) and Texture
+    // Packs. The game's own split-screen row moves to Display Interface as Screen Split.
     RowDef rows[] = {
         {"Game Display", &PdLabelGameDisplay, &PdGameDisplayMenuHandler, 0, 0},
         {"Resolution", &PdLabelResolution, &PdResolutionMenuHandler, 0, 0},
         {"Aspect Ratio", &PdLabelAspectRatio, &PdAspectRatioMenuHandler, 0, 0},
         {"Vsync", &PdLabelVsync, &PdVsyncMenuHandler, 0, 0},
+        {"Frame Rate (Experimental)", &PdLabelFrameSmoothing, &PdFrameSmoothingMenuHandler, 0, 0},
+        {"Show FPS", &PdLabelShowFps, &PdShowFpsMenuHandler, 0, 0},
         {"Render Scale", &PdLabelRenderScale, &PdRenderScaleMenuHandler, 0, 0},
         {"Upscaling", &PdLabelUpscaling, &PdUpscalingMenuHandler, 0, 0},
         {"Sharpness", &PdLabelSharpness, &PdSharpnessMenuHandler, 0, 0},
-        {"Vivid Colours", &PdColorLabel<0>, &PdColorMenuHandler<0>, 0, 0},
-        {"Black Level", &PdColorLabel<1>, &PdColorMenuHandler<1>, 0, 0},
-        {"Gamma", &PdGammaLabel, &PdGammaMenuHandler, 0, 0},
-        {"Bloom", &PdLabelBloom, &PdBloomMenuHandler, 0, 0},
-        {"Show FPS", &PdLabelShowFps, &PdShowFpsMenuHandler, 0, 0},
-        {"Frame Rate (Experimental)", &PdLabelFrameSmoothing, &PdFrameSmoothingMenuHandler, 0, 0},
         {"Graphics API", &PdLabelApi, &PdApiMenuHandler, 0, 0},
     };
     for (RowDef& r : rows) {
@@ -8039,7 +8069,20 @@ class PerfectDarkApp : public rex::ReXApp {
         WriteGuestU32(mem, ni + 16, r.handler_addr);
         ++added;
       }
-      // Texture Packs (a page of its own; BuildExperimentalPage; "Experimental" until 4du), last of ours.
+      // Colour & Effects (a page of its own; BuildOtherPage), then Texture Packs (BuildExperimentalPage;
+      // "Experimental" until 4du), last of ours: rows that open pages go last, as on Gamepad Controls.
+      static uint32_t colour_label = 0;
+      if (colour_dialog_ && !colour_label) colour_label = fd->AllocateThunk(&PdOtherLabel<kOtherColourTitle>, 0);
+      if (!colour_dialog_ || !colour_label) {
+        // Vivid Colours, Black Level, Gamma, Bloom and Shield Shimmer live only on that page now.
+        REXLOG_WARN("[menu_patch] Graphics: no Colour & Effects page (page {:08X}, label {:08X})",
+                    colour_dialog_, colour_label);
+      } else {
+        const uint32_t ni = dest + added * 20;
+        const uint32_t words[5] = {0x04000000, 0x00000004, colour_label, 0, colour_dialog_};
+        for (int w = 0; w < 5; ++w) WriteGuestU32(mem, ni + uint32_t(w) * 4, words[w]);
+        ++added;
+      }
       if (exp_dialog_) {
         static uint32_t exp_label = 0;
         if (!exp_label) exp_label = fd->AllocateThunk(&PdExpLabel<kExpTitle>, 0);
@@ -8049,13 +8092,16 @@ class PerfectDarkApp : public rex::ReXApp {
         ++added;
       }
       // The game's "2-Player Screen Split" row moves to Display Options as
-      // "Screen Split" (AddLanguageRow; user's request 2026-11-06): kept aside
-      // here, not copied.
+      // "Screen Split" (BuildDisplayPages; user's request 2026-11-06): kept aside
+      // here, not copied. Found by its handler: two of the three pages label it
+      // with a text id (0x549B), not the label function (until 4er that copy
+      // stayed, a second split row below Texture Packs in those lists' Graphics).
       int kept = 0;
       for (int i = 0; i < count; ++i) {
         const uint32_t label = ReadGuestU32(mem, items + i * 20 + 8);
         REXLOG_INFO("[menu_patch] dlg 0x{:08X}: game row {} label 0x{:08X}", dlg, i, label);
-        if (label == kScreenSplitLabelFn) {
+        if (label == kScreenSplitLabelFn || ((ReadGuestU32(mem, items + i * 20) >> 24) == kTypeSpinner &&
+                                             ReadGuestU32(mem, items + i * 20 + 16) == kScreenSplitHandler)) {
           if (!screen_split_found_) {
             for (int w = 0; w < 5; ++w) screen_split_item_[w] = ReadGuestU32(mem, items + i * 20 + w * 4);
             screen_split_found_ = true;
@@ -8076,6 +8122,7 @@ class PerfectDarkApp : public rex::ReXApp {
       for (int w = 1; w < 5; ++w) WriteGuestU32(mem, te + w * 4, 0);
 
       WriteGuestU32(mem, dlg + 8, dest);
+      WriteGuestU32(mem, dlg + 4, kGraphicsTitleTid);  // the title as the row: "Graphics", not "Video Options"
       REXLOG_INFO("[menu_patch] dlg 0x{:08X}: {} item(s) at 0x{:08X} -> {} item(s) at 0x{:08X}",
                   dlg, count, items, count + added, dest);
       scratch = te + 20 + 16;  // bump, with padding
@@ -8102,13 +8149,15 @@ class PerfectDarkApp : public rex::ReXApp {
       const uint32_t kLayoutTid = 0x5672;    // was "Controller Pak 3"
       const uint32_t kInterfaceTid = 0x566D;  // was "Choose Controller Pak to Edit:"
       const uint32_t kUpdatesTid = 0x5673;    // was "Controller Pak 4"
-      REXLOG_INFO("[menu_patch] label strings replaced: {} {} {} {} {} {}",
+      const uint32_t kOtherTid = 0x566C;      // was "Use this menu to delete game notes..."; Start-Up
+      REXLOG_INFO("[menu_patch] label strings replaced: {} {} {} {} {} {} {}",
                   OverrideText(mem, kGamepadTid, "Gamepad Controls\n"),
                   OverrideText(mem, kPcCtrlTid, "Keyboard & Mouse\n"),
                   OverrideText(mem, kGraphicsTid, "Graphics\n"),
                   OverrideText(mem, kLayoutTid, "Button Layout\n"),
                   OverrideText(mem, kInterfaceTid, "Display Interface\n"),
-                  OverrideText(mem, kUpdatesTid, "Check for Updates\n"));
+                  OverrideText(mem, kUpdatesTid, "Check for Updates\n"),
+                  OverrideText(mem, kOtherTid, kOtherLabels[kOtherTitle]));
       // Check for Updates: the last Settings row, a press row (no dialog flag)
       // whose handler opens the update box (HANDOVER 4bs).
       const uint32_t update_handler = fd->AllocateThunk(&PdCheckUpdatesHandler, 0);
@@ -8131,6 +8180,16 @@ class PerfectDarkApp : public rex::ReXApp {
       uint32_t pc_items = scratch;
       struct SpinRow { uint32_t label; uint32_t handler; };
       std::vector<SpinRow> pc_rows = {{lbl_sens, h_sens}, {lbl_invert, h_invert}};
+      // Crouch Keys (issue #44): Toggle / Hold / One Key, then the bindings.
+      {
+        const uint32_t lbl_crouch = fd->AllocateThunk(&PdOtherLabel<kOtherCrouchKeys>, 0);
+        const uint32_t h_crouch = fd->AllocateThunk(&PdCrouchKeysHandler, 0);
+        if (lbl_crouch && h_crouch) {
+          pc_rows.push_back({lbl_crouch, h_crouch});
+        } else {
+          REXLOG_WARN("[menu_patch] Keyboard & Mouse: no Crouch Keys row");
+        }
+      }
 
       // One row per binding, so the keyboard layout is visible in the game's own
       // menu rather than only in the config file.
@@ -8139,7 +8198,7 @@ class PerfectDarkApp : public rex::ReXApp {
           &PdBindRowLabel<4>,  &PdBindRowLabel<5>, &PdBindRowLabel<6>,  &PdBindRowLabel<7>,
           &PdBindRowLabel<8>,  &PdBindRowLabel<9>, &PdBindRowLabel<10>, &PdBindRowLabel<11>,
           &PdBindRowLabel<12>, &PdBindRowLabel<13>, &PdBindRowLabel<14>, &PdBindRowLabel<15>,
-          &PdBindRowLabel<16>,
+          &PdBindRowLabel<16>, &PdBindRowLabel<17>,
       };
       PPCFunc* const kBindHandlerFns[kBindRowCount] = {
           &PdBindRowHandler<0>,  &PdBindRowHandler<1>,  &PdBindRowHandler<2>,
@@ -8147,7 +8206,7 @@ class PerfectDarkApp : public rex::ReXApp {
           &PdBindRowHandler<6>,  &PdBindRowHandler<7>,  &PdBindRowHandler<8>,
           &PdBindRowHandler<9>,  &PdBindRowHandler<10>, &PdBindRowHandler<11>,
           &PdBindRowHandler<12>, &PdBindRowHandler<13>, &PdBindRowHandler<14>,
-          &PdBindRowHandler<15>, &PdBindRowHandler<16>,
+          &PdBindRowHandler<15>, &PdBindRowHandler<16>, &PdBindRowHandler<17>,
       };
       for (int i = 0; i < kBindRowCount; ++i) {
         uint32_t lbl = fd->AllocateThunk(kBindLabelFns[i], 0);
@@ -8261,7 +8320,9 @@ class PerfectDarkApp : public rex::ReXApp {
             const bool add_online = online_dialog_ != 0;
 
             // Settings reads: Audio, Graphics, Display Interface, Keyboard &
-            // Mouse, Gamepad Controls, Online, Cheats. Rows are recognised by
+            // Mouse, Gamepad Controls, Online, Cheats (then Start-Up and Check for
+            // Updates). Every list has them all: one (0x825DA9E8) had no Video row,
+            // so it gets Graphics, the page the others open. Rows are recognised by
             // the screen they open (some lists label them through functions,
             // not text ids). Anything else keeps its place after them, and a
             // list's trailing entries (a type-0x0B and a function row, which
@@ -8313,6 +8374,10 @@ class PerfectDarkApp : public rex::ReXApp {
                 built.push_back({kTypeSubmenu << 24, ref_flags, kCheatsTid, ctrl_param3, kCheatsDialog});
                 continue;
               }
+              if (k == kVideo && slot[kVideo] < 0) {
+                built.push_back({kTypeSubmenu << 24, ref_flags, kGraphicsTid, ctrl_param3, kVideoDialogs[0]});
+                continue;
+              }
               if (slot[k] < 0) continue;
               auto row = rows[slot[k]];
               if (k == kVideo) row[2] = kGraphicsTid;
@@ -8325,6 +8390,8 @@ class PerfectDarkApp : public rex::ReXApp {
               built.push_back(row);
             }
             for (int i : others) built.push_back(rows[i]);
+            // Start-Up (BuildOtherPage), above Check for Updates.
+            if (other_dialog_) built.push_back({kTypeSubmenu << 24, ref_flags, kOtherTid, ctrl_param3, other_dialog_});
             if (update_handler) built.push_back({kTypeSubmenu << 24, 0, kUpdatesTid, ctrl_param3, update_handler});
             for (int i = visible; i < count; ++i) built.push_back(rows[i]);
 
@@ -8370,7 +8437,7 @@ class PerfectDarkApp : public rex::ReXApp {
     }
     RemoveDeadConsoleRows();
     ArrangeControlsMenus();
-    AddLanguageRow();
+    BuildDisplayPages();
     AddStartArmedRows();
     REXLOG_INFO("[menu_patch] done - now open Settings > Video");
   }
@@ -8384,6 +8451,13 @@ class PerfectDarkApp : public rex::ReXApp {
   static constexpr uint32_t kAwardsDialog = 0x825F91E0;
   static constexpr uint32_t kCreditsHandler = 0x82275C70;
   static constexpr uint32_t kGamepadOptionsTitle = 0x56C0;
+  // Page titles as the Settings rows that open them (menu clean-up, HANDOVER 4er): the
+  // repurposed text ids the Settings patch points at "Graphics", "Display Interface" and
+  // "Gamepad Controls" (OverrideText), in place of the game's "Video Options", "Display
+  // Options" and "Control Options". Written after the pages are found by their old titles.
+  static constexpr uint32_t kGraphicsTitleTid = 0x5671;
+  static constexpr uint32_t kInterfaceTitleTid = 0x566D;
+  static constexpr uint32_t kGamepadTitleTid = 0x566B;
 
   static void ArrangeControlsMenus() {
     PerfectDarkApp* app = current_instance_;
@@ -8541,6 +8615,7 @@ class PerfectDarkApp : public rex::ReXApp {
                       controls < 0 ? "Button Layout and " : "");
         }
         WriteGuestU32(mem, a + 8, it->second);
+        WriteGuestU32(mem, a + 4, kGamepadTitleTid);  // "Gamepad Controls", as its Settings row
         ++layout;
       }
     });
@@ -10775,6 +10850,295 @@ class PerfectDarkApp : public rex::ReXApp {
     exp_dialog_ = BuildRowsPage(mem, fd, &PdExpLabel<kExpTitle>, rows, uint32_t(std::size(rows)), "Texture Packs");
   }
 
+  // ---- Settings > Start-Up, and the optional rows on other pages (2026-12-15; HANDOVER 4eq, 4er) ----
+  // Optional changes players asked for (issues #38 to #43), each off by default so the game
+  // looks as it shipped. They began on one page, "Other"; since the menu clean-up (4er) each
+  // sits with its kind, and the page holds the start-up rows only, as "Start-Up" (the names
+  // in the code still say Other). Start-Up (BuildRowsPage, the Settings row above Check for
+  // Updates): Title Prompt (Original / Bottom Bar: the title film's "Press START To Play" in
+  // grey in the lower black bar, pd_title_prompt_bar and its hooks, main.cpp; #40), Show
+  // Version (the version number in the film's corner, pd_show_version; #40), the start-up
+  // screens, each On / Off (pd_show_game_info ... pd_show_intro_film and their hooks, main.cpp;
+  // #38). Display Interface > Subtitles (BuildDisplayPages): Cutscene Position (Original /
+  // Bottom Bar: cut-scene subtitles centred in the lower black bar, pd_subtitle_bar) and
+  // Cutscene Colours (Original / Matched: the blue and the yellow at the grey's brightness,
+  // pd_subtitle_colours; both main.cpp, #39). Display Interface: Crosshair (Original / Square:
+  // the small cross's horizontal arms as long, as far out and as thick in pixels as its
+  // vertical ones, pd_square_crosshair, main.cpp; #43). Graphics > Colour & Effects (with Vivid
+  // Colours, Black Level, Gamma and Bloom): Shield Shimmer (On / Off: Off leaves out the
+  // shield's periodic boxes over shielded characters, bullet hits still show,
+  // pd_shield_shimmer, main.cpp; #41).
+  enum OtherLabel {
+    kOtherTitle,  // "Start-Up": the page's title (its Settings row is the text id kOtherTid)
+    kOtherTitlePrompt,
+    kOtherShowVersion,
+    kOtherGameInfo,
+    kOtherRareLogo,
+    kOtherMgsLogo,
+    kOtherFourJLogo,
+    kOtherPdLogo,
+    kOtherIntroFilm,
+    kOtherSubtitles,
+    kOtherSubtitleColours,
+    kOtherCrosshair,
+    kOtherShieldShimmer,
+    kOtherColourTitle,     // "Colour & Effects": the Graphics row and its page's title
+    kOtherSubtitlesTitle,  // "Subtitles": the Display Interface row and its pages' title
+    kOtherCrouchKeys,      // "Crouch Keys": Keyboard & Mouse (issue #44)
+    kOtherLabelCount
+  };
+  enum OtherValue {
+    kOtherValOriginal,
+    kOtherValBottomBar,
+    kOtherValMatched,
+    kOtherValSquare,
+    kOtherValToggle,  // Crouch Keys, in CrouchKeysMode order
+    kOtherValHold,
+    kOtherValOneKey,
+    kOtherValueCount
+  };
+  static inline uint32_t other_strings_ = 0;  // guest: labels, then values, 32 bytes each
+  static inline uint32_t other_dialog_ = 0;   // Settings > Start-Up
+  static inline uint32_t colour_dialog_ = 0;  // Settings > Graphics > Colour & Effects
+  template <int N>
+  static void PdOtherLabel(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = other_strings_ + uint32_t(N) * 32; }
+  static uint32_t OtherValue(int v) { return other_strings_ + uint32_t(kOtherLabelCount + v) * 32; }
+
+  static bool CvarOn(const char* name) {
+    const std::string value = rex::cvar::GetFlagByName(name);
+    return value == "true" || value == "1";
+  }
+  static void SetCvarOn(const char* name, bool on, const char* what) {
+    if (rex::cvar::SetFlagByName(name, on ? "true" : "false")) {
+      SavePcSettings();
+      REXLOG_INFO("[settings] {} {}", what, on ? "on" : "off");
+    }
+  }
+  static bool GetTitlePromptBar() { return CvarOn("pd_title_prompt_bar"); }
+  static void SetTitlePromptBar(bool on) { SetCvarOn("pd_title_prompt_bar", on, "Title Prompt Bottom Bar"); }
+  static void PdTitlePromptHandler(PPCContext& ctx, uint8_t*) {
+    PdTwoStateHandler(ctx, OtherValue(kOtherValOriginal), OtherValue(kOtherValBottomBar), &GetTitlePromptBar,
+                      &SetTitlePromptBar);
+  }
+  static bool GetSubtitleBar() { return CvarOn("pd_subtitle_bar"); }
+  static void SetSubtitleBar(bool on) { SetCvarOn("pd_subtitle_bar", on, "Subtitles Bottom Bar"); }
+  static void PdSubtitlesHandler(PPCContext& ctx, uint8_t*) {
+    PdTwoStateHandler(ctx, OtherValue(kOtherValOriginal), OtherValue(kOtherValBottomBar), &GetSubtitleBar,
+                      &SetSubtitleBar);
+  }
+  static bool GetSubtitleColours() { return CvarOn("pd_subtitle_colours"); }
+  static void SetSubtitleColours(bool on) { SetCvarOn("pd_subtitle_colours", on, "Subtitle Colours Matched"); }
+  static void PdSubtitleColoursHandler(PPCContext& ctx, uint8_t*) {
+    PdTwoStateHandler(ctx, OtherValue(kOtherValOriginal), OtherValue(kOtherValMatched), &GetSubtitleColours,
+                      &SetSubtitleColours);
+  }
+  static bool GetSquareCrosshair() { return CvarOn("pd_square_crosshair"); }
+  static void SetSquareCrosshair(bool on) { SetCvarOn("pd_square_crosshair", on, "Crosshair Square"); }
+  static void PdCrosshairHandler(PPCContext& ctx, uint8_t*) {
+    PdTwoStateHandler(ctx, OtherValue(kOtherValOriginal), OtherValue(kOtherValSquare), &GetSquareCrosshair,
+                      &SetSquareCrosshair);
+  }
+  // Crouch Keys (issue #44; HANDOVER 4es), keyboard only. Perfect Dark has three crouch
+  // positions (player +172: 2 standing, 1 half crouch, 0 full crouch; N64 crouchpos). On the 360
+  // one button steps down through them, from full crouch back to standing (the left stick's
+  // click: sub_821044B8 calls sub_821021D0, the N64's bwalk_adjust_crouch_pos, which wraps past
+  // full crouch to standing and then sets player +7320 to 30, the HUD crouch icon's timer;
+  // +7312, cleared at standing and full crouch, would make the next step go up and is never set).
+  // The keyboard's Crouch key is that click, so it worked the same way. Now:
+  //  - Toggle (default): Crouch toggles the half crouch, Full Crouch (pd_key_full_crouch, Z) the
+  //    full one; the other key goes from one to the other.
+  //  - Hold: crouched while the key is held, standing when let go.
+  //  - One Key: Crouch steps as before (the click); Full Crouch still toggles the full crouch.
+  // With Toggle or Hold the keyboard's click is taken out (FilterGamepad, the MnK driver only),
+  // so a controller's click still steps. CrouchKeysTick runs in the walking code just before the
+  // game reads the click (hook 0x8210471C), for the player on controller 0 (the keyboard's).
+  enum CrouchKeys { kCrouchToggle, kCrouchHold, kCrouchOneKey, kCrouchKeysCount };
+  static constexpr const char* kCrouchKeysNames[kCrouchKeysCount] = {"toggle", "hold", "one_key"};
+  // The setting, read by CrouchKeysTick every frame in play, so FilterGamepad (the input
+  // thread) needs no setting lookup of its own.
+  static inline std::atomic<int> crouch_keys_mode_{-1};  // -1: not read yet
+  static int ReadCrouchKeysMode() {
+    const std::string value = rex::cvar::GetFlagByName("pd_crouch_keys");
+    for (int i = 0; i < kCrouchKeysCount; ++i)
+      if (value == kCrouchKeysNames[i]) return i;
+    return kCrouchToggle;
+  }
+  static int CrouchKeysMode() {
+    int mode = crouch_keys_mode_.load();
+    if (mode < 0) crouch_keys_mode_ = mode = ReadCrouchKeysMode();
+    return mode;
+  }
+  static void PdCrouchKeysHandler(PPCContext& ctx, uint8_t*) {
+    PerfectDarkApp* app = current_instance_;
+    auto* mem = (app && app->runtime()) ? app->runtime()->memory() : nullptr;
+    const uint32_t op = ctx.r3.u32;
+    const uint32_t data = ctx.r5.u32;
+    uint32_t ret = 0;
+    switch (op) {
+      case 1:
+        if (mem) WriteGuestU32(mem, data, uint32_t(kCrouchKeysCount));
+        break;
+      case 3: {
+        uint32_t i = mem ? ReadGuestU32(mem, data) : 0;
+        if (i >= uint32_t(kCrouchKeysCount)) i = 0;
+        ret = OtherValue(kOtherValToggle + int(i));
+        break;
+      }
+      case 6: {
+        uint32_t i = mem ? ReadGuestU32(mem, data) : 0;
+        if (i >= uint32_t(kCrouchKeysCount)) i = 0;
+        crouch_keys_mode_ = int(i);
+        if (rex::cvar::SetFlagByName("pd_crouch_keys", kCrouchKeysNames[i])) {
+          SavePcSettings();
+          REXLOG_INFO("[settings] Crouch Keys {}", kCrouchKeysNames[i]);
+        }
+        break;
+      }
+      case 7:
+        if (mem) WriteGuestU32(mem, data, uint32_t(CrouchKeysMode()));
+        break;
+      default:
+        break;
+    }
+    ctx.r3.u64 = ret;
+  }
+  // The keys of one binding setting (names as in the file, comma-separated).
+  static std::vector<int> BoundKeys(const char* cvar, std::string* cache_name, std::vector<int>* cache) {
+    const std::string now = rex::cvar::GetFlagByName(cvar);
+    if (now != *cache_name) {
+      *cache_name = now;
+      cache->clear();
+      for (const std::string& key : SplitKeys(now)) {
+        const int vk = int(rex::ui::ParseVirtualKey(key));
+        if (vk > 0 && vk < 256) cache->push_back(vk);
+      }
+    }
+    return *cache;
+  }
+  // Test pipe (`ckeys <mask>`): bit 0 Crouch held, bit 1 Full Crouch held; -1 = the keyboard.
+  static inline std::atomic<int> test_crouch_keys_{-1};
+  static void CrouchKeysTick(uint8_t* base) {
+    PerfectDarkApp* app = current_instance_;
+    auto* mem = (app && app->runtime()) ? app->runtime()->memory() : nullptr;
+    if (!mem || !base) return;
+    constexpr uint32_t kGVars = 0x82648BF8, kCurrentPlayer = 1188, kPlayers = 100;
+    constexpr uint32_t kCrouchPos = 172, kCrouchUp = 7312, kStoodTimer = 7320;
+    const uint32_t player = ReadGuestU32(mem, kGVars + kCurrentPlayer);
+    int slot = -1;
+    for (int p = 0; p < 4 && slot < 0; ++p)
+      if (ReadGuestU32(mem, kGVars + kPlayers + uint32_t(p) * 4) == player) slot = p;
+    if (slot < 0 || player < 0x40000000 || player >= 0xA0000000) return;
+    if (int8_t(ReadGuestU8(mem, kPlayerConfigs + uint32_t(slot) * kPlayerConfigSize + 109)) != 0) return;
+    const int mode = ReadCrouchKeysMode();
+    crouch_keys_mode_ = mode;
+
+    bool crouch = false, full = false;
+    const int test = test_crouch_keys_.load();
+    if (test >= 0) {
+      crouch = (test & 1) != 0;
+      full = (test & 2) != 0;
+    } else if (app->HasWindowFocus() && !TypingText() && capture_row_.load() < 0) {
+      static std::string crouch_name, full_name;
+      static std::vector<int> crouch_vks, full_vks;
+      for (const int vk : BoundKeys("keybind_lstick_press", &crouch_name, &crouch_vks))
+        if (GetAsyncKeyState(vk) & 0x8000) crouch = true;
+      for (const int vk : BoundKeys("pd_key_full_crouch", &full_name, &full_vks))
+        if (GetAsyncKeyState(vk) & 0x8000) full = true;
+    }
+    static bool crouch_was = false, full_was = false;
+    const bool crouch_pressed = crouch && !crouch_was, full_pressed = full && !full_was;
+    const bool crouch_let_go = !crouch && crouch_was, full_let_go = !full && full_was;
+    crouch_was = crouch;
+    full_was = full;
+    if (MenuOpenForController(0)) return;  // a menu or the Quick Menu: keys go there
+
+    const int32_t pos = int32_t(ReadGuestU32(mem, player + kCrouchPos));
+    int32_t target = pos;
+    if (mode == kCrouchHold) {
+      if (full_pressed) target = 0;
+      else if (crouch_pressed && !full) target = 1;
+      if (full_let_go) target = crouch ? 1 : 2;
+      else if (crouch_let_go && !full) target = 2;
+    } else {
+      if (full_pressed) target = (pos == 0) ? 2 : 0;
+      else if (crouch_pressed && mode == kCrouchToggle) target = (pos == 1) ? 2 : 1;
+    }
+    if (target == pos || target < 0 || target > 2) return;
+    WriteGuestU32(mem, player + kCrouchPos, uint32_t(target));
+    if (target != 1) WriteGuestBytes(mem, player + kCrouchUp, "\0\0", 2);  // as sub_821021D0
+    if (pos == 0 && target == 2) WriteGuestU32(mem, player + kStoodTimer, 30);  // as its wrap
+    if (rex::cvar::GetFlagByName("diagnostics") == "true")
+      REXLOG_INFO("[crouch] keys ({}): {} -> {}", kCrouchKeysNames[mode], pos, target);
+  }
+
+  // The On / Off rows, by label: the setting each one switches.
+  struct OtherSwitch {
+    int label;
+    const char* cvar;
+  };
+  static constexpr OtherSwitch kOtherSwitches[] = {
+      {kOtherShowVersion, "pd_show_version"}, {kOtherGameInfo, "pd_show_game_info"},
+      {kOtherRareLogo, "pd_show_rare_logo"},  {kOtherMgsLogo, "pd_show_mgs_logo"},
+      {kOtherFourJLogo, "pd_show_4j_logo"},   {kOtherPdLogo, "pd_show_pd_logo"},
+      {kOtherIntroFilm, "pd_show_intro_film"}, {kOtherShieldShimmer, "pd_shield_shimmer"},
+  };
+  // (our own rows: the same English text in every language, like the game's other PC rows)
+  static constexpr const char* kOtherLabels[kOtherLabelCount] = {
+      "Start-Up\n",          "Title Prompt\n",      "Show Version\n",
+      "Game Info Screen\n",  "Rare Logo\n",         "Microsoft Logo\n",
+      "4J Studios Logo\n",   "Perfect Dark Logo\n", "Intro Film\n",
+      "Cutscene Position\n", "Cutscene Colours\n",  "Crosshair\n",
+      "Shield Shimmer\n",    "Colour & Effects\n",  "Subtitles\n",
+      "Crouch Keys\n"};
+  template <int N>
+  static bool GetOtherSwitch() { return CvarOn(kOtherSwitches[N].cvar); }
+  template <int N>
+  static void SetOtherSwitch(bool on) {
+    std::string what = kOtherLabels[kOtherSwitches[N].label];
+    if (!what.empty() && what.back() == '\n') what.pop_back();
+    SetCvarOn(kOtherSwitches[N].cvar, on, what.c_str());
+  }
+  template <int N>
+  static void PdOtherSwitchHandler(PPCContext& ctx, uint8_t*) {
+    PdTwoStateHandler(ctx, kStrOff, kStrOn, &GetOtherSwitch<N>, &SetOtherSwitch<N>);
+  }
+
+  // Builds Start-Up and Colour & Effects (once; PatchVideoOptionsMenu, before Graphics' rows
+  // and the Settings lists are patched).
+  static void BuildOtherPage(rex::memory::Memory* mem, rex::runtime::FunctionDispatcher* fd) {
+    if (other_dialog_ || !fd) return;
+    if (!other_strings_) other_strings_ = mem->SystemHeapAlloc(uint32_t(kOtherLabelCount + kOtherValueCount) * 32);
+    if (!other_strings_) return;
+    for (int i = 0; i < kOtherLabelCount; ++i)
+      WriteGuestBytes(mem, other_strings_ + uint32_t(i) * 32, kOtherLabels[i], strlen(kOtherLabels[i]) + 1);
+    static const char* const kValues[] = {"Original", "Bottom Bar", "Matched", "Square",
+                                          "Toggle",   "Hold",       "One Key"};
+    static_assert(std::size(kValues) == kOtherValueCount);
+    for (int i = 0; i < kOtherValueCount; ++i) WriteGuestBytes(mem, OtherValue(i), kValues[i], strlen(kValues[i]) + 1);
+    const ExpRow rows[] = {
+        {0x0C000000, 0, &PdOtherLabel<kOtherTitlePrompt>, &PdTitlePromptHandler},
+        {0x0C000000, 0, &PdOtherLabel<kOtherShowVersion>, &PdOtherSwitchHandler<0>},
+        {0x0C000000, 0, &PdOtherLabel<kOtherGameInfo>, &PdOtherSwitchHandler<1>},
+        {0x0C000000, 0, &PdOtherLabel<kOtherRareLogo>, &PdOtherSwitchHandler<2>},
+        {0x0C000000, 0, &PdOtherLabel<kOtherMgsLogo>, &PdOtherSwitchHandler<3>},
+        {0x0C000000, 0, &PdOtherLabel<kOtherFourJLogo>, &PdOtherSwitchHandler<4>},
+        {0x0C000000, 0, &PdOtherLabel<kOtherPdLogo>, &PdOtherSwitchHandler<5>},
+        {0x0C000000, 0, &PdOtherLabel<kOtherIntroFilm>, &PdOtherSwitchHandler<6>},
+    };
+    other_dialog_ = BuildRowsPage(mem, fd, &PdOtherLabel<kOtherTitle>, rows, uint32_t(std::size(rows)), "Start-Up");
+    // Graphics > Colour & Effects: how the picture looks, after the rows that set its size and
+    // speed. Their labels' strings are written before this (PatchVideoOptionsMenu step 1).
+    const ExpRow colour[] = {
+        {0x0C000000, 0, &PdColorLabel<0>, &PdColorMenuHandler<0>},
+        {0x0C000000, 0, &PdColorLabel<1>, &PdColorMenuHandler<1>},
+        {0x0C000000, 0, &PdGammaLabel, &PdGammaMenuHandler},
+        {0x0C000000, 0, &PdLabelBloom, &PdBloomMenuHandler},
+        {0x0C000000, 0, &PdOtherLabel<kOtherShieldShimmer>, &PdOtherSwitchHandler<7>},
+    };
+    colour_dialog_ =
+        BuildRowsPage(mem, fd, &PdOtherLabel<kOtherColourTitle>, colour, uint32_t(std::size(colour)), "Colour & Effects");
+  }
+
   // Each frame (UI thread): applies finished imports.
   static void TickExperimental() {
     EnsureTextureSlots();
@@ -11131,25 +11495,40 @@ class PerfectDarkApp : public rex::ReXApp {
   }
 
   // Settings > Display Interface (the three Display Options pages, title
-  // 0x56CB): Language and Camera Bob rows after the page's last checkbox, ahead
-  // of the Restore Default Settings row one of them ends with.
+  // 0x56CB; BuildDisplayPages): see there for the rows and their order.
   // The game's split-screen row ("2-Player Screen Split", label function
   // 0x821AE370 = li r3,0x56DA), moved from Video Options to Display Options
   // under the name "Screen Split" (its own handler, flags and values kept).
   static constexpr uint32_t kScreenSplitLabelFn = 0x821AE370;
+  static constexpr uint32_t kScreenSplitHandler = 0x821AACC8;  // the split row's handler, on every page
   static inline uint32_t screen_split_item_[5] = {};
   static inline bool screen_split_found_ = false;
   static inline uint32_t screen_split_label_ = 0;  // guest "Screen Split\n"
   static void PdLabelScreenSplit(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = screen_split_label_; }
 
-  static void AddLanguageRow() {
+  // The game's Display Options rows, by handler (the same on all three pages; their labels
+  // differ: 0x56CD... on two, 0x5492... on the third).
+  static constexpr uint32_t kDispSightOnScreen = 0x821AB298, kDispAlwaysShowTarget = 0x821AB0F8,
+                            kDispShowZoomRange = 0x821AB190, kDispAmmoOnScreen = 0x821AAF80,
+                            kDispShowGunFunction = 0x821AAFF0, kDispShowCrouch = 0x821AA988,
+                            kDispShowMissionTime = 0x821AB088, kDispPaintball = 0x821AB228,
+                            kDispInGameSubtitles = 0x821AAEA0, kDispCutsceneSubtitles = 0x821AAF10;
+
+  // Display Interface, top to bottom (menu clean-up, HANDOVER 4er): what is drawn over the
+  // view (Sight on Screen, Always Show Target, Show Zoom Range, Crosshair, Ammo on Screen, Show
+  // Gun Function, Show Crouch, Show Mission Time), then the world and the view (Paintball,
+  // Camera Bob, Bodies Stay), Screen Split, Language, the Subtitles page (In-Game Subtitles and
+  // Cutscene Subtitles, the game's, then Cutscene Position and Cutscene Colours, ours), and
+  // any other game row in its own order (Restore Default Settings, on one page). Each page
+  // keeps its own rows (its labels); a Subtitles page is made for each. The pages' title
+  // becomes "Display Interface", as the Settings row.
+  static void BuildDisplayPages() {
     PerfectDarkApp* app = current_instance_;
     if (!app || !app->runtime() || !app->runtime()->memory()) return;
     auto* mem = app->runtime()->memory();
     auto* fd = app->runtime()->function_dispatcher();
     if (!fd) return;
     constexpr uint32_t kDisplayOptionsTid = 0x56CB;
-    constexpr uint32_t kTypeCheckbox = 0x09;
     constexpr uint32_t kTypeEnd = 0x1D;
     language_strings_ = mem->SystemHeapAlloc(16 + 16 * kLanguageCount);
     const uint32_t label = fd->AllocateThunk(&PdLabelLanguage, 0);
@@ -11160,14 +11539,26 @@ class PerfectDarkApp : public rex::ReXApp {
     bodies_stay_label_ = mem->SystemHeapAlloc(16);
     const uint32_t bodies_label = fd->AllocateThunk(&PdLabelBodiesStay, 0);
     const uint32_t bodies_handler = fd->AllocateThunk(&PdBodiesStayMenuHandler, 0);
+    // Ours from the Start-Up strings (BuildOtherPage, earlier in PatchVideoOptionsMenu).
+    const bool have_other = other_strings_ != 0;
+    const uint32_t cross_label = have_other ? fd->AllocateThunk(&PdOtherLabel<kOtherCrosshair>, 0) : 0;
+    const uint32_t cross_handler = have_other ? fd->AllocateThunk(&PdCrosshairHandler, 0) : 0;
+    const uint32_t subs_title = have_other ? fd->AllocateThunk(&PdOtherLabel<kOtherSubtitlesTitle>, 0) : 0;
+    const uint32_t pos_label = have_other ? fd->AllocateThunk(&PdOtherLabel<kOtherSubtitles>, 0) : 0;
+    const uint32_t pos_handler = have_other ? fd->AllocateThunk(&PdSubtitlesHandler, 0) : 0;
+    const uint32_t col_label = have_other ? fd->AllocateThunk(&PdOtherLabel<kOtherSubtitleColours>, 0) : 0;
+    const uint32_t col_handler = have_other ? fd->AllocateThunk(&PdSubtitleColoursHandler, 0) : 0;
     if (!language_strings_ || !label || !handler || !camera_bob_label_ || !bob_label || !bob_handler ||
         !bodies_stay_label_ || !bodies_label || !bodies_handler) {
       REXLOG_INFO("[menu_patch] FAILED to set up the Language and Camera Bob rows");
       return;
     }
+    const bool have_cross = cross_label && cross_handler;
+    const bool have_subs = subs_title && pos_label && pos_handler && col_label && col_handler;
+    if (!have_cross || !have_subs) REXLOG_INFO("[menu_patch] Display Interface: no Crosshair / Subtitles rows");
     WriteGuestBytes(mem, camera_bob_label_, "Camera Bob\n", 12);
     WriteGuestBytes(mem, bodies_stay_label_, "Bodies Stay\n", 13);
-    // Screen Split after Camera Bob, when the Video Options patch found it.
+    // Screen Split, when the Video Options patch found it.
     uint32_t split_label = 0;
     if (screen_split_found_) {
       screen_split_label_ = mem->SystemHeapAlloc(16);
@@ -11180,62 +11571,112 @@ class PerfectDarkApp : public rex::ReXApp {
       WriteGuestBytes(mem, language_strings_ + 16 + uint32_t(i) * 16, kLanguages[i].name,
                       std::strlen(kLanguages[i].name) + 1);
     }
+    using Row = std::array<uint32_t, 5>;
+    auto spinner = [](uint32_t row_label, uint32_t row_handler) -> Row {
+      return {0x0C000000, 0, row_label, 0, row_handler};
+    };
+    // A page of rows: the items, the end row, then the dialog {0x01000000, title, items, 0, 0, 0}.
+    auto write_page = [&](const std::vector<Row>& rows, uint32_t title) -> uint32_t {
+      const uint32_t items = mem->SystemHeapAlloc(uint32_t(rows.size() + 1) * 20 + 24);
+      if (!items) return 0;
+      for (size_t i = 0; i < rows.size(); ++i)
+        for (int w = 0; w < 5; ++w) WriteGuestU32(mem, items + uint32_t(i) * 20 + uint32_t(w) * 4, rows[i][w]);
+      WriteMenuEnd(mem, items + uint32_t(rows.size()) * 20);
+      const uint32_t dialog = items + uint32_t(rows.size() + 1) * 20;
+      const uint32_t words[6] = {0x01000000, title, items, 0, 0, 0};
+      for (int w = 0; w < 6; ++w) WriteGuestU32(mem, dialog + uint32_t(w) * 4, words[w]);
+      return dialog;
+    };
     std::map<uint32_t, uint32_t> relocated;  // old items -> new items
-    int pages = 0;
+    std::vector<uint32_t> pages_found;
     ForEachCommittedRegion(mem, [&](uint32_t region_addr, uint32_t region_size) {
       for (uint32_t a = region_addr; a + 24 <= region_addr + region_size; a += 4) {
-        if (ReadGuestU32(mem, a) != 0x01000000 || ReadGuestU32(mem, a + 4) != kDisplayOptionsTid) {
-          continue;
-        }
+        if (ReadGuestU32(mem, a) != 0x01000000 || ReadGuestU32(mem, a + 4) != kDisplayOptionsTid) continue;
         const uint32_t items = ReadGuestU32(mem, a + 8);
         if (items < 0x82000000 || items >= 0x826E0000 - 20) continue;
-        auto it = relocated.find(items);
-        if (it == relocated.end()) {
-          int count = 0;
-          int last_checkbox = -1;
-          while (count < 24) {
-            const uint32_t type = ReadGuestU32(mem, items + uint32_t(count) * 20) >> 24;
-            if (type == kTypeEnd || type == 0) break;
-            if (type == kTypeCheckbox) last_checkbox = count;
-            ++count;
-          }
-          if (count >= 24 || last_checkbox < 0) continue;
-          const uint32_t dest = mem->SystemHeapAlloc(uint32_t(count + 5) * 20);
-          if (!dest) continue;
-          uint32_t out = dest;
-          auto spinner = [&](uint32_t at, uint32_t row_label, uint32_t row_handler) {
-            WriteGuestU32(mem, at + 0, 0x0C000000);
-            WriteGuestU32(mem, at + 4, 0);
-            WriteGuestU32(mem, at + 8, row_label);
-            WriteGuestU32(mem, at + 12, 0);
-            WriteGuestU32(mem, at + 16, row_handler);
-          };
-          for (int i = 0; i < count; ++i, out += 20) {
-            CopyMenuItem(mem, items + uint32_t(i) * 20, out);
-            if (i == last_checkbox) {
-              out += 20;
-              spinner(out, label, handler);
-              out += 20;
-              spinner(out, bob_label, bob_handler);
-              if (split_label) {
-                out += 20;
-                for (int w = 0; w < 5; ++w) WriteGuestU32(mem, out + uint32_t(w) * 4, screen_split_item_[w]);
-                WriteGuestU32(mem, out + 8, split_label);
-              }
-              out += 20;
-              spinner(out, bodies_label, bodies_handler);
+        pages_found.push_back(a);
+        if (relocated.count(items)) continue;
+        std::vector<Row> rows;
+        while (rows.size() < 24) {
+          Row r;
+          for (int w = 0; w < 5; ++w) r[w] = ReadGuestU32(mem, items + uint32_t(rows.size()) * 20 + uint32_t(w) * 4);
+          const uint32_t type = r[0] >> 24;
+          if (type == kTypeEnd || type == 0) break;
+          rows.push_back(r);
+        }
+        if (rows.empty() || rows.size() >= 24) continue;
+        std::vector<bool> used(rows.size(), false);
+        std::vector<Row> out;
+        auto take = [&](uint32_t row_handler) -> int {
+          for (size_t i = 0; i < rows.size(); ++i) {
+            if (!used[i] && rows[i][4] == row_handler) {
+              used[i] = true;
+              return int(i);
             }
           }
-          WriteMenuEnd(mem, out);
-          it = relocated.emplace(items, dest).first;
+          return -1;
+        };
+        auto place = [&](uint32_t row_handler) {
+          const int i = take(row_handler);
+          if (i >= 0) out.push_back(rows[size_t(i)]);
+        };
+        place(kDispSightOnScreen);
+        place(kDispAlwaysShowTarget);
+        place(kDispShowZoomRange);
+        if (have_cross) out.push_back(spinner(cross_label, cross_handler));
+        place(kDispAmmoOnScreen);
+        place(kDispShowGunFunction);
+        place(kDispShowCrouch);
+        place(kDispShowMissionTime);
+        place(kDispPaintball);
+        out.push_back(spinner(bob_label, bob_handler));
+        out.push_back(spinner(bodies_label, bodies_handler));
+        if (split_label) {
+          Row split;
+          for (int w = 0; w < 5; ++w) split[w] = screen_split_item_[w];
+          split[2] = split_label;
+          out.push_back(split);
         }
-        WriteGuestU32(mem, a + 8, it->second);
-        ++pages;
+        out.push_back(spinner(label, handler));
+        // Subtitles: the game's two rows (this page's own), then ours. Without our strings the
+        // game's rows stay here.
+        const int in_game = have_subs ? take(kDispInGameSubtitles) : -1;
+        const int cutscene = have_subs ? take(kDispCutsceneSubtitles) : -1;
+        if (have_subs) {
+          std::vector<Row> subs;
+          if (in_game >= 0) subs.push_back(rows[size_t(in_game)]);
+          if (cutscene >= 0) subs.push_back(rows[size_t(cutscene)]);
+          subs.push_back(spinner(pos_label, pos_handler));
+          subs.push_back(spinner(col_label, col_handler));
+          const uint32_t subs_dialog = write_page(subs, subs_title);
+          if (subs_dialog) {
+            out.push_back({0x04000000, 0x00000004, subs_title, 0, subs_dialog});
+          } else {  // no room: the game's rows stay on the page
+            if (in_game >= 0) used[size_t(in_game)] = false;
+            if (cutscene >= 0) used[size_t(cutscene)] = false;
+          }
+        }
+        for (size_t i = 0; i < rows.size(); ++i)
+          if (!used[i]) out.push_back(rows[i]);
+        const uint32_t dest = mem->SystemHeapAlloc(uint32_t(out.size() + 1) * 20);
+        if (!dest) continue;
+        for (size_t i = 0; i < out.size(); ++i)
+          for (int w = 0; w < 5; ++w) WriteGuestU32(mem, dest + uint32_t(i) * 20 + uint32_t(w) * 4, out[i][w]);
+        WriteMenuEnd(mem, dest + uint32_t(out.size()) * 20);
+        relocated.emplace(items, dest);
+        REXLOG_INFO("[menu_patch] Display Interface array 0x{:08X} -> 0x{:08X}: {} -> {} rows", items, dest,
+                    rows.size(), out.size());
       }
     });
-    REXLOG_INFO("[menu_patch] Language and Camera Bob rows: {} Display Options page(s), {} item array(s); "
-                "text is {}",
-                pages, relocated.size(), kLanguages[LanguageIndex(running_language_)].name);
+    // Repointed after the scan (it matches the old title).
+    for (const uint32_t a : pages_found) {
+      const auto it = relocated.find(ReadGuestU32(mem, a + 8));
+      if (it == relocated.end()) continue;
+      WriteGuestU32(mem, a + 8, it->second);
+      WriteGuestU32(mem, a + 4, kInterfaceTitleTid);
+    }
+    REXLOG_INFO("[menu_patch] Display Interface: {} page(s), {} item array(s); text is {}", pages_found.size(),
+                relocated.size(), kLanguages[LanguageIndex(running_language_)].name);
   }
 
   // ---- Upscaling and Sharpness (Settings > Video; HANDOVER 4an, 4bi) --------
@@ -11512,7 +11953,7 @@ class PerfectDarkApp : public rex::ReXApp {
     ctx.r3.u64 = ret;
   }
 
-  // ---- Frame Rate (Experimental) (Settings > Graphics, under Show FPS; FPS-NOTES.md 15) ----------
+  // ---- Frame Rate (Experimental) (Settings > Graphics, under Vsync; FPS-NOTES.md 15) ----------
   // Pictures a second Plume shows (pd_frame_rate in pd_native_gpu.cpp): 60 = the game's own frames
   // (the path from before it); above, blended pictures in between - the game itself always runs at 60.
   // Unlimited = as many as the PC draws; Display = the screen's refresh rate. A rate the screen can't
