@@ -4052,9 +4052,11 @@ class PerfectDarkApp : public rex::ReXApp {
     if (dynamic_cast<const rex::input::mnk::MnkInputDriver*>(&driver)) {
       // The mouse on the CamSpy (StickLookActive): its height in kicks.
       if (camspy_mouse_height_) pad.thumb_ry = CamSpyHeight(pad.thumb_ry);
-      // Crouch Keys Toggle / Hold: the Crouch key is not the left stick's click (CrouchKeysTick).
+      // Crouch Keys Toggle / Hold: the Crouch key is not the left stick's click (CrouchKeysTick),
+      // except where the keys work as One Key (network matches, a wheel binding).
       constexpr uint16_t kLeftThumb = 0x0040;  // XINPUT_GAMEPAD_LEFT_THUMB
-      if (CrouchKeysMode() != kCrouchOneKey) pad.buttons = uint16_t(uint16_t(pad.buttons) & ~kLeftThumb);
+      if (CrouchKeysMode() != kCrouchOneKey && !crouch_keys_off_.load())
+        pad.buttons = uint16_t(uint16_t(pad.buttons) & ~kLeftThumb);
       return;
     }
     // D-pad Down in play: the graphics switch (pd_n64_textures_pad). The press
@@ -4553,8 +4555,11 @@ class PerfectDarkApp : public rex::ReXApp {
       }
       std::string key;
       const int wheel = capture_wheel_.exchange(0);
-      if (wheel > 0) key = "WheelUp";
-      if (wheel < 0) key = "WheelDown";
+      // The crouch keys are read as keys (CrouchKeysTick), which a wheel notch is not.
+      const std::string row_cvar = (row >= 0 && row < kBindRowCount) ? BindRows()[row].cvar : "";
+      const bool crouch_row = row_cvar == "keybind_lstick_press" || row_cvar == "pd_key_full_crouch";
+      if (!crouch_row && wheel > 0) key = "WheelUp";
+      if (!crouch_row && wheel < 0) key = "WheelDown";
       for (int vk = 1; key.empty() && vk < 255; ++vk) {
         if (IsCaptureExcluded(vk) || !(GetAsyncKeyState(vk) & 0x8000)) continue;
         key = CaptureName(vk);
@@ -11017,10 +11022,34 @@ class PerfectDarkApp : public rex::ReXApp {
   }
   // Test pipe (`ckeys <mask>`): bit 0 Crouch held, bit 1 Full Crouch held; -1 = the keyboard.
   static inline std::atomic<int> test_crouch_keys_{-1};
+  // True while the keys work as One Key whatever the setting (CrouchKeysTick): FilterGamepad
+  // then leaves the keyboard's stick click to the game.
+  static inline std::atomic<bool> crouch_keys_off_{false};
+  // TypingText() for the game thread: ImGui's state may only be read on the UI thread, which
+  // copies it here every frame (PerfectDarkInputTracker::OnDraw).
+  static inline std::atomic<bool> typing_text_{false};
+  static void NoteTypingText() { typing_text_ = TypingText(); }
   static void CrouchKeysTick(uint8_t* base) {
     PerfectDarkApp* app = current_instance_;
     auto* mem = (app && app->runtime()) ? app->runtime()->memory() : nullptr;
     if (!mem || !base) return;
+    static bool crouch_was = false, full_was = false;
+    // Ctrl stays the game's own crouch click (One Key, as in 0.9.3):
+    // - in a network match. Every PC runs each player from the exchanged input (lockstep
+    //   Co-op / Counter-Op) or the host's state, so a direct write here would change only this
+    //   PC's game (as mouse look: NetLookSend). Crouch Keys is for solo and split-screen play;
+    // - when Crouch is bound to a wheel notch, which is not a key GetAsyncKeyState can read.
+    namespace netplay = rex::kernel::xam::netplay;
+    const bool net = NetInputActive(mem) || netplay::IsHostingSession() || netplay::IsJoinedSession();
+    const bool wheel = rex::cvar::GetFlagByName("keybind_lstick_press").find("Wheel") != std::string::npos;
+    const bool off = net || wheel;
+    if (crouch_keys_off_.exchange(off) != off)
+      REXLOG_INFO("[crouch] Crouch Keys {}", !off ? "as set" : net ? "as One Key: network match"
+                                                                    : "as One Key: Crouch is on the mouse wheel");
+    if (off) {
+      crouch_was = full_was = false;
+      return;
+    }
     constexpr uint32_t kGVars = 0x82648BF8, kCurrentPlayer = 1188, kPlayers = 100;
     constexpr uint32_t kCrouchPos = 172, kCrouchUp = 7312, kStoodTimer = 7320;
     const uint32_t player = ReadGuestU32(mem, kGVars + kCurrentPlayer);
@@ -11028,16 +11057,23 @@ class PerfectDarkApp : public rex::ReXApp {
     for (int p = 0; p < 4 && slot < 0; ++p)
       if (ReadGuestU32(mem, kGVars + kPlayers + uint32_t(p) * 4) == player) slot = p;
     if (slot < 0 || player < 0x40000000 || player >= 0xA0000000) return;
-    if (int8_t(ReadGuestU8(mem, kPlayerConfigs + uint32_t(slot) * kPlayerConfigSize + 109)) != 0) return;
+    // The keyboard's player: the one on the keyboard's controller number (mnk_user_index, 0).
+    const int mnk_user = std::clamp(atoi(rex::cvar::GetFlagByName("mnk_user_index").c_str()), 0, 3);
+    if (int8_t(ReadGuestU8(mem, kPlayerConfigs + uint32_t(slot) * kPlayerConfigSize + 109)) != mnk_user) return;
     const int mode = ReadCrouchKeysMode();
     crouch_keys_mode_ = mode;
+    // A menu or the Quick Menu has the keys. Presses and let-gos wait until it closes, so a key
+    // let go of meanwhile (Hold) still stands the player up.
+    if (MenuOpenForController(uint32_t(mnk_user))) return;
 
     bool crouch = false, full = false;
     const int test = test_crouch_keys_.load();
     if (test >= 0) {
       crouch = (test & 1) != 0;
       full = (test & 2) != 0;
-    } else if (app->HasWindowFocus() && !TypingText() && capture_row_.load() < 0) {
+    } else if (app->HasWindowFocus() && !typing_text_.load() && capture_row_.load() < 0 &&
+               !(app->imgui_drawer_ && app->imgui_drawer_->HasOpenModalPopup())) {
+      // (A modal popup holds the game's input too: the SDK's input-active callback.)
       static std::string crouch_name, full_name;
       static std::vector<int> crouch_vks, full_vks;
       for (const int vk : BoundKeys("keybind_lstick_press", &crouch_name, &crouch_vks))
@@ -11045,12 +11081,10 @@ class PerfectDarkApp : public rex::ReXApp {
       for (const int vk : BoundKeys("pd_key_full_crouch", &full_name, &full_vks))
         if (GetAsyncKeyState(vk) & 0x8000) full = true;
     }
-    static bool crouch_was = false, full_was = false;
     const bool crouch_pressed = crouch && !crouch_was, full_pressed = full && !full_was;
     const bool crouch_let_go = !crouch && crouch_was, full_let_go = !full && full_was;
     crouch_was = crouch;
     full_was = full;
-    if (MenuOpenForController(0)) return;  // a menu or the Quick Menu: keys go there
 
     const int32_t pos = int32_t(ReadGuestU32(mem, player + kCrouchPos));
     int32_t target = pos;
@@ -12415,6 +12449,7 @@ inline void PerfectDarkInputTracker::OnDraw(ImGuiIO& /*io*/) {
   PerfectDarkApp::TickStarterName();
   PerfectDarkApp::TickLobbyLabels();
   PerfectDarkApp::TickNameEntry();
+  PerfectDarkApp::NoteTypingText();
   PerfectDarkApp::TickStoryComplete();
   PerfectDarkApp::TickFrameStats();
   PerfectDarkApp::TickDisplayInfo();

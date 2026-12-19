@@ -148,7 +148,9 @@ KEYBOARD AND MOUSE
                         above), Hold (crouched while the key is held) or One
                         Key (Ctrl steps through standing, half crouch and full
                         crouch, as on the Xbox 360). A controller's crouch is the
-                        same in every case: the left stick's click steps.
+                        same in every case: the left stick's click steps. In
+                        network matches Ctrl always works as One Key, so
+                        keyboard and controller players crouch the same way.
   In menus              Point with the mouse to highlight, left button selects,
                         right button goes back, wheel moves a row at a time.
                         W / S and E still work.
