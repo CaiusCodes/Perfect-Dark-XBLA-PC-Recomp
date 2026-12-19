@@ -490,6 +490,81 @@ void PdDabsLookAt(const std::string& which, float extra_deg, bool mirror) {
   const uint32_t pprop = Plausible(player) ? Rd32(base, player + kPlayerProp) : 0;
   if (!Plausible(pprop)) return;
   const float px = RdF(base, pprop + 8), py = RdF(base, pprop + 12), pz = RdF(base, pprop + 16);
+  if (which.rfind("pt:", 0) == 0) {  // "pt:x,z": face that place (a test walks there in short steps)
+    float tx = 0.0f, tz = 0.0f;
+    std::sscanf(which.c_str() + 3, "%f,%f", &tx, &tz);
+    const float dx = tx - px, dz = tz - pz;
+    float theta = std::atan2(-dx, dz) * 57.29578f;
+    if (theta < 0.0f) theta += 360.0f;
+    WrF(base, player + 0x14C, theta);
+    WrF(base, player + 0x15C, 0.0f);
+    REXLOG_INFO("[dabs] test: pt {:.0f} {:.0f}: player at {:.0f} {:.0f} {:.0f}, {:.0f} units away, theta {:.1f}", tx, tz, px, py,
+                pz, std::sqrt(dx * dx + dz * dz), theta);
+    return;
+  }
+  if (which == "theta" || which == "where") {  // "theta <deg>": face that heading; "where": log the place only
+    if (which == "theta") {
+      WrF(base, player + 0x14C, std::fmod(std::fmod(extra_deg, 360.0f) + 360.0f, 360.0f));
+      WrF(base, player + 0x15C, 0.0f);
+    }
+    REXLOG_INFO("[dabs] test: {} {:.1f}: player at {:.0f} {:.0f} {:.0f}, theta {:.1f}", which, extra_deg, px, py, pz,
+                RdF(base, player + 0x14C));
+    return;
+  }
+  if (which.rfind("door", 0) == 0) {
+    // "door[n]": the n-th nearest door prop (PROPTYPE_DOOR 2) on g_Vars' active prop list (found as
+    // FrameScriptSnapshot finds it: the first word from g_Vars+0x300 whose list, next at +0x20,
+    // reaches the player's prop). Issue #36 tests: the doors' edges in the in-between pictures.
+    static int list_off = -1;
+    auto reaches = [&](uint32_t head) {
+      int k = 0;
+      for (uint32_t q = head; Plausible(q) && k < 4000; q = Rd32(base, q + 0x20), ++k)
+        if (q == pprop) return true;
+      return false;
+    };
+    for (int off = 0x300; off < 0x1000 && list_off < 0; off += 4)
+      if (Plausible(Rd32(base, kGVars + off)) && reaches(Rd32(base, kGVars + off))) list_off = off;
+    std::vector<std::pair<float, uint32_t>> doors;
+    uint32_t types[16] = {};
+    const bool objs = which.rfind("doorobj", 0) == 0;  // "doorobj": the nearest objects instead (type 1, obj type logged)
+    uint32_t p = list_off >= 0 ? Rd32(base, kGVars + list_off) : 0;
+    for (int k = 0; Plausible(p) && k < 4000; ++k, p = Rd32(base, p + 0x20)) {
+      ++types[base[p] & 15];
+      if (base[p] != (objs ? 1 : 2)) continue;
+      const float dx = RdF(base, p + 8) - px, dy = RdF(base, p + 12) - py, dz = RdF(base, p + 16) - pz;
+      doors.emplace_back(std::sqrt(dx * dx + dy * dy + dz * dz), p);
+    }
+    std::sort(doors.begin(), doors.end());
+    REXLOG_INFO("[dabs] test: lookat door: list at g_Vars+0x{:X}, prop types 1-8: {} {} {} {} {} {} {} {}, {} doors; "
+                "player at {:.0f} {:.0f} {:.0f}",
+                list_off, types[1], types[2], types[3], types[4], types[5], types[6], types[7], types[8], doors.size(), px,
+                py, pz);
+    for (size_t i = 0; i < doors.size() && i < (objs ? 40u : which == "doorall" ? 64u : 8u); ++i) {
+      const uint32_t obj = Rd32(base, doors[i].second + 4);
+      // (a door: the N64's struct doorobj - maxfrac +0x5C, doortype +0x72, keyflags +0x74, frac +0x7C, mode +0x84)
+      const bool door = !objs && Plausible(obj) && base[obj + 3] == 1;
+      REXLOG_INFO("[dabs] test:   {} {} at {:.0f} units: {:.0f} {:.0f} {:.0f}, obj type {:02X} at {:08X}{}", objs ? "obj" : "door",
+                  i, doors[i].first, RdF(base, doors[i].second + 8), RdF(base, doors[i].second + 12),
+                  RdF(base, doors[i].second + 16), Plausible(obj) ? base[obj + 3] : 0xFFu, obj,
+                  door ? fmt::format(": doortype {} maxfrac {:.1f} keyflags {:X} frac {:.2f} mode {}",
+                                     (base[obj + 0x72] << 8) | base[obj + 0x73], RdF(base, obj + 0x5C), Rd32(base, obj + 0x74),
+                                     RdF(base, obj + 0x7C), int(int8_t(base[obj + 0x84])))
+                       : std::string());
+    }
+    const size_t nth = size_t(std::max(0, std::atoi(which.c_str() + (objs ? 7 : 4))));
+    if (nth >= doors.size()) return;
+    last_x = RdF(base, doors[nth].second + 8);
+    last_y = RdF(base, doors[nth].second + 12);
+    last_z = RdF(base, doors[nth].second + 16);
+    const float dx = last_x - px, dz = last_z - pz;
+    float theta = std::atan2(-dx, dz) * 57.29578f + extra_deg;
+    while (theta < 0.0f) theta += 360.0f;
+    while (theta >= 360.0f) theta -= 360.0f;
+    WrF(base, player + 0x14C, theta);
+    WrF(base, player + 0x15C, 0.0f);
+    REXLOG_INFO("[dabs] test: lookat door {} at {:.0f} units: theta {:.1f}", nth, doors[nth].first, theta);
+    return;
+  }
   const uint32_t slots = Rd32(base, kChrSlots);
   const uint32_t n = Rd32(base, kNumChrSlots);
   int32_t want = which == "last" || which == "lastpos" ? last_lookat : which == "near" ? -1 : std::atoi(which.c_str());

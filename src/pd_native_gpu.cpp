@@ -295,6 +295,10 @@ REXCVAR_DEFINE_INT32(gpu_native_interp_debug, 0, "GPU",
                      "2 = log every pairing decision of the next frame, 3 = a line per frame (pairs, cuts), "
                      "4 = 3 and a line per draw that jumped (not blended), every frame, 5 = 3 and a line per draw "
                      "(with its first vertex), every frame");
+REXCVAR_DEFINE_BOOL(gpu_native_interp_clip_planes, true, "GPU",
+                    "Frame interpolation: blend the game's user clip planes (a door cut at its wall) in the in-between "
+                    "pictures with the draw; off = the newer frame's planes, a frame's motion off the blended door in "
+                    "theory (issue #36 tests saw no difference on screen either way)");
 REXCVAR_DEFINE_BOOL(gpu_native_interp_vertices, true, "GPU",
                     "Frame interpolation test: blend the positions of draws whose vertices the CPU transformed "
                     "(PD's rooms, sky and most props); off = they stay where the newer frame has them");
@@ -1000,6 +1004,11 @@ struct InterpDraw {
   uint32_t bytes = 0;         // the constant block's size (what the shader reads)
   std::vector<float> c;       // the block, little-endian floats as uploaded
   uint64_t push[3] = {};      // Vulkan: the draw's push constants (vertex, pixel, shared constant addresses)
+  // Its shared constants (set_common_state's 128 words) when it has user clip planes (c19.z set: a
+  // door cut at its wall, issue #25), else empty; sh_op: its shared root descriptor in g_rec.ops (D3D12).
+  // The in-between pictures blend the planes with the draw (issue #36, gpu_native_interp_clip_planes).
+  std::vector<uint32_t> shc;
+  uint32_t sh_op = UINT32_MAX;
   uint64_t vdata = 0;         // its vertices' content hash (0: UP or rectangles)
   uint64_t regs[4] = {~0ull, ~0ull, ~0ull, ~0ull};  // the float registers its vertex shader declares (HostShader::regs)
   // Its vertices as decoded, when they were decoded this frame: data that keeps changing. PD draws
@@ -1117,6 +1126,7 @@ struct Interp {
   uint64_t sc_widened = 0;             // draws whose room box the in-between pictures widen to both frames' (room_boxes)
   uint32_t sc_widened_frame = 0;       // (this frame's paired ones)
   uint64_t in_place = 0;               // pairs drawn as the newer frame has them: another's texture taken in place
+  uint64_t clip_blended = 0;           // draws replayed with blended user clip planes (doors)
   // The camera's turn this frame (interp_fit_view): a position's x y w now ~ view_h x the last frame's;
   // view_inv its inverse; depth follows w by view_dz (z ~ view_dz w + c). view_ok: fitted well enough to
   // place the draws without a partner (vest).
@@ -1333,6 +1343,8 @@ void RecList::setGraphicsRootDescriptor(RenderBufferReference ref, uint32_t i) {
     g_interp.next = {};
     g_interp.next_pending = false;
   }
+  if (i == 2 && !g_interp.cur.empty() && g_interp.cur.back().op + 2 == ops.size())  // (its shared constants)
+    g_interp.cur.back().sh_op = uint32_t(ops.size());
   ops.emplace_back([=](RenderCommandList* l) { l->setGraphicsRootDescriptor(ref, i); });
 }
 
@@ -5309,8 +5321,9 @@ void set_common_state(uint32_t dev) {
   // g_NativeClipMask (c19.z), planes c20-c25 (pd_native_shaders.cpp).
   const uint32_t clip_cntl = g32(dev + kDevClipCntl);
   sh[78] = (clip_cntl & 0x10000) || !REXCVAR_GET(gpu_native_clip_planes) ? 0 : clip_cntl & 0x3F;
-  for (uint32_t i = 0; i < 24; ++i) sh[80 + i] = g32(dev + kDevUserClipPlanes + i * 4);  // big-endian floats
+  for (uint32_t i = 0; i < 24; ++i) sh[80 + i] = g32(dev + kDevUserClipPlanes + i * 4);  // (read as host floats)
   std::memcpy(cbase + shared, sh, sizeof(sh));
+  if (g_interp.next_pending && sh[78]) g_interp.next.shc.assign(sh, sh + 128);  // (its planes blend: InterpDraw::shc)
   if (g_vulkan) {
     const uint64_t at = g.const_gpu[g.slot]->getDeviceAddress();
     const uint64_t addrs[3] = {at + vs, at + ps, at + shared};
@@ -7035,6 +7048,9 @@ bool interp_replay(uint32_t sub, float alpha, uint32_t k, uint32_t* k_out = null
   // for blended vertices (a setVertexBuffers op -> its draw's blended copy). Reused.
   static std::vector<uint64_t> at_op, vat_op;
   static std::vector<uint32_t> op_draw, vop_draw;
+  static std::vector<uint64_t> sat_op;  // an op -> its draw's blended shared block (clip planes; D3D12: the shared
+                                        // root descriptor op, Vulkan: the push-constant op), UINT64_MAX: as recorded
+  sat_op.assign(g_rec.ops.size(), UINT64_MAX);
   at_op.assign(g_rec.ops.size(), UINT64_MAX);
   op_draw.resize(g_rec.ops.size());
   vat_op.assign(g_rec.ops.size(), UINT64_MAX);
@@ -7120,6 +7136,30 @@ bool interp_replay(uint32_t sub, float alpha, uint32_t k, uint32_t* k_out = null
       op_draw[b.op] = bi;
     }
     at += b.bytes;
+    // Its user clip planes blended too (a door cut at its wall, issue #25), in a copy of the newer
+    // shared block: in theory the newer frame's planes on the blended door cut it where the newer frame
+    // has the wall, a frame's motion off (issue #36; the tests saw no difference on screen: the cut
+    // rarely shows while the view moves). The planes are in clip coordinates, like the positions:
+    // blended the same way, what is left is second order in a frame's change.
+    const uint32_t sop = g_vulkan ? b.op : b.sh_op;
+    if (!b.shc.empty() && a.shc.size() == b.shc.size() && a.shc[78] == b.shc[78] && sop < sat_op.size() &&
+        REXCVAR_GET(gpu_native_interp_clip_planes)) {
+      at = (at + 255) & ~255ull;
+      if (at + 512 <= kInterpConsts) {
+        uint32_t* so = reinterpret_cast<uint32_t*>(base + at);
+        std::memcpy(so, b.shc.data(), 512);
+        for (uint32_t pl = 0; pl < 6; ++pl) {
+          if (!((b.shc[78] >> pl) & 1)) continue;
+          for (uint32_t j = 80 + pl * 4; j < 84 + pl * 4; ++j) {
+            const float x = std::bit_cast<float>(a.shc[j]), y = std::bit_cast<float>(b.shc[j]);
+            if (std::isfinite(x) && std::isfinite(y)) so[j] = std::bit_cast<uint32_t>(x + (y - x) * alpha);
+          }
+        }
+        sat_op[sop] = part + at;
+        at += 512;
+        ++I.clip_blended;
+      }
+    }
     g_interp_consts_most = std::max(g_interp_consts_most, at);
   }
   // The draws that came into view this frame: their last-frame places from the camera's turn
@@ -7180,10 +7220,15 @@ bool interp_replay(uint32_t sub, float alpha, uint32_t k, uint32_t* k_out = null
       continue;
     }
     const uint64_t off = at_op[i];
+    if (!g_vulkan && sat_op[i] != UINT64_MAX) {  // the blended clip planes' shared block (D3D12)
+      l->setGraphicsRootDescriptor(RenderBufferReference(I.consts.get(), sat_op[i]), 2);
+      continue;
+    }
     if (off == UINT64_MAX) {
       g_rec.ops[i](l);
     } else if (g_vulkan) {  // the blended block's address in place of the vertex constants'
-      const uint64_t push[3] = {I.consts->getDeviceAddress() + off, I.cur[op_draw[i]].push[1], I.cur[op_draw[i]].push[2]};
+      const uint64_t push[3] = {I.consts->getDeviceAddress() + off, I.cur[op_draw[i]].push[1],
+                                sat_op[i] != UINT64_MAX ? I.consts->getDeviceAddress() + sat_op[i] : I.cur[op_draw[i]].push[2]};
       l->setGraphicsPushConstants(0, push, 0, sizeof(push));
     } else {
       l->setGraphicsRootDescriptor(RenderBufferReference(I.consts.get(), off), 0);
@@ -7763,8 +7808,9 @@ void interp_frame_done() {
                                  I.shown ? double(I.vswapped) / I.shown : 0.0,
                                  I.vno_op ? fmt::format(" ({} without their vertex op)", I.vno_op) : std::string()) +
                      fmt::format(", {:.1f} draws a frame in both frames' room boxes, the turn fitted in {} frames ({:.1f} new "
-                                 "draws placed a frame), {} drawn in place (another's texture taken)", I.sc_widened / 600.0,
-                                 I.view_fits, I.view_fits ? double(I.view_placed) / I.view_fits : 0.0, I.in_place) +
+                                 "draws placed a frame), {} drawn in place (another's texture taken), {:.1f} a picture with blended clip planes",
+                                 I.sc_widened / 600.0, I.view_fits, I.view_fits ? double(I.view_placed) / I.view_fits : 0.0,
+                                 I.in_place, I.shown ? double(I.clip_blended) / I.shown : 0.0) +
                      (I.feedback ? fmt::format(", {} frames read the last frame's picture (kept real)", I.feedback)
                                  : std::string()));
     {  // pictures made and shown, and their timing
@@ -7792,7 +7838,7 @@ void interp_frame_done() {
     }
     I.shown = I.cuts = I.bad = I.held = I.paused = I.busy = I.split = I.trimmed = I.draws = I.paired = I.blended =
         I.jumped = 0;
-    I.overflow = I.feedback = I.vblended = I.vstuck = I.voverflow = I.vswapped = I.vno_op = I.sc_widened = I.view_fits = I.view_placed = I.in_place = 0;
+    I.overflow = I.feedback = I.vblended = I.vstuck = I.voverflow = I.vswapped = I.vno_op = I.sc_widened = I.view_fits = I.view_placed = I.in_place = I.clip_blended = 0;
     I.match_order = I.match_nearest = 0;
     I.replay_ms = I.pair_sum = 0;
   }
