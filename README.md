@@ -36,7 +36,7 @@ Free and open-source.
 ### Controls & Quality of Life
 
 - **Keyboard and mouse:** raw mouse input, adjustable sensitivity and fully rebindable keys, including Mouse 4 and Mouse 5
-- **Crouch keys:** Ctrl for the half crouch and Z for the full crouch, toggled or held, or the original single key
+- **Crouch keys:** hold Ctrl for the half crouch and Z for the full crouch (or toggle them), or use the original single key
 - **Mouse menu navigation:** point, click and scroll through the menus
 - **Mouse-steered gadgets:** the CamSpy, the hoverbike and the Slayer's guided rocket
 - **Dynamic input prompts:** on-screen tips show your keyboard keys when no controller is connected
@@ -46,7 +46,7 @@ Free and open-source.
 - **N64 explosions:** explosions last as long as on the N64, as in Rare's 2010 update
 - **Native PC settings menus:** graphics, keyboard, mouse and controller settings inside the game's own menus
 - **Skippable cutscenes:** with the mouse or a controller
-- **Start-up options:** leave out any of the logos and the intro film, and a quieter "Press START" prompt
+- **Start-up options:** leave out any of the logos and the intro film, and a quieter "Press START" prompt, or none
 - **Subtitle options:** cut-scene subtitles in the black bar below the picture, with matched speaker colours
 - **Five languages:** English, French, German, Italian and Spanish
 - **Local achievements and leaderboards:** all 20 achievements, and your own times and scores, kept on your PC
@@ -147,8 +147,8 @@ Open the PC settings from the main menu under **Help & Options → Settings**. K
 | F | Secondary fire |
 | Q (hold) | Weapon menu |
 | Mouse Wheel | Next / previous weapon |
-| Ctrl | Crouch (half; press again to stand) |
-| Z | Full crouch |
+| Ctrl | Crouch (half, while held) |
+| Z | Full crouch (while held) |
 | Tab | Objectives |
 | G | Switch graphics (Texture Pack 1 / Texture Pack 2) |
 | Esc | Pause / back |
