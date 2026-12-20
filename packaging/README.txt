@@ -284,11 +284,12 @@ DISPLAY
   and Cutscene Subtitles boxes, and two choices for cut-scene subtitles, both
   starting Original: Cutscene Position (Bottom Bar puts them in the black bar
   under the picture, where they cover nothing) and Cutscene Colours (Matched
-  shows the blue and yellow speakers as bright as the grey ones).
+  shows the blue, yellow, red and green speakers as bright as the grey ones).
 
   Settings > Start-Up changes the title screen and the screens before it.
-  Title Prompt (Original or Bottom Bar) shows "Press START To Play" in grey in
-  the black bar under the film instead of over it; Show Version (On or Off)
+  Title Prompt: Bottom Bar shows "Press START To Play" in grey in the black bar
+  under the film instead of over it, and Off leaves it out (any button still
+  starts the game); Show Version (On or Off)
   is the version number in the film's corner. Game Info Screen, Rare Logo,
   Microsoft Logo, 4J Studios Logo, Perfect Dark Logo and Intro Film (each On
   or Off) leave out that screen when the game starts. Every row starts as the

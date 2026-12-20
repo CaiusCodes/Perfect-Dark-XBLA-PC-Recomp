@@ -35,6 +35,7 @@ int PdHighFpsRate();
 uint32_t PdAudioUpdatePool(uint32_t count);
 void PdMusicQueueTickWait();
 bool PdMusicSkipRestop(uint8_t* base, uint32_t seqp);
+bool PdTitlePromptHidden(uint32_t text_id);
 uint32_t PdTitlePromptY(uint32_t text_id, uint32_t y);
 uint32_t PdTitlePromptColour(uint32_t colour);
 void PdSubtitleDraw(uint8_t* base, uint32_t sp, uint32_t msg, uint32_t& y, uint32_t& colour);
@@ -184,11 +185,13 @@ bool PdHookOverexposure(PPCRegister& r11) {
   return PdSkipOverexposure(HookBase(), r11.u32);
 }
 
-// Title Prompt (Settings > Start-Up, pd_title_prompt_bar, main.cpp; issue #40): before the footer
-// drawer's `bl sub_822C0520` (r5 = the entry's text id, r7 = its y), and before sub_822C0240's
-// `bl` to the text renderer (r9 = the colour).
-void PdHookTitlePromptPlace(PPCRegister& r5, PPCRegister& r7) {
+// Title Prompt (Settings > Start-Up, pd_title_prompt, main.cpp; issue #40): before the footer
+// drawer's `bl sub_822C0520` (r5 = the entry's text id, r7 = its y; true skips the call: Off),
+// and before sub_822C0240's `bl` to the text renderer (r9 = the colour).
+bool PdHookTitlePromptPlace(PPCRegister& r5, PPCRegister& r7) {
+  if (PdTitlePromptHidden(r5.u32)) return true;
   r7.u64 = PdTitlePromptY(r5.u32, r7.u32);
+  return false;
 }
 void PdHookTitlePromptColour(PPCRegister& r9) {
   r9.u64 = PdTitlePromptColour(r9.u32);

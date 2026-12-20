@@ -884,7 +884,9 @@ bool PdSkipOverexposure(uint8_t* base, uint32_t player) {
 // 13 of the game's footer-prompt table (0x82603AE8, 20-byte entries; text id 0x8C48, no button
 // icon), drawn by the footer drawer sub_822BC248 through sub_822C0520 -> sub_822C0240, which
 // passes the text renderer (sub_82236F38) a fixed white. Bottom Bar draws it in grey and moves it
-// down into the middle of the film's lower black bar; Original leaves it over the picture.
+// down into the middle of the film's lower black bar; Original leaves it over the picture; Off
+// leaves it out (the footer drawer's call skipped; the user asked, 2026-12-20). A button still
+// starts the game.
 // The prompt slides up from y 242 to 178 over its first eight frames (the footer's 640x220
 // space, 3.27 pixels a unit at 720p). Moved, it rests at 213: the lowest the text renderer
 // allows (from 214 it draws the line 8 higher), where the whole line, the "y" of "Play"
@@ -894,8 +896,9 @@ bool PdSkipOverexposure(uint8_t* base, uint32_t player) {
 // The grey: #737373 on screen, as asked. The game's text path darkens mid greys (0x73 itself
 // showed as 101; white stays 255), so the colour given is 0x81, measured as 116 at the
 // default colour settings.
-REXCVAR_DEFINE_BOOL(pd_title_prompt_bar, false, "PerfectDark",
-                    "Title film: 'Press START To Play' in grey, centred in the bottom black bar (issue #40)");
+REXCVAR_DEFINE_STRING(pd_title_prompt, "original", "PerfectDark",
+                      "Title film's 'Press START To Play': original, bottom_bar (grey, centred in the bottom "
+                      "black bar) or off (issue #40)");
 // The version number in the corner of the title film (DrawTitleVersion).
 REXCVAR_DEFINE_BOOL(pd_show_version, true, "PerfectDark",
                     "The version number in the bottom-left corner of the title film");
@@ -910,12 +913,17 @@ constexpr int32_t kTitlePromptBarY = 213;          // the middle of the lower ba
 constexpr uint32_t kTitlePromptGrey = 0x818181FFu;  // shows as #737373
 static bool g_title_prompt_draw = false;            // set for the one sub_822C0240 call that follows
 
+constexpr uint32_t kTitlePromptTid = 0x8C48;
+// Before the footer drawer's `bl sub_822C0520` (r5 = the entry's text id): true skips the call.
+bool PdTitlePromptHidden(uint32_t text_id) {
+  return text_id == kTitlePromptTid && REXCVAR_GET(pd_title_prompt) == "off";
+}
+
 // Before the footer drawer's `bl sub_822C0520` (r5 = the entry's text id, r7 = its y).
 uint32_t PdTitlePromptY(uint32_t text_id, uint32_t y) {
-  constexpr uint32_t kTitlePromptTid = 0x8C48;
   g_title_prompt_draw = false;
   if (text_id != kTitlePromptTid) return y;
-  if (!REXCVAR_GET(pd_title_prompt_bar)) return y;
+  if (REXCVAR_GET(pd_title_prompt) != "bottom_bar") return y;
   g_title_prompt_draw = true;
   const int32_t test_y = REXCVAR_GET(pd_title_prompt_y);
   const int32_t rest = test_y ? test_y : kTitlePromptBarY;
@@ -940,11 +948,13 @@ uint32_t PdTitlePromptColour(uint32_t colour) {
 // block's middle is y + 5.2 (+ 4 for two lines). y becomes 195 for one line, 191 for two: the
 // middle at 655 / 654 px, the bar's at 654.5.
 // Subtitle Colours: the palette (0x825D93A4, N64 g_HudmsgColours) is drawn at alpha 0xA0 and
-// shows the grey (entry 6, CCCCCC) as #737373, the blue (9, 55AAFF, Joanna) as #255D96 and the
-// yellow (4, FFFF55) as #969625. Matched draws the blue as #2F77BF and the yellow as #76761D,
-// the reporter's values at the grey's brightness. The blue is out of reach at alpha 0xA0, so both
+// shows the grey (entry 6, CCCCCC) as #737373, the blue (9, 55AAFF, Joanna) as #255D96, the
+// yellow (4, FFFF55) as #969625, the red (3, FF7777) as #963C3C and the green (0 and 5, 00FF00)
+// as #009600. Matched draws the blue as #2F77BF, the yellow as #76761D, the red as #BE4C4C and
+// the green as #008600, the reporter's values at the grey's brightness (red and green asked for
+// on 2026-12-20; the text path's response measured with scen\opt\subs-cal-grey.txt). The blue is out of reach at alpha 0xA0, so both
 // are drawn at full alpha (scaled by the subtitle's fade as before), with the colours measured to
-// show those values (3F83C6 and 82822D; the text path is not linear: 55AAFF at 0xA0, (53, 107,
+// show those values (3F83C6, 82822D, C55B5B, 009100; the text path is not linear: 55AAFF at 0xA0, (53, 107,
 // 160) in effect, shows as (37, 93, 150)). Other colours are left as they are.
 // Hooked in the hudmsg drawing (sub_821A8F28) at 0x821A9168, where the message's y is in r4 and
 // on the stack (r1 + 116), r30 is the text colour with its fade applied and r31 the message
@@ -952,7 +962,7 @@ uint32_t PdTitlePromptColour(uint32_t colour) {
 REXCVAR_DEFINE_BOOL(pd_subtitle_bar, false, "PerfectDark",
                     "Cut-scene subtitles centred in the bottom black bar (issue #39)");
 REXCVAR_DEFINE_BOOL(pd_subtitle_colours, false, "PerfectDark",
-                    "Cut-scene subtitles: blue and yellow at the grey's brightness (issue #39)");
+                    "Cut-scene subtitles: blue, yellow, red and green at the grey's brightness (issue #39)");
 // Test aids: a y for every cut-scene subtitle, and a colour.
 REXCVAR_DEFINE_INT32(pd_subtitle_y, 0, "PerfectDark", "Test aid: the y of cut-scene subtitles (0 = built in)");
 REXCVAR_DEFINE_INT32(pd_subtitle_rgba, 0, "PerfectDark",
@@ -991,6 +1001,8 @@ void PdSubtitleDraw(uint8_t* base, uint32_t sp, uint32_t msg, uint32_t& y, uint3
     uint32_t matched = 0;
     if (rgb == 0x55AAFFu) matched = 0x3F83C6u;       // blue -> #2F77BF on screen
     else if (rgb == 0xFFFF55u) matched = 0x82822Du;  // yellow -> #76761D
+    else if (rgb == 0xFF7777u) matched = 0xC55B5Bu;  // red -> #BE4C4C
+    else if (rgb == 0x00FF00u) matched = 0x009100u;  // green -> #008600
     if (matched) colour = (matched << 8) | std::min<uint32_t>(255, alpha * 255 / 0xA0);
   }
 }
@@ -1344,11 +1356,23 @@ bool PdSkipLegalDraw() {
 // tick starts the title music, which plays on under the other logos. Off, it is not drawn
 // and each tick sets "fast forward", so it hands over to the next logo as soon as the music
 // has started (the N64 title_tick_rare_logo: a few frames).
+// With the Microsoft, 4J and Perfect Dark logos off too, no logo is left for the music to play
+// under: it played only while the film (or the Institute) loaded, about half a second of the
+// logo music before the film's own (the user, 2026-12-20). The tick starts it when the title
+// timer (0x8264983C) is 0 (sub_8223EA80, track 107, after `bne cr6`; below 0 it counts up
+// first): a timer of 1 at the tick's start leaves it out, and nothing else reads the timer in
+// this mode before the hand-over.
 bool PdSkipRareLogoDraw() {
   return !REXCVAR_GET(pd_show_rare_logo);
 }
 void PdRareLogoTick(uint8_t* base) {
-  if (!REXCVAR_GET(pd_show_rare_logo)) *reinterpret_cast<uint32_t*>(base + 0x82649834) = _byteswap_ulong(1u);
+  if (REXCVAR_GET(pd_show_rare_logo)) return;
+  *reinterpret_cast<uint32_t*>(base + 0x82649834) = _byteswap_ulong(1u);
+  if (REXCVAR_GET(pd_show_mgs_logo) || REXCVAR_GET(pd_show_4j_logo) || REXCVAR_GET(pd_show_pd_logo)) return;
+  auto* timer = reinterpret_cast<uint32_t*>(base + 0x8264983C);
+  if (*timer != 0) return;
+  *timer = _byteswap_ulong(1u);
+  REXLOG_INFO("[title] every logo left out: no title music before the film");
 }
 
 // Where the next title mode is applied (r11, 0x8224AD18): the Microsoft logo off passes to

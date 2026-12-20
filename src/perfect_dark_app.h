@@ -10860,8 +10860,9 @@ class PerfectDarkApp : public rex::ReXApp {
   // looks as it shipped. They began on one page, "Other"; since the menu clean-up (4er) each
   // sits with its kind, and the page holds the start-up rows only, as "Start-Up" (the names
   // in the code still say Other). Start-Up (BuildRowsPage, the Settings row above Check for
-  // Updates): Title Prompt (Original / Bottom Bar: the title film's "Press START To Play" in
-  // grey in the lower black bar, pd_title_prompt_bar and its hooks, main.cpp; #40), Show
+  // Updates): Title Prompt (Original / Bottom Bar / Off: the title film's "Press START To Play"
+  // as shipped, in grey in the lower black bar, or left out; pd_title_prompt and its hooks,
+  // main.cpp; #40, Off asked by the user 2026-12-20), Show
   // Version (the version number in the film's corner, pd_show_version; #40), the start-up
   // screens, each On / Off (pd_show_game_info ... pd_show_intro_film and their hooks, main.cpp;
   // #38). Display Interface > Subtitles (BuildDisplayPages): Cutscene Position (Original /
@@ -10919,11 +10920,46 @@ class PerfectDarkApp : public rex::ReXApp {
       REXLOG_INFO("[settings] {} {}", what, on ? "on" : "off");
     }
   }
-  static bool GetTitlePromptBar() { return CvarOn("pd_title_prompt_bar"); }
-  static void SetTitlePromptBar(bool on) { SetCvarOn("pd_title_prompt_bar", on, "Title Prompt Bottom Bar"); }
+  // Title Prompt: Original / Bottom Bar / Off (pd_title_prompt: original, bottom_bar, off).
+  static constexpr const char* kTitlePromptNames[3] = {"original", "bottom_bar", "off"};
+  static uint32_t TitlePromptIndex() {
+    const std::string value = rex::cvar::GetFlagByName("pd_title_prompt");
+    for (uint32_t i = 0; i < 3; ++i)
+      if (value == kTitlePromptNames[i]) return i;
+    return 0;
+  }
   static void PdTitlePromptHandler(PPCContext& ctx, uint8_t*) {
-    PdTwoStateHandler(ctx, OtherValue(kOtherValOriginal), OtherValue(kOtherValBottomBar), &GetTitlePromptBar,
-                      &SetTitlePromptBar);
+    PerfectDarkApp* app = current_instance_;
+    auto* mem = (app && app->runtime()) ? app->runtime()->memory() : nullptr;
+    const uint32_t op = ctx.r3.u32;
+    const uint32_t data = ctx.r5.u32;
+    uint32_t ret = 0;
+    switch (op) {
+      case 1:
+        if (mem) WriteGuestU32(mem, data, 3u);
+        break;
+      case 3: {
+        uint32_t i = mem ? ReadGuestU32(mem, data) : 0;
+        if (i >= 3) i = 0;
+        ret = i == 2 ? kStrOff : OtherValue(i == 1 ? kOtherValBottomBar : kOtherValOriginal);
+        break;
+      }
+      case 6: {
+        uint32_t i = mem ? ReadGuestU32(mem, data) : 0;
+        if (i >= 3) i = 0;
+        if (rex::cvar::SetFlagByName("pd_title_prompt", kTitlePromptNames[i])) {
+          SavePcSettings();
+          REXLOG_INFO("[settings] Title Prompt {}", kTitlePromptNames[i]);
+        }
+        break;
+      }
+      case 7:
+        if (mem) WriteGuestU32(mem, data, TitlePromptIndex());
+        break;
+      default:
+        break;
+    }
+    ctx.r3.u64 = ret;
   }
   static bool GetSubtitleBar() { return CvarOn("pd_subtitle_bar"); }
   static void SetSubtitleBar(bool on) { SetCvarOn("pd_subtitle_bar", on, "Subtitles Bottom Bar"); }

@@ -176,14 +176,16 @@ name = "PdHookOverexposure"
 registers = ["r11"]
 jump_address_on_true = 0x8223AF14
 
-# Title Prompt (Settings > Start-Up, pd_title_prompt_bar, main.cpp; issue #40): the title film's
+# Title Prompt (Settings > Start-Up, pd_title_prompt, main.cpp; issue #40): the title film's
 # "Press START To Play" is footer-prompt entry 13 (text 0x8C48). Before the footer drawer
-# sub_822BC248 calls sub_822C0520 (r5 = text id, r7 = y; both of its paths reach this `bl`),
-# and before sub_822C0240 passes its fixed white (r9) to the text renderer sub_82236F38.
+# sub_822BC248 calls sub_822C0520 (r5 = text id, r7 = y; both of its paths reach this `bl`;
+# true jumps past the call: Off), and before sub_822C0240 passes its fixed white (r9) to the
+# text renderer sub_82236F38.
 [[midasm_hook]]
 address = 0x822BC608
 name = "PdHookTitlePromptPlace"
 registers = ["r5", "r7"]
+jump_address_on_true = 0x822BC60C
 
 [[midasm_hook]]
 address = 0x822C03FC
