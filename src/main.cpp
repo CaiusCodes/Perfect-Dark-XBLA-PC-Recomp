@@ -1165,14 +1165,15 @@ void PdShieldShimmerTick(uint8_t* base, uint32_t chr) {
   }
 }
 
-// Crouch Keys (issue #44; HANDOVER 4es): with Toggle (default) or Hold the keyboard's Crouch key
-// is the half crouch and Full Crouch (Z) the full one; One Key keeps the 360's single key that
+// Crouch Keys (issue #44; HANDOVER 4es): with Hold (default since 2026-12-20, the user's choice;
+// was Toggle) or Toggle the keyboard's Crouch key is the half crouch and Full Crouch (Z) the full
+// one; One Key keeps the 360's single key that
 // steps through both. Controllers are unchanged. PerfectDarkApp::CrouchKeysTick, from a hook in
 // the walking code (0x8210471C, just before the game reads the left stick's click).
-REXCVAR_DEFINE_STRING(pd_crouch_keys, "toggle", "PerfectDark",
-                      "Keyboard crouch: toggle (Crouch = half crouch, Full Crouch = full crouch, press "
-                      "again to stand), hold (crouched while held) or one_key (Crouch steps through "
-                      "both, as on the Xbox 360)");
+REXCVAR_DEFINE_STRING(pd_crouch_keys, "hold", "PerfectDark",
+                      "Keyboard crouch: hold (Crouch = half crouch, Full Crouch = full crouch, while "
+                      "held), toggle (press again to stand) or one_key (Crouch steps through both, as "
+                      "on the Xbox 360)");
 REXCVAR_DEFINE_STRING(pd_key_full_crouch, "Z", "PerfectDark",
                       "The Full Crouch key(s), comma-separated (Settings > Keyboard & Mouse)");
 void PdCrouchKeysTick(uint8_t* base) {

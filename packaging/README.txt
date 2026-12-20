@@ -137,15 +137,16 @@ KEYBOARD AND MOUSE
   Previous weapon       Mouse wheel down
   Weapon menu           Q (hold, move the mouse towards an item, release)
   Secondary fire        F
-  Crouch                Ctrl (half crouch; press again to stand)
-  Full crouch           Z (press again to stand; Ctrl goes to the half crouch)
+  Crouch                Ctrl (half crouch while held)
+  Full crouch           Z (full crouch while held)
   Objectives            Tab
   Pause                 Esc
   Switch graphics       G (Texture Pack 1 / Texture Pack 2, Settings > Graphics >
                         Texture Packs; nothing until Texture Pack 2 is set)
   Mouse sensitivity     1.5, invert look off
-  Crouch keys           Settings > Keyboard & Mouse > Crouch Keys: Toggle (as
-                        above), Hold (crouched while the key is held) or One
+  Crouch keys           Settings > Keyboard & Mouse > Crouch Keys: Hold (as
+                        above), Toggle (press Ctrl or Z to crouch, the same key
+                        again to stand) or One
                         Key (Ctrl steps through standing, half crouch and full
                         crouch, as on the Xbox 360). A controller's crouch is the
                         same in every case: the left stick's click steps. In

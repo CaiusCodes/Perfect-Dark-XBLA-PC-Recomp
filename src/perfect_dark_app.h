@@ -4283,7 +4283,7 @@ class PerfectDarkApp : public rex::ReXApp {
         {"Use / Activate", "keybind_a", "E"},
         {"Next Weapon", "keybind_y", "WheelUp"},
         {"Previous Weapon", "keybind_b", "WheelDown"},
-        // Crouch Keys (issue #44): with Toggle or Hold, Crouch is the half crouch and Full Crouch
+        // Crouch Keys (issue #44): with Hold or Toggle, Crouch is the half crouch and Full Crouch
         // the full one (CrouchKeysTick); with One Key, Crouch steps through both as on the 360.
         {"Crouch", "keybind_lstick_press", "Control"},
         {"Full Crouch", "pd_key_full_crouch", "Z"},
@@ -8185,12 +8185,14 @@ class PerfectDarkApp : public rex::ReXApp {
       uint32_t pc_items = scratch;
       struct SpinRow { uint32_t label; uint32_t handler; };
       std::vector<SpinRow> pc_rows = {{lbl_sens, h_sens}, {lbl_invert, h_invert}};
-      // Crouch Keys (issue #44): Toggle / Hold / One Key, then the bindings.
+      // Crouch Keys (issue #44): Hold / Toggle / One Key, under the Crouch and Full Crouch keys it
+      // sets the behaviour of (the user, 2026-12-20; it was above the bindings).
+      SpinRow crouch_row{};
       {
         const uint32_t lbl_crouch = fd->AllocateThunk(&PdOtherLabel<kOtherCrouchKeys>, 0);
         const uint32_t h_crouch = fd->AllocateThunk(&PdCrouchKeysHandler, 0);
         if (lbl_crouch && h_crouch) {
-          pc_rows.push_back({lbl_crouch, h_crouch});
+          crouch_row = {lbl_crouch, h_crouch};
         } else {
           REXLOG_WARN("[menu_patch] Keyboard & Mouse: no Crouch Keys row");
         }
@@ -8221,7 +8223,12 @@ class PerfectDarkApp : public rex::ReXApp {
           return;
         }
         pc_rows.push_back({lbl, hnd});
+        if (crouch_row.label && std::strcmp(BindRows()[i].cvar, "pd_key_full_crouch") == 0) {
+          pc_rows.push_back(crouch_row);
+          crouch_row = {};
+        }
       }
+      if (crouch_row.label) pc_rows.push_back(crouch_row);  // (no Full Crouch row: at the end)
       REXLOG_INFO("[menu_patch] PC Controls: {} row(s)", (int)pc_rows.size());
 
       int n = 0;
@@ -10898,8 +10905,8 @@ class PerfectDarkApp : public rex::ReXApp {
     kOtherValBottomBar,
     kOtherValMatched,
     kOtherValSquare,
-    kOtherValToggle,  // Crouch Keys, in CrouchKeysMode order
-    kOtherValHold,
+    kOtherValHold,  // Crouch Keys, in CrouchKeysMode order
+    kOtherValToggle,
     kOtherValOneKey,
     kOtherValueCount
   };
@@ -10986,15 +10993,17 @@ class PerfectDarkApp : public rex::ReXApp {
   // full crouch to standing and then sets player +7320 to 30, the HUD crouch icon's timer;
   // +7312, cleared at standing and full crouch, would make the next step go up and is never set).
   // The keyboard's Crouch key is that click, so it worked the same way. Now:
-  //  - Toggle (default): Crouch toggles the half crouch, Full Crouch (pd_key_full_crouch, Z) the
-  //    full one; the other key goes from one to the other.
-  //  - Hold: crouched while the key is held, standing when let go.
+  //  - Hold (the default since 2026-12-20, the user's choice): crouched while the key is held,
+  //    standing when let go.
+  //  - Toggle: Crouch toggles the half crouch, Full Crouch (pd_key_full_crouch, Z) the full one;
+  //    the other key goes from one to the other.
   //  - One Key: Crouch steps as before (the click); Full Crouch still toggles the full crouch.
   // With Toggle or Hold the keyboard's click is taken out (FilterGamepad, the MnK driver only),
   // so a controller's click still steps. CrouchKeysTick runs in the walking code just before the
   // game reads the click (hook 0x8210471C), for the player on controller 0 (the keyboard's).
-  enum CrouchKeys { kCrouchToggle, kCrouchHold, kCrouchOneKey, kCrouchKeysCount };
-  static constexpr const char* kCrouchKeysNames[kCrouchKeysCount] = {"toggle", "hold", "one_key"};
+  // (The list's order, the default first; the setting is stored by name.)
+  enum CrouchKeys { kCrouchHold, kCrouchToggle, kCrouchOneKey, kCrouchKeysCount };
+  static constexpr const char* kCrouchKeysNames[kCrouchKeysCount] = {"hold", "toggle", "one_key"};
   // The setting, read by CrouchKeysTick every frame in play, so FilterGamepad (the input
   // thread) needs no setting lookup of its own.
   static inline std::atomic<int> crouch_keys_mode_{-1};  // -1: not read yet
@@ -11002,7 +11011,7 @@ class PerfectDarkApp : public rex::ReXApp {
     const std::string value = rex::cvar::GetFlagByName("pd_crouch_keys");
     for (int i = 0; i < kCrouchKeysCount; ++i)
       if (value == kCrouchKeysNames[i]) return i;
-    return kCrouchToggle;
+    return kCrouchHold;
   }
   static int CrouchKeysMode() {
     int mode = crouch_keys_mode_.load();
@@ -11022,7 +11031,7 @@ class PerfectDarkApp : public rex::ReXApp {
       case 3: {
         uint32_t i = mem ? ReadGuestU32(mem, data) : 0;
         if (i >= uint32_t(kCrouchKeysCount)) i = 0;
-        ret = OtherValue(kOtherValToggle + int(i));
+        ret = OtherValue(kOtherValHold + int(i));
         break;
       }
       case 6: {
@@ -11182,7 +11191,7 @@ class PerfectDarkApp : public rex::ReXApp {
     for (int i = 0; i < kOtherLabelCount; ++i)
       WriteGuestBytes(mem, other_strings_ + uint32_t(i) * 32, kOtherLabels[i], strlen(kOtherLabels[i]) + 1);
     static const char* const kValues[] = {"Original", "Bottom Bar", "Matched", "Square",
-                                          "Toggle",   "Hold",       "One Key"};
+                                          "Hold",     "Toggle",     "One Key"};
     static_assert(std::size(kValues) == kOtherValueCount);
     for (int i = 0; i < kOtherValueCount; ++i) WriteGuestBytes(mem, OtherValue(i), kValues[i], strlen(kValues[i]) + 1);
     const ExpRow rows[] = {
