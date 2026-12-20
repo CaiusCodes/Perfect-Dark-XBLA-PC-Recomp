@@ -28,15 +28,16 @@ Free and open-source.
 - **Upscaling and sharpening:** AMD FSR 1 upscaling and adjustable sharpness (AMD CAS)
 - **Frame rate:** 60 FPS with improved frame pacing, V-Sync and an FPS counter
 - **Frame Rate (Experimental):** 90, 120, 144, 240, Unlimited or your screen's refresh rate, with in-between pictures for smoother motion, while the game itself still runs at 60, so gameplay and network play are unchanged (60 by default)
-- **Picture options:** Vivid Colours, Black Level, Gamma, Bloom, Shield Shimmer and Camera Bob
-- **Square crosshair:** optionally draw the crosshair and aiming box as tall as they are wide
+- **Colour & Effects:** Vivid Colours, Black Level, Gamma, Bloom, and Shield Shimmer to leave out the red flicker around shielded characters
+- **Square crosshair:** optionally draw the crosshair and aiming box as tall as they are wide, instead of stretched across 16:9
+- **Camera Bob:** switch off the bobbing while you walk for a steady view
 - **Graphics switch:** swap between two looks on the fly with **G** or D-pad Down: the remaster, the original N64 look or an HD texture pack
 - **Instant settings:** most graphics settings apply at once; Render Scale and Graphics API restart the game
 
 ### Controls & Quality of Life
 
 - **Keyboard and mouse:** raw mouse input, adjustable sensitivity and fully rebindable keys, including Mouse 4 and Mouse 5
-- **Crouch keys:** hold Ctrl for the half crouch and Z for the full crouch (or toggle them), or use the original single key
+- **Crouch keys:** hold Ctrl for the half crouch and Z for the full crouch, or choose Toggle or the original single key
 - **Mouse menu navigation:** point, click and scroll through the menus
 - **Mouse-steered gadgets:** the CamSpy, the hoverbike and the Slayer's guided rocket
 - **Dynamic input prompts:** on-screen tips show your keyboard keys when no controller is connected
@@ -44,10 +45,10 @@ Free and open-source.
 - **Stick Settings:** dead zone and response curve for each stick, for finer aiming (on a Steam Deck the right stick starts at 1.2)
 - **Advanced Control:** the options from Rare's 2010 Xbox 360 update: Legacy, Southpaw, Swap Triggers, Secondary Fire Reset, Lock Sight and Aim Sensitivity
 - **N64 explosions:** explosions last as long as on the N64, as in Rare's 2010 update
-- **Native PC settings menus:** graphics, keyboard, mouse and controller settings inside the game's own menus
+- **Native PC settings menus:** Graphics, Display Interface, Keyboard & Mouse, Gamepad Controls and Start-Up pages inside the game's own Settings menu
 - **Skippable cutscenes:** with the mouse or a controller
-- **Start-up options:** leave out any of the logos and the intro film, and a quieter "Press START" prompt, or none
-- **Subtitle options:** cut-scene subtitles in the black bar below the picture, with matched speaker colours
+- **Start-up options:** leave out the Game Info screen, any of the logos and the intro film; move the "Press START" prompt into the black bar or hide it; hide the version number
+- **Subtitle options:** cut-scene subtitles centred in the black bar below the picture, and speaker colours matched in brightness for easier reading
 - **Five languages:** English, French, German, Italian and Spanish
 - **Local achievements and leaderboards:** all 20 achievements, and your own times and scores, kept on your PC
 - **Built-in updates:** check for and install new versions from the game, on Windows and Linux
@@ -65,7 +66,7 @@ Free and open-source.
 - **Combat Simulator:** up to 8 players over LAN or Direct Connect, and up to 12 with Simulants
 - **Split-screen:** up to 4 players on one PC
 - **Co-Operative and Counter-Operative:** 2 players
-- **Cross-platform:** Windows, Linux and Steam Deck players play together, on the same version of the game (Direct Connect over the internet needs UDP ports 21000, 21001 and 3076 forwarded to the host)
+- **Cross-platform:** Windows, Linux and Steam Deck players play together, on the same version of the game; 0.9.3a and 0.9.3 also play together (Direct Connect over the internet needs UDP ports 21000, 21001 and 3076 forwarded to the host)
 - **Virtual LANs:** works with Radmin VPN, ZeroTier, Tailscale and Hamachi
 - **Synchronised music:** every player hears the host's track
 
@@ -128,7 +129,7 @@ Playing on a Steam Deck? See [Steam Deck setup](docs/steam-deck.md).
 
 ## Controls
 
-Open the PC settings from the main menu under **Help & Options → Settings**. Keys and mouse buttons can be customised under **Settings → Keyboard & Mouse**, and Xbox controllers use the original console controls, with extra options under **Settings → Gamepad Controls**.
+Open the PC settings from the main menu under **Help & Options → Settings**. Keys and mouse buttons can be customised under **Settings → Keyboard & Mouse**, where **Crouch Keys** also chooses Hold, Toggle or One Key, and Xbox controllers use the original console controls, with extra options under **Settings → Gamepad Controls**.
 
 <details>
 <summary><b>Default keyboard and mouse controls</b></summary>
