@@ -502,6 +502,12 @@ void PdDabsLookAt(const std::string& which, float extra_deg, bool mirror) {
                 pz, std::sqrt(dx * dx + dz * dz), theta);
     return;
   }
+  if (which == "devices") {  // "devices <mask>": the player's active devices (player+196: 1 night vision, 8 IR scanner)
+    const uint32_t was = Rd32(base, player + 196);
+    Wr32(base, player + 196, uint32_t(extra_deg));
+    REXLOG_INFO("[dabs] test: devices {:X} (were {:X})", uint32_t(extra_deg), was);
+    return;
+  }
   if (which == "theta" || which == "where") {  // "theta <deg>": face that heading; "where": log the place only
     if (which == "theta") {
       WrF(base, player + 0x14C, std::fmod(std::fmod(extra_deg, 360.0f) + 360.0f, 360.0f));
@@ -541,14 +547,16 @@ void PdDabsLookAt(const std::string& which, float extra_deg, bool mirror) {
                 py, pz);
     for (size_t i = 0; i < doors.size() && i < (objs ? 40u : which == "doorall" ? 64u : 8u); ++i) {
       const uint32_t obj = Rd32(base, doors[i].second + 4);
-      // (a door: the N64's struct doorobj - maxfrac +0x5C, doortype +0x72, keyflags +0x74, frac +0x7C, mode +0x84)
+      // (a door: the N64's struct doorobj - maxfrac +0x5C, doorflags +0x70, doortype +0x72, keyflags +0x74, frac +0x7C,
+      // mode +0x84; doorflags bit 4 = the 360's cut at the wall pocket, user clip plane 0: issue #36)
       const bool door = !objs && Plausible(obj) && base[obj + 3] == 1;
       REXLOG_INFO("[dabs] test:   {} {} at {:.0f} units: {:.0f} {:.0f} {:.0f}, obj type {:02X} at {:08X}{}", objs ? "obj" : "door",
                   i, doors[i].first, RdF(base, doors[i].second + 8), RdF(base, doors[i].second + 12),
                   RdF(base, doors[i].second + 16), Plausible(obj) ? base[obj + 3] : 0xFFu, obj,
-                  door ? fmt::format(": doortype {} maxfrac {:.1f} keyflags {:X} frac {:.2f} mode {}",
+                  door ? fmt::format(": doortype {} maxfrac {:.1f} keyflags {:X} frac {:.2f} mode {} doorflags {:04X}{}",
                                      (base[obj + 0x72] << 8) | base[obj + 0x73], RdF(base, obj + 0x5C), Rd32(base, obj + 0x74),
-                                     RdF(base, obj + 0x7C), int(int8_t(base[obj + 0x84])))
+                                     RdF(base, obj + 0x7C), int(int8_t(base[obj + 0x84])), Rd16(base, obj + 0x70),
+                                     (Rd16(base, obj + 0x70) & 4) ? " (cut)" : "")
                        : std::string());
     }
     const size_t nth = size_t(std::max(0, std::atoi(which.c_str() + (objs ? 7 : 4))));

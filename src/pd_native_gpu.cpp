@@ -297,8 +297,22 @@ REXCVAR_DEFINE_INT32(gpu_native_interp_debug, 0, "GPU",
                      "(with its first vertex), every frame");
 REXCVAR_DEFINE_BOOL(gpu_native_interp_clip_planes, true, "GPU",
                     "Frame interpolation: blend the game's user clip planes (a door cut at its wall) in the in-between "
-                    "pictures with the draw; off = the newer frame's planes, a frame's motion off the blended door in "
-                    "theory (issue #36 tests saw no difference on screen either way)");
+                    "pictures with the draw; off = the newer frame's planes: in a quick turn or strafe, a strip along an "
+                    "open sliding door's edge is cut away and the room or sky behind shows (issue #36)");
+REXCVAR_DEFINE_BOOL(gpu_native_interp_last_picture, true, "GPU",
+  "Frame interpolation: an effect that draws the last frame's picture over this one (the IR scanner's and night vision's "
+  "blur, a cut-scene's) reads in the in-between pictures what the real frame read; off = this frame's own finished "
+  "picture (the IR scanner's overlay a frame and a half ahead: a faint ghost in front of moving edges)");
+REXCVAR_DEFINE_BOOL(gpu_native_interp_each_matrix, true, "GPU",
+  "Frame interpolation: a model's matrices (an array of them, MatWorld) are judged one by one: one that turned or stepped is "
+  "left as the newer frame has it and the rest of the model blends; off = the whole model is drawn as the newer frame has it "
+  "(Villa's windmill: the matrices past its own two are an earlier model's, and a turn that changed the drawing order made "
+  "them jump, so the windmill slid against the hills in a turn)");
+REXCVAR_DEFINE_BOOL(gpu_native_interp_keep_verts, true, "GPU",
+                    "Frame interpolation: keep each vertex-cache entry's decoded vertices, so a draw whose vertices "
+                    "were cached still blends when no copy came from the last frame (after a frame that made no "
+                    "in-between pictures); off = such a room stays where the newer frame has it in the next "
+                    "in-between picture, a step off the doors and props (issue #36 tests)");
 REXCVAR_DEFINE_BOOL(gpu_native_interp_vertices, true, "GPU",
                     "Frame interpolation test: blend the positions of draws whose vertices the CPU transformed "
                     "(PD's rooms, sky and most props); off = they stay where the newer frame has them");
@@ -458,12 +472,41 @@ struct Element {
   uint16_t swizzle = kIdentitySwizzle;
 };
 
+// A vertex shader's arrays of matrices (its constant table's float arrays of 3 or 4 registers an
+// element: the models' MatWorld c6+114, 38 world-view matrices of 3 rows). A model fills only the
+// matrices it has; the rest hold an earlier model's, so Frame Rate judges each matrix on its own
+// (interp_pair_frame): Villa's windmill was drawn unblended in a turn because the matrices after its
+// two were the gun's in one frame and a far prop's in the last (2026-12-20).
+struct MatArrays {
+  static constexpr uint32_t kMax = 4;
+  uint16_t base[kMax] = {}, count[kMax] = {};  // first register, registers
+  uint8_t rows[kMax] = {};                     // registers an element (3 or 4)
+  uint8_t n = 0;
+  // Whether `first` (a matrix's first register) is an array's first matrix (a model's own root).
+  bool is_first(uint32_t first) const {
+    for (uint32_t i = 0; i < n; ++i)
+      if (first == base[i]) return true;
+    return false;
+  }
+  // The matrix register r is in: its first register and rows; false when r is in no array.
+  bool find(uint32_t r, uint32_t* first, uint32_t* k) const {
+    for (uint32_t i = 0; i < n; ++i)
+      if (r >= base[i] && r < uint32_t(base[i]) + count[i]) {
+        *k = rows[i];
+        *first = base[i] + (r - base[i]) / rows[i] * rows[i];
+        return true;
+      }
+    return false;
+  }
+};
+
 struct HostShader {
   std::unique_ptr<RenderShader> shader;
   std::vector<Element> inputs;                  // vertex shaders: from the microcode
   std::vector<uint8_t> container;               // vertex shaders: for re-parsing live microcode
   uint32_t cb_bytes = 4096;                     // constant-buffer bytes the shader reads (<hash>.cbsize)
   uint64_t regs[4] = {~0ull, ~0ull, ~0ull, ~0ull};  // vertex shaders: the float registers its constant table declares
+  MatArrays arrays;                             // vertex shaders: its arrays of matrices (declared_float_regs)
   std::unordered_map<uint16_t, uint32_t> strides;  // fetch slot -> stride in bytes
   uint64_t hash = 0;
   bool missing = false;
@@ -760,6 +803,14 @@ struct Native {
     GpuAlloc buffer;
     uint64_t capacity = 0, content = 0, last_frame = 0;
     uint32_t misses = 0;  // content changes seen: past a few, decoded into the ring every time
+    // (frame interpolation) Its content's decoded vertices, kept with it: a draw that hits the cache has
+    // nothing decoded to blend from (InterpDraw::verts), and when no copy reached it from the last frame -
+    // a frame that made no in-between pictures (late, a hitch) passes none on - its room stayed where the
+    // newer frame has it in the next turn's first in-between picture, a step off the doors and props
+    // around it (issue #36 tests, 2026-12-20). Empty when not kept. Shared: a draw that hits the cache
+    // takes a reference (InterpDraw::kept), copied only if the pairing needs it (the review, 2026-12-20).
+    std::shared_ptr<const std::vector<uint8_t>> interp_verts;
+    uint32_t interp_stride = 0, interp_vpos = 0;
   };
   std::unordered_map<uint64_t, VertexCacheEntry> vertex_cache;
   // Converted 32-bit index lists of indexed draws, the same way (index fetch from
@@ -1011,12 +1062,20 @@ struct InterpDraw {
   uint32_t sh_op = UINT32_MAX;
   uint64_t vdata = 0;         // its vertices' content hash (0: UP or rectangles)
   uint64_t regs[4] = {~0ull, ~0ull, ~0ull, ~0ull};  // the float registers its vertex shader declares (HostShader::regs)
+  MatArrays arrays;                                  // its vertex shader's arrays of matrices (HostShader::arrays)
+  // (pairing) the registers of matrices that jumped in an array (each judged on its own: an earlier
+  // model's leftovers past what this one fills): the replay leaves them as the newer frame has them.
+  uint64_t newer[4] = {};
+  uint32_t newer_n = 0;  // (pairing) such matrices
   // Its vertices as decoded, when they were decoded this frame: data that keeps changing. PD draws
   // its rooms, sky and most props with positions the CPU has already transformed (on screen, no
   // matrix in the constants), so blending the constants can't move them: their positions are
   // blended instead (interp_vertex_change, interp_replay). Empty when the vertices were cached
   // (unchanged) or have no float position.
   std::vector<uint8_t> verts;
+  // The vertex cache's copy of them when they were cached (gpu_native_interp_keep_verts): copied into verts
+  // by the pairing only when the last frame's partner can't pass its copy on.
+  std::shared_ptr<const std::vector<uint8_t>> kept;
   uint32_t vstride = 0, vpos = 0, vpos_n = 0;  // bytes a vertex, the position's offset in it, its floats (3-4)
   uint32_t vb_op = UINT32_MAX;  // index in g_rec.ops of its setVertexBuffers
   bool vblend = false;          // (pairing) its positions are blended with its partner's
@@ -1102,10 +1161,23 @@ struct Interp {
   // Colour resolves the real frame wrote: kept in a copy before the in-between frames' replays and
   // put back after each, so the real picture is the last write (the next frame may read it: the
   // front end's trails sample the last frame's picture at its first draw).
+  // Each copy's previous one is kept too (prev: the last frame's real picture, when it was saved the
+  // frame before): a texture this frame reads from an earlier frame (fed: the IR scanner's and night
+  // vision's blur, a cut-scene's, the front end's trails - the last frame's picture over this one) gets
+  // it back before each replay, so the replay starts from what the real frame read. Until 2026-12-20
+  // the replays read this frame's own finished picture there: the IR scanner's 25% overlay ran a frame
+  // and a half ahead in the in-between pictures (gpu_native_interp_last_picture).
   struct Written { RenderTexture* tex; uint32_t w, h; };
-  struct Saved { RenderTexture* tex; std::unique_ptr<RenderTexture> copy; uint32_t w, h; };
+  struct Saved {
+    RenderTexture* tex;
+    std::unique_ptr<RenderTexture> copy, prev;
+    uint32_t w, h;
+    uint64_t frame = UINT64_MAX;  // the frame copy was saved in
+    bool prev_ok = false;         // prev is the last frame's
+  };
   std::vector<Written> written;  // this frame's
   std::vector<Saved> saved;      // their copies (kept, by texture and size)
+  std::vector<RenderTexture*> fed;  // this frame's textures sampled as an earlier frame resolved them
   double pair_ms = 0;                  // the last frame's pairing (CPU, game thread): counted in the budget
   double pair_sum = 0;                 // (and its total, for the 600-frame line)
   RenderCommandFence* last_fence = nullptr;  // the last frame's last submission (real or blended)
@@ -1126,6 +1198,8 @@ struct Interp {
   uint64_t sc_widened = 0;             // draws whose room box the in-between pictures widen to both frames' (room_boxes)
   uint32_t sc_widened_frame = 0;       // (this frame's paired ones)
   uint64_t in_place = 0;               // pairs drawn as the newer frame has them: another's texture taken in place
+  uint64_t newer_mats = 0, newer_mat_n = 0;  // blended pairs with matrices of an array left as the newer has them, the matrices
+  uint64_t carried = 0;                      // such matrices carried with their model's first in a picture
   uint64_t clip_blended = 0;           // draws replayed with blended user clip planes (doors)
   // The camera's turn this frame (interp_fit_view): a position's x y w now ~ view_h x the last frame's;
   // view_inv its inverse; depth follows w by view_dz (z ~ view_dz w + c). view_ok: fitted well enough to
@@ -2430,7 +2504,8 @@ bool container_bytes(uint32_t object, bool vertex, std::vector<uint8_t>& out) {
 // declare holds whatever an earlier draw left there - Defection's room shader (A417354D6000769D)
 // declares c0, c1 and c250 and nothing else, yet its c2-c9 "turned" whenever the gun or a model
 // drawn before it moved (2026-12-08). False (mask left all set) when the table can't be read.
-bool declared_float_regs(const std::vector<uint8_t>& blob, uint64_t (&mask)[4], std::string* names = nullptr) {
+bool declared_float_regs(const std::vector<uint8_t>& blob, uint64_t (&mask)[4], std::string* names = nullptr,
+                         MatArrays* arrays = nullptr) {
   auto be32 = [&](size_t o) { return __builtin_bswap32(*reinterpret_cast<const uint32_t*>(&blob[o])); };
   auto be16 = [&](size_t o) { return uint16_t(blob[o] << 8 | blob[o + 1]); };
   if (blob.size() < 36) return false;
@@ -2444,6 +2519,23 @@ bool declared_float_regs(const std::vector<uint8_t>& blob, uint64_t (&mask)[4], 
     if (be16(c + 4) != 2) continue;  // RegisterSet::Float4
     const uint32_t reg = be16(c + 6), n = be16(c + 8);
     for (uint32_t r = reg; r < reg + n && r < 256; ++r) m[r >> 6] |= 1ull << (r & 63);
+    // An array of matrices: its type info (D3DXSHADER_TYPEINFO, at the offset in the entry's fourth
+    // word: class, type, rows, columns, elements), class 2 (rows: a register a row) or 3 (columns: a
+    // register a column), 3 or 4 registers an element, 2+ elements (the registers may cover fewer
+    // than declared: only those used are given).
+    if (arrays && arrays->n < MatArrays::kMax && n >= 6 && table + be32(c + 12) + 10 <= blob.size()) {
+      const size_t ti = table + be32(c + 12);
+      const uint32_t cls = be16(ti), rows = be16(ti + 4), cols = be16(ti + 6), elements = be16(ti + 8);
+      const uint32_t k = cls == 2 ? rows : cls == 3 ? cols : 0;
+      if ((k == 3 || k == 4) && elements > 1 && n >= 2 * k && reg + n <= 256) {
+        arrays->base[arrays->n] = uint16_t(reg);
+        arrays->count[arrays->n] = uint16_t(n / k * k);
+        arrays->rows[arrays->n] = uint8_t(k);
+        ++arrays->n;
+      }
+      if (names && elements > 1) *names += fmt::format(" (class {} {}x{} x{}{})", cls, rows, cols, elements,
+                                                     (k == 3 || k == 4) ? fmt::format(": {} a matrix", k) : std::string());
+    }
     if (names) {
       const size_t at = table + be32(c);
       std::string name;
@@ -2581,7 +2673,7 @@ RenderShader* host_shader(uint32_t object, bool vertex) {
     parse_vertex_inputs(blob, hs);
     hs.container = blob;
     std::string names;
-    if (!declared_float_regs(blob, hs.regs, &names))
+    if (!declared_float_regs(blob, hs.regs, &names, &hs.arrays))
       REXKRNL_WARN("PDNATIVE vs {:016X}: no constant table read (Frame Smoothing looks at every register)", hs.hash);
     else if (REXCVAR_GET(gpu_native_interp_debug))
       REXKRNL_INFO("PDNATIVE vs {:016X} declares{}", hs.hash, names);
@@ -4391,6 +4483,8 @@ uint32_t texture_slot(uint32_t tex, bool may_commit = false) {
   const auto note_feedback = [may_commit, tex](const ResolvedTexture& rt) {
     if (may_commit && g_interp.on && rt.written_frame && rt.written_frame != g.frames + 1) {
       g_interp.feedback_frame = g.frames + 1;
+      if (rt.texture && std::find(g_interp.fed.begin(), g_interp.fed.end(), rt.texture.get()) == g_interp.fed.end())
+        g_interp.fed.push_back(rt.texture.get());
       static int logged = 0;
       if (logged < 3) {
         ++logged;
@@ -5977,10 +6071,13 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
       }
     }
   }
+  bool entry_written = false;  // (its content changed: its kept vertices too, below)
   if (hit) {
     vref = RenderBufferReference(entry->buffer.buffer, entry->buffer.offset);
   } else if (entry && (!entry->buffer || entry->misses < 4)) {
     if (entry->buffer) ++entry->misses;
+    entry->interp_verts.reset();
+    entry_written = true;
     if (!entry->buffer || entry->capacity < vbytes) {
       retire(g.vertex_pool, entry->buffer);
       entry->buffer = pool_alloc(g.vertex_pool, vbytes);
@@ -6065,6 +6162,7 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
     g_interp.next.up = up_data != 0;
     g_interp.next.vdata = content;
     std::memcpy(g_interp.next.regs, g.shaders[vs_obj].regs, sizeof(g_interp.next.regs));
+    g_interp.next.arrays = g.shaders[vs_obj].arrays;
     if (!up_data && !rects && vcount)
       for (size_t e = 0; e < els.size(); ++e) {
         if (els[e].usage != 0 || els[e].index != 0) continue;  // the position
@@ -6074,11 +6172,20 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
           if (!hit) {  // (decoded this frame: in the ring at voff)
             g_interp.next.verts.assign(g.upload_ptr + voff, g.upload_ptr + voff + vbytes);
             g_interp.vsrc[content] = uint32_t(g_interp.cur.size());  // (where this draw's record goes)
+            if (entry_written && REXCVAR_GET(gpu_native_interp_keep_verts)) {  // (kept with the cache entry)
+              entry->interp_verts = std::make_shared<const std::vector<uint8_t>>(g_interp.next.verts);
+              entry->interp_stride = host_stride;
+              entry->interp_vpos = hoffsets[e];
+            }
           } else if (const auto it = g_interp.vsrc.find(content); it != g_interp.vsrc.end() &&
                      it->second < g_interp.cur.size() && g_interp.cur[it->second].vdata == content &&
                      g_interp.cur[it->second].verts.size() == vbytes && g_interp.cur[it->second].vstride == host_stride &&
                      g_interp.cur[it->second].vpos == hoffsets[e]) {
             g_interp.next.verts = g_interp.cur[it->second].verts;  // (the same vertices, drawn again)
+          } else if (entry && entry->interp_verts && entry->interp_verts->size() == vbytes &&
+                     entry->interp_stride == host_stride && entry->interp_vpos == hoffsets[e] &&
+                     REXCVAR_GET(gpu_native_interp_keep_verts)) {
+            g_interp.next.kept = entry->interp_verts;  // (the cache's: its content, as decoded when it was written)
           }  // (else a cache hit on an earlier frame's: the last frame's partner's copy, in the pairing)
           g_interp.next.vstride = host_stride;
           g_interp.next.vpos = hoffsets[e];
@@ -6672,6 +6779,60 @@ bool interp_invert3(const double* m, double* out) {
   return true;
 }
 
+// A draw's matrices that jumped in an array (InterpDraw::newer: left as the newer frame has them) carried
+// with the array's first matrix - the model's own root - as the replay blended it: R = blended(M0) *
+// inverse(newer(M0)), and each such matrix becomes R * newer(Mj). A part of the model that snapped or spun
+// past the turn rule keeps its newer place on the model instead of being drawn where the newer frame has
+// it while the rest is blended part of the way back (a gap in that picture; the review, 2026-12-20). An
+// earlier model's leftovers past this one's get the same, unread. 3-row arrays (3x4 rows: x y z, then the
+// translation) only; M0 left newer or singular: left as they are.
+uint32_t interp_carry_matrices(const InterpDraw& b, float* out) {
+  uint32_t carried = 0;
+  auto is_newer = [&](uint32_t q) { return q < 256 && ((b.newer[q >> 6] >> (q & 63)) & 1); };
+  for (uint32_t ai = 0; ai < b.arrays.n; ++ai) {
+    if (b.arrays.rows[ai] != 3) continue;
+    const uint32_t base = b.arrays.base[ai], end = std::min<uint32_t>(base + b.arrays.count[ai], uint32_t(b.c.size() / 4));
+    if (base + 3 > end || is_newer(base)) continue;
+    bool any = false;
+    for (uint32_t q = base + 3; q + 3 <= end && !any; q += 3) any = is_newer(q);
+    if (!any) continue;
+    double an[9], tn[3], ab[9], tb[3], ai3[9];
+    bool finite = true;
+    for (uint32_t r = 0; r < 3; ++r) {
+      for (uint32_t c = 0; c < 3; ++c) {
+        an[r * 3 + c] = b.c[(base + r) * 4 + c];
+        ab[r * 3 + c] = out[(base + r) * 4 + c];
+      }
+      tn[r] = b.c[(base + r) * 4 + 3];
+      tb[r] = out[(base + r) * 4 + 3];
+    }
+    for (int i = 0; i < 9; ++i) finite &= std::isfinite(an[i]) && std::isfinite(ab[i]);
+    for (int i = 0; i < 3; ++i) finite &= std::isfinite(tn[i]) && std::isfinite(tb[i]);
+    if (!finite || !interp_invert3(an, ai3)) continue;
+    double ra[9], rt[3];
+    for (int r = 0; r < 3; ++r)
+      for (int c = 0; c < 3; ++c) ra[r * 3 + c] = ab[r * 3] * ai3[c] + ab[r * 3 + 1] * ai3[3 + c] + ab[r * 3 + 2] * ai3[6 + c];
+    for (int r = 0; r < 3; ++r) rt[r] = tb[r] - (ra[r * 3] * tn[0] + ra[r * 3 + 1] * tn[1] + ra[r * 3 + 2] * tn[2]);
+    for (uint32_t q = base + 3; q + 3 <= end; q += 3) {
+      if (!is_newer(q)) continue;
+      double m[9], t[3];
+      bool ok = true;
+      for (uint32_t r = 0; r < 3; ++r) {
+        for (uint32_t c = 0; c < 3; ++c) ok &= std::isfinite(m[r * 3 + c] = b.c[(q + r) * 4 + c]);
+        ok &= std::isfinite(t[r] = b.c[(q + r) * 4 + 3]);
+      }
+      if (!ok) continue;
+      for (uint32_t r = 0; r < 3; ++r) {
+        for (uint32_t c = 0; c < 3; ++c)
+          out[(q + r) * 4 + c] = float(ra[r * 3] * m[c] + ra[r * 3 + 1] * m[3 + c] + ra[r * 3 + 2] * m[6 + c]);
+        out[(q + r) * 4 + 3] = float(ra[r * 3] * t[0] + ra[r * 3 + 1] * t[1] + ra[r * 3 + 2] * t[2] + rt[r]);
+      }
+      ++carried;
+    }
+  }
+  return carried;
+}
+
 // The camera's turn this frame, for the draws without a partner. PD draws its rooms and most props with
 // positions the CPU has already transformed (clip coordinates, InterpDraw::verts), so a draw that came
 // into view this frame (a part of a room at the picture's edge or through a doorway in a turn) has no
@@ -6821,6 +6982,13 @@ bool interp_pair_frame() {
     // flares carry the camera in theirs, so blending moves them with the blended camera. What their
     // vertices hold (a crosshair's place on screen) stays as the newer frame has it.
     const uint32_t ai = partner[i];
+    if (I.cur[i].kept) {  // (cached vertices: the partner's copy moves across below; else the cache's)
+      InterpDraw& w = I.cur[i];
+      const bool partner_has = ai != UINT32_MAX && I.prev[ai].vdata == w.vdata && !I.prev[ai].verts.empty() &&
+                               I.prev[ai].vstride == w.vstride && I.prev[ai].vpos == w.vpos && I.prev[ai].vpos_n == w.vpos_n;
+      if (w.verts.empty() && !partner_has) w.verts = *w.kept;
+      w.kept.reset();
+    }
     if (ai == UINT32_MAX) {
       unpaired("no partner (or more than the last frame had)");
       I.cur[i].vest = !b.up && b.vpos_n == 4 && !b.verts.empty() && b.vb_op != UINT32_MAX;  // (interp_fit_view)
@@ -6850,11 +7018,37 @@ bool interp_pair_frame() {
     if (!vchanged && b.verts.empty() && !a.verts.empty() && a.vstride == b.vstride && a.vpos == b.vpos &&
         a.vpos_n == b.vpos_n)
       I.cur[i].verts = std::move(I.prev[ai].verts);
-    bool jump = false, old_jump = false, differs = false;
+    bool jump = false, old_jump = false, differs = false, blends = false;
     const uint32_t regs = b.bytes / 16;
     std::string why_jump;  // (debug 2: the register and the rule)
+    std::string why_newer;  // (debug 2/5: the matrices left as the newer frame has them)
+    InterpDraw& wd = I.cur[i];
+    const bool each = b.arrays.n && REXCVAR_GET(gpu_native_interp_each_matrix);
     for (uint32_t r = 0; r < regs && !(jump && (old_jump || !dbg3)); ++r) {
       const bool declared = b.declares(r);  // (one it doesn't: whatever an earlier draw left there)
+      // A matrix of an array (a model's MatWorld) is judged on its own: one that turned or stepped
+      // (any row) is left whole as the newer frame has it, and the draw is blended without it - past the
+      // matrices a model fills are an earlier model's (the gun's in one frame, a far prop's in the last
+      // when a turn changed the order: Villa's windmill, 2026-12-20). If nothing else in the draw
+      // blends, it jumped (a model that moved on its own, a cut) as before.
+      uint32_t first = 0, k = 0;
+      // (An array's first matrix is the model's own - its root: one that jumps makes the draw a jump, as
+      // before, by the rule below; the others are carried with it in the replay, interp_carry_matrices.)
+      if (each && declared && b.arrays.find(r, &first, &k) && r == first && first + k <= regs &&
+          !b.arrays.is_first(first)) {
+        bool leap = false;
+        for (uint32_t q = first; q < first + k && !leap; ++q) {
+          const RegChange::Kind kk = interp_reg_change(a, b, q, regs).kind;
+          leap = kk == RegChange::Turn || kk == RegChange::Step;
+        }
+        if (leap) {
+          for (uint32_t q = first; q < first + k; ++q) wd.newer[q >> 6] |= 1ull << (q & 63);
+          ++wd.newer_n;
+          if (dbg && wd.newer_n <= 6) why_newer += fmt::format(" c{}", first);
+          r = first + k - 1;
+          continue;
+        }
+      }
       if (!declared && !dbg3) continue;
       const RegChange rc = interp_reg_change(a, b, r, regs);
       if (rc.kind == RegChange::Same) continue;
@@ -6872,14 +7066,40 @@ bool interp_pair_frame() {
           why_jump = fmt::format(" c{} by {}: d {:.1f} m {:.1f} dw {:.1f} ({:.2f} {:.2f} {:.2f} {:.2f} -> {:.2f} {:.2f} {:.2f} {:.2f})",
                                  r, rc.kind == RegChange::Turn ? "turn" : "step", rc.d, rc.m, rc.dw, pa[0], pa[1], pa[2],
                                  pa[3], pb[0], pb[1], pb[2], pb[3]);
+          if (debug == 5)  // (the registers around it, both frames: which matrix, and what changed)
+            for (uint32_t q = r >= 6 ? r - 6 : 0; q < regs && q <= r + 6; ++q)
+              why_jump += fmt::format("\n    c{}{} {:9.4f} {:9.4f} {:9.4f} {:10.2f} -> {:9.4f} {:9.4f} {:9.4f} {:10.2f}", q,
+                                      b.declares(q) ? " " : "*", a.c[q * 4], a.c[q * 4 + 1], a.c[q * 4 + 2],
+                                      a.c[q * 4 + 3], b.c[q * 4], b.c[q * 4 + 1], b.c[q * 4 + 2], b.c[q * 4 + 3]);
         }
       }
+      if (rc.kind == RegChange::Blend) blends = true;
       if (rc.kind != RegChange::Snap) {
         if (rc.m > 1e-6f) max_turn = std::max(max_turn, rc.d / rc.m);
         max_move = std::max(max_move, rc.dw);
       }
     }
     if (old_jump) ++old_jumped;
+    if (wd.newer_n && debug == 5 && b.arrays.n) {  // (the array from its start: the model's own, then what follows)
+      uint32_t last = 0;
+      for (uint32_t q = 0; q < regs && q < 256; ++q)
+        if ((wd.newer[q >> 6] >> (q & 63)) & 1) last = q;
+      for (uint32_t q = b.arrays.base[0]; q < regs && q <= last + 3 && q < uint32_t(b.arrays.base[0]) + 48; ++q)
+        why_newer += fmt::format("\n    c{}{} {:9.4f} {:9.4f} {:9.4f} {:10.2f} -> {:9.4f} {:9.4f} {:9.4f} {:10.2f}", q,
+                                 ((wd.newer[q >> 6] >> (q & 63)) & 1) ? "n" : " ", a.c[q * 4], a.c[q * 4 + 1],
+                                 a.c[q * 4 + 2], a.c[q * 4 + 3], b.c[q * 4], b.c[q * 4 + 1], b.c[q * 4 + 2], b.c[q * 4 + 3]);
+    }
+    if (wd.newer_n) {
+      if (!jump && !blends) {  // (every change a jump: the model moved on its own, or a cut)
+        jump = true;
+        ++jumps_turn;
+        if (dbg) why_jump = fmt::format(" {} matrices turned or stepped, nothing else changed:{}", wd.newer_n, why_newer);
+      } else if (!jump) {
+        ++I.newer_mats;
+        I.newer_mat_n += wd.newer_n;
+      }
+      if (jump) wd.newer_n = 0, std::memset(wd.newer, 0, sizeof(wd.newer));
+    }
     // CPU-transformed draws: their positions (InterpDraw::verts).
     float vrms = 0;
     const VertChange vc = jump ? VertChange::None : interp_vertex_change(a, b, &vrms);
@@ -6926,14 +7146,16 @@ bool interp_pair_frame() {
                                                            : b.verts.empty() ? "this frame's not copied"
                                                                              : "another layout")
                                              : std::string(),
-                   why_jump, debug == 5 ? interp_first_vertex(b) + " was" + interp_first_vertex(a) : std::string());
+                   why_jump + (wd.newer_n ? fmt::format(" ({} matrices as the newer frame has them:{})", wd.newer_n, why_newer)
+                                          : std::string()),
+                   debug == 5 ? interp_first_vertex(b) + " was" + interp_first_vertex(a) : std::string());
     if (jump) { ++jumped; continue; }
     {  // its change, for the next frame's pairing (interp_distance; a jump leaves it unknown)
       InterpDraw& w = I.cur[i];
       w.vn = uint32_t(std::min<size_t>(w.c.size(), InterpDraw::kMatchFloats));
       for (uint32_t j = 0; j < w.vn; ++j) {
         const float d = w.c[j] - a.c[j];
-        w.v[j] = std::isfinite(d) ? d : 0.0f;
+        w.v[j] = std::isfinite(d) && !((w.newer[(j >> 2) >> 6] >> ((j >> 2) & 63)) & 1) ? d : 0.0f;
       }
     }
     if (differs || vc == VertChange::Blend) I.pairs.emplace_back(i, ai);
@@ -6998,27 +7220,49 @@ bool interp_pair_frame() {
   return true;
 }
 
-// The real frame's colour resolves copied (save) before the first replay, and back (!save) after each
-// replay, in list l: the replays rewrite them, and the next real frame may sample them.
-void interp_keep_resolves(RenderCommandList* l, bool save) {
+// The real frame's colour resolves copied (kKeepSave) before the first replay, and back (kKeepRestore)
+// after each replay, in list l: the replays rewrite them, and the next real frame may sample them.
+// kKeepLast, before each replay: the last frame's copy back into those this frame read from an earlier
+// frame (Interp::fed), where it has one (saved the frame before).
+enum { kKeepSave, kKeepRestore, kKeepLast };
+void interp_keep_resolves(RenderCommandList* l, int mode) {
   Interp& I = g_interp;
+  const bool save = mode == kKeepSave;
   for (const Interp::Written& w : I.written) {
     Interp::Saved* s = nullptr;
     for (auto& e : I.saved)
       if (e.tex == w.tex) { s = &e; break; }
     if (!s) {
       if (!save) continue;
-      I.saved.push_back({w.tex, nullptr, 0, 0});
+      I.saved.push_back({w.tex, nullptr, nullptr, 0, 0});
       s = &I.saved.back();
     }
+    if (mode == kKeepLast &&
+        (!s->prev_ok || !s->prev || std::find(I.fed.begin(), I.fed.end(), w.tex) == I.fed.end() ||
+         !REXCVAR_GET(gpu_native_interp_last_picture)))
+      continue;
     if (save && (!s->copy || s->w != w.w || s->h != w.h)) {
       if (s->copy) g.retired_textures.push_back({g.frames, std::move(s->copy), 0});
+      if (s->prev) g.retired_textures.push_back({g.frames, std::move(s->prev), 0});
       s->copy = g.device->createTexture(RenderTextureDesc::Texture2D(w.w, w.h, 1, kSceneFormat));
       s->w = w.w;
       s->h = w.h;
+      s->frame = UINT64_MAX;
     }
     if (!s->copy || s->w != w.w || s->h != w.h) continue;
-    RenderTexture* from = save ? w.tex : s->copy.get();
+    if (save) {  // the copy saved the frame before becomes the last frame's (made the first time it's read)
+      s->prev_ok = false;
+      if (s->frame != UINT64_MAX && s->frame + 1 == g.frames && std::find(I.fed.begin(), I.fed.end(), w.tex) != I.fed.end() &&
+          REXCVAR_GET(gpu_native_interp_last_picture)) {
+        if (!s->prev) s->prev = g.device->createTexture(RenderTextureDesc::Texture2D(w.w, w.h, 1, kSceneFormat));
+        if (s->prev) {
+          std::swap(s->copy, s->prev);
+          s->prev_ok = true;
+        }
+      }
+      s->frame = g.frames;
+    }
+    RenderTexture* from = save ? w.tex : mode == kKeepLast ? s->prev.get() : s->copy.get();
     RenderTexture* to = save ? s->copy.get() : w.tex;
     l->barriers(RenderBarrierStage::COPY, {RenderTextureBarrier(from, RenderTextureLayout::COPY_SOURCE),
                                            RenderTextureBarrier(to, RenderTextureLayout::COPY_DEST)});
@@ -7026,6 +7270,15 @@ void interp_keep_resolves(RenderCommandList* l, bool save) {
     l->barriers(RenderBarrierStage::GRAPHICS, {RenderTextureBarrier(from, RenderTextureLayout::SHADER_READ),
                                                RenderTextureBarrier(to, RenderTextureLayout::SHADER_READ)});
   }
+  if (save)  // copies of resolves not written for 600 frames (a texture replaced: Render Scale, the window's size)
+    for (size_t e = 0; e < I.saved.size();) {
+      Interp::Saved& s = I.saved[e];
+      if (s.frame != UINT64_MAX && s.frame + 600 >= g.frames) { ++e; continue; }
+      if (s.frame == UINT64_MAX && s.copy) { ++e; continue; }
+      if (s.copy) g.retired_textures.push_back({g.frames, std::move(s.copy), 0});
+      if (s.prev) g.retired_textures.push_back({g.frames, std::move(s.prev), 0});
+      I.saved.erase(I.saved.begin() + e);
+    }
 }
 
 // Replays this frame's recording into in-between frame `sub`'s list with every pair's constants
@@ -7124,6 +7377,7 @@ bool interp_replay(uint32_t sub, float alpha, uint32_t k, uint32_t* k_out = null
     std::memcpy(out, b.c.data(), b.c.size() * 4);
     for (size_t r = 0; r + 4 <= b.c.size(); r += 4) {
       if (!b.declares(uint32_t(r / 4))) continue;  // (not read by the shader)
+      if ((b.newer[r >> 8] >> ((r >> 2) & 63)) & 1) continue;  // (a matrix that jumped: the newer)
       if (std::memcmp(&a.c[r], &b.c[r], 16) == 0) continue;
       if (interp_row_zero(&a.c[r]) != interp_row_zero(&b.c[r])) continue;  // (not a matrix row: the newer, RegChange::Snap)
       for (size_t j = r; j < r + 4; ++j) {
@@ -7131,6 +7385,7 @@ bool interp_replay(uint32_t sub, float alpha, uint32_t k, uint32_t* k_out = null
         if (std::isfinite(x) && std::isfinite(y) && std::fabs(x) < 1e7f && std::fabs(y) < 1e7f) out[j] = x + (y - x) * alpha;
       }
     }
+    if (b.newer_n) I.carried += interp_carry_matrices(b, out);
     if (b.op < at_op.size()) {
       at_op[b.op] = part + at;
       op_draw[b.op] = bi;
@@ -7204,7 +7459,8 @@ bool interp_replay(uint32_t sub, float alpha, uint32_t k, uint32_t* k_out = null
   l->begin();
   const bool timed = !g_vulkan && I.gpu_times;  // (D3D12: its GPU time, for the lead, the budget and Unlimited)
   if (timed) l->writeTimestamp(I.gpu_times.get(), (s * Interp::kSubMax + sub) * 2);
-  if (sub == 0) interp_keep_resolves(l, true);
+  if (sub == 0) interp_keep_resolves(l, kKeepSave);
+  interp_keep_resolves(l, kKeepLast);
   g_interp_replaying = true;
   for (uint32_t i = 0; i < g_rec.ops.size(); ++i) {
     if (sc_draw[i] != UINT32_MAX) {  // its room's box from both frames (gpu_native_interp_room_boxes)
@@ -7242,7 +7498,7 @@ bool interp_replay(uint32_t sub, float alpha, uint32_t k, uint32_t* k_out = null
     *k_out = k;
     pd::native_vk::RecordCopy(static_cast<VulkanCommandList*>(l)->vk, static_cast<VulkanTexture*>(src)->vk, k);
     l->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(src, RenderTextureLayout::SHADER_READ));
-    interp_keep_resolves(l, false);
+    interp_keep_resolves(l, kKeepRestore);
     l->end();
     const RenderCommandList* vlists[] = {l};
     g.queue->executeCommandLists(vlists, 1, nullptr, 0, nullptr, 0, I.fences[s][sub].get());
@@ -7260,7 +7516,7 @@ bool interp_replay(uint32_t sub, float alpha, uint32_t k, uint32_t* k_out = null
   b = transition(g.out.tex[k], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
   dl->ResourceBarrier(1, &b);
   l->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(src, RenderTextureLayout::SHADER_READ));
-  interp_keep_resolves(l, false);
+  interp_keep_resolves(l, kKeepRestore);
   if (timed) {
     l->writeTimestamp(I.gpu_times.get(), (s * Interp::kSubMax + sub) * 2 + 1);
     I.timed[s] = std::max(I.timed[s], sub + 1);
@@ -7787,6 +8043,7 @@ bool interp_ensure_frames(uint32_t pictures) {
 void interp_frame_done() {
   Interp& I = g_interp;
   I.written.clear();
+  I.fed.clear();
   if (!I.on) return;
   I.prev = std::move(I.cur);
   I.cur.clear();
@@ -7811,6 +8068,9 @@ void interp_frame_done() {
                                  "draws placed a frame), {} drawn in place (another's texture taken), {:.1f} a picture with blended clip planes",
                                  I.sc_widened / 600.0, I.view_fits, I.view_fits ? double(I.view_placed) / I.view_fits : 0.0,
                                  I.in_place, I.shown ? double(I.clip_blended) / I.shown : 0.0) +
+                     fmt::format(", {:.1f} draws a frame blended with matrices that jumped ({:.1f} matrices, {:.1f} a picture "
+                                 "carried with their model)",
+                                 I.newer_mats / 600.0, I.newer_mat_n / 600.0, I.shown ? double(I.carried) / I.shown : 0.0) +
                      (I.feedback ? fmt::format(", {} frames read the last frame's picture (kept real)", I.feedback)
                                  : std::string()));
     {  // pictures made and shown, and their timing
@@ -7838,7 +8098,7 @@ void interp_frame_done() {
     }
     I.shown = I.cuts = I.bad = I.held = I.paused = I.busy = I.split = I.trimmed = I.draws = I.paired = I.blended =
         I.jumped = 0;
-    I.overflow = I.feedback = I.vblended = I.vstuck = I.voverflow = I.vswapped = I.vno_op = I.sc_widened = I.view_fits = I.view_placed = I.in_place = I.clip_blended = 0;
+    I.overflow = I.feedback = I.vblended = I.vstuck = I.voverflow = I.vswapped = I.vno_op = I.sc_widened = I.view_fits = I.view_placed = I.in_place = I.clip_blended = I.newer_mats = I.newer_mat_n = I.carried = 0;
     I.match_order = I.match_nearest = 0;
     I.replay_ms = I.pair_sum = 0;
   }
