@@ -67,7 +67,9 @@ namespace {
 // 8, 9: (a precise position output and MAD as mad(), tried for issue #25 and
 //    dropped).
 // 10: user clip planes as clip distances (c19.z, c20-c25; issue #25).
-constexpr int kTranslationVersion = 10;
+// 11: vertex shaders' texture samplers (fetch constants 16-19) read their descriptor indices
+//    from shared slots of their own (c26-c29; issue #45: the remaster's damage shader).
+constexpr int kTranslationVersion = 11;
 
 // XenosRecomp's shared definitions, prepended to every translated shader.
 constexpr char kShaderCommon[] =
@@ -204,11 +206,52 @@ void add_clip_outputs(std::string& text) {
                "\toClip0 = 1.0;\n\toClip1 = 1.0;\n");
 }
 
+// A texture sampler's descriptor indices in the shared constants are XenosRecomp's
+// uint arrays of 16 (2D at s, 3D at 16 + s, cube at 32 + s, sampler at 48 + s), so a
+// vertex shader's sampler (fetch constant 16-19) landed on the next array's first slots
+// and its sampler index on g_Booleans: the remaster's damage shader (a destroyed
+// object's crumple, from a noise texture: issue #45) read no texture at all. Those four
+// samplers get slots of their own after the clip planes: 2D at 104 + (s - 16), 3D at
+// 108, cube at 112, sampler at 116 (c26-c29), filled by the renderer (set_common_state).
+void move_vertex_samplers(std::string& text) {
+  static const std::regex vk_def(
+      R"((#define \w+_(Texture2D|Texture3D|TextureCube|Sampler)DescriptorIndex vk::RawBufferLoad<uint>\(g_PushConstants\.SharedConstants \+ )(\d+)\))");
+  static const std::regex cb_decl(R"((uint \w+_(Texture2D|Texture3D|TextureCube|Sampler)DescriptorIndex : packoffset\()c(\d+)\.([xyzw])\))");
+  auto kind_of = [](const std::string& k) { return k == "Texture2D" ? 0 : k == "Texture3D" ? 1 : k == "TextureCube" ? 2 : 3; };
+  auto moved = [](int kind, int index) {  // the uint index for XenosRecomp's, or -1 if not a vertex sampler
+    const int s = index - kind * 16;
+    return s >= 16 && s < 20 ? 104 + kind * 4 + (s - 16) : -1;
+  };
+  std::string out;
+  out.reserve(text.size());
+  size_t line = 0;
+  while (line < text.size()) {
+    size_t end = text.find('\n', line);
+    if (end == std::string::npos) end = text.size();
+    std::string l = text.substr(line, end - line);
+    std::smatch m;
+    if (std::regex_search(l, m, vk_def)) {
+      const int to = moved(kind_of(m[2].str()), std::stoi(m[3].str()) / 4);
+      if (to >= 0) l = m.prefix().str() + m[1].str() + std::to_string(to * 4) + ")" + m.suffix().str();
+    } else if (std::regex_search(l, m, cb_decl)) {
+      const int comp = int(std::string("xyzw").find(m[4].str()[0]));
+      const int to = moved(kind_of(m[2].str()), std::stoi(m[3].str()) * 4 + comp);
+      if (to >= 0)
+        l = m.prefix().str() + m[1].str() + "c" + std::to_string(to / 4) + "." + "xyzw"[to % 4] + ")" + m.suffix().str();
+    }
+    out += l;
+    if (end < text.size()) out += '\n';
+    line = end + 1;
+  }
+  text.swap(out);
+}
+
 // The HLSL the renderer needs, as GoldenEye's native/translate_shaders.ps1 makes it: the
 // spec constants and position scale/offset come from the shared constants
 // (c17.y, c18), alpha test is always compiled in (threshold 0 = off).
 std::string patch_hlsl(std::string text, bool spirv) {
   add_clip_outputs(text);
+  move_vertex_samplers(text);
   if (spirv) {
     // XenosRecomp's Vulkan side: constants through buffer addresses in push
     // constants. The same shared fields (c17.y, c18) as below, and the spec

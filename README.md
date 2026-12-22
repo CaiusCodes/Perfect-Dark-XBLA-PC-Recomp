@@ -37,6 +37,7 @@ Free and open-source.
 ### Controls & Quality of Life
 
 - **Keyboard and mouse:** raw mouse input, adjustable sensitivity and fully rebindable keys, including Mouse 4 and Mouse 5
+- **Scale with Zoom:** mouse look slows down while zoomed in, by the zoom, as the game does for a controller (on by default)
 - **Crouch keys:** hold Ctrl for the half crouch and Z for the full crouch, or choose Toggle or the original single key
 - **Mouse menu navigation:** point, click and scroll through the menus
 - **Mouse-steered gadgets:** the CamSpy, the hoverbike and the Slayer's guided rocket
@@ -47,7 +48,7 @@ Free and open-source.
 - **N64 explosions:** explosions last as long as on the N64, as in Rare's 2010 update
 - **Native PC settings menus:** Graphics, Display Interface, Keyboard & Mouse, Gamepad Controls and Start-Up pages inside the game's own Settings menu
 - **Skippable cutscenes:** with the mouse or a controller
-- **Start-up options:** leave out the Game Info screen, any of the logos and the intro film; move the "Press START" prompt into the black bar or hide it; hide the version number
+- **Start-up options:** leave out the Game Info screen, any of the logos and the intro film; move the "Press START" prompt into the black bar or hide it; hide the version number; go to the main menu when the intro film ends
 - **Subtitle options:** cut-scene subtitles centred in the black bar below the picture, and speaker colours matched in brightness for easier reading
 - **Five languages:** English, French, German, Italian and Spanish
 - **Local achievements and leaderboards:** all 20 achievements, and your own times and scores, kept on your PC
@@ -66,7 +67,7 @@ Free and open-source.
 - **Combat Simulator:** up to 8 players over LAN or Direct Connect, and up to 12 with Simulants
 - **Split-screen:** up to 4 players on one PC
 - **Co-Operative and Counter-Operative:** 2 players
-- **Cross-platform:** Windows, Linux and Steam Deck players play together, on the same version of the game; 0.9.3a and 0.9.3 also play together (Direct Connect over the internet needs UDP ports 21000, 21001 and 3076 forwarded to the host)
+- **Cross-platform:** Windows, Linux and Steam Deck players play together, on the same version of the game; 0.9.3b, 0.9.3a and 0.9.3 also play together (Direct Connect over the internet needs UDP ports 21000, 21001 and 3076 forwarded to the host)
 - **Virtual LANs:** works with Radmin VPN, ZeroTier, Tailscale and Hamachi
 - **Synchronised music:** every player hears the host's track
 

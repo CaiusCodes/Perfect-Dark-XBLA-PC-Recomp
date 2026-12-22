@@ -39,6 +39,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -515,6 +516,63 @@ void PdDabsLookAt(const std::string& which, float extra_deg, bool mirror) {
     }
     REXLOG_INFO("[dabs] test: {} {:.1f}: player at {:.0f} {:.0f} {:.0f}, theta {:.1f}", which, extra_deg, px, py, pz,
                 RdF(base, player + 0x14C));
+    return;
+  }
+  if (which.rfind("objt", 0) == 0) {
+    // "objt<type>.<n> [pitch]" (issue #45): the objects of that obj type (6 = security camera) on the
+    // active prop list, nearest first, each with its state (struct defaultobj as the N64's: flags +8,
+    // flags2 +0xC, flags3 +0x10, hidden +0x40, damage / maxdamage +0x4C / +0x4E, hidden2 +2), and the
+    // n-th faced, pitch included (+ the given degrees); n < 0 only logs.
+    int type = 0, nth = -1;
+    float dtheta_extra = 0.0f;  // "objt6.0,<deg>": that much more heading (aim sweeps)
+    std::sscanf(which.c_str() + 4, "%d.%d", &type, &nth);
+    if (const size_t comma = which.find(','); comma != std::string::npos) dtheta_extra = float(std::atof(which.c_str() + comma + 1));
+    int list_off = -1;
+    auto reaches = [&](uint32_t head) {
+      int k = 0;
+      for (uint32_t q = head; Plausible(q) && k < 4000; q = Rd32(base, q + 0x20), ++k)
+        if (q == pprop) return true;
+      return false;
+    };
+    for (int off = 0x300; off < 0x1000 && list_off < 0; off += 4)
+      if (Plausible(Rd32(base, kGVars + off)) && reaches(Rd32(base, kGVars + off))) list_off = off;
+    std::vector<std::pair<float, uint32_t>> found;
+    std::map<int, int> histogram;  // "objt0": how many of each obj type
+    uint32_t p = list_off >= 0 ? Rd32(base, kGVars + list_off) : 0;
+    for (int k = 0; Plausible(p) && k < 4000; ++k, p = Rd32(base, p + 0x20)) {
+      if (base[p] != 1) continue;
+      const uint32_t obj = Rd32(base, p + 4);
+      if (Plausible(obj)) ++histogram[base[obj + 3]];
+      if (!Plausible(obj) || base[obj + 3] != type) continue;
+      const float dx = RdF(base, p + 8) - px, dy = RdF(base, p + 12) - py, dz = RdF(base, p + 16) - pz;
+      found.emplace_back(std::sqrt(dx * dx + dy * dy + dz * dz), p);
+    }
+    std::sort(found.begin(), found.end());
+    if (type == 0) {
+      std::string h;
+      for (const auto& [t, count] : histogram) h += fmt::format(" {:02X}:{}", t, count);
+      REXLOG_INFO("[dabs] test: objt types on the active list:{}", h);
+    }
+    REXLOG_INFO("[dabs] test: objt {}: {} on the active list, player at {:.0f} {:.0f} {:.0f}", type, found.size(), px, py, pz);
+    for (size_t i = 0; i < found.size() && i < 12; ++i) {
+      const uint32_t q = found[i].second, obj = Rd32(base, q + 4);
+      REXLOG_INFO("[dabs] test:   obj {} at {:.0f} units: {:.1f} {:.1f} {:.1f}, prop {:08X} flags {:02X}, obj {:08X} model {:08X} "
+                  "flags {:08X} {:08X} {:08X} hidden {:08X} hidden2 {:02X} damage {} / {}",
+                  i, found[i].first, RdF(base, q + 8), RdF(base, q + 12), RdF(base, q + 16), q, base[q + 1], obj,
+                  Rd32(base, obj + 0x18), Rd32(base, obj + 8), Rd32(base, obj + 0xC), Rd32(base, obj + 0x10),
+                  Rd32(base, obj + 0x40), base[obj + 2], int16_t(Rd16(base, obj + 0x4C)), int16_t(Rd16(base, obj + 0x4E)));
+    }
+    if (nth < 0 || size_t(nth) >= found.size()) return;
+    const uint32_t q = found[size_t(nth)].second;
+    const float dx = RdF(base, q + 8) - px, dy = RdF(base, q + 12) - py, dz = RdF(base, q + 16) - pz;
+    float theta = std::atan2(-dx, dz) * 57.29578f + dtheta_extra;
+    while (theta < 0.0f) theta += 360.0f;
+    while (theta >= 360.0f) theta -= 360.0f;
+    const float verta = std::atan2(dy, std::sqrt(dx * dx + dz * dz)) * 57.29578f + extra_deg;
+    WrF(base, player + 0x14C, theta);
+    WrF(base, player + 0x15C, std::clamp(verta, -89.0f, 89.0f));
+    REXLOG_INFO("[dabs] test: objt {} {} at {:.0f} units (dy {:.0f}): theta {:.1f}, verta {:.1f}", type, nth, found[size_t(nth)].first,
+                dy, theta, verta);
     return;
   }
   if (which.rfind("door", 0) == 0) {

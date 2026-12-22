@@ -191,8 +191,15 @@ CHANGING KEYS
   says "Press a key...", press the key, mouse button (the side buttons too:
   Mouse 4 and Mouse 5) or mouse wheel you want.
   Esc cancels. If the key already belongs to another action, the two swap.
-  Changes apply at once and are saved. Mouse Sensitivity, Invert Look and
-  Crouch Keys are on the same page. Esc, F4, F7 and F9 are reserved and cannot be bound.
+  Changes apply at once and are saved. Mouse Sensitivity, Invert Look,
+  Scale with Zoom and Crouch Keys are on the same page. Esc, F4, F7 and F9 are
+  reserved and cannot be bound.
+
+  Scale with Zoom (On by default) slows mouse look while you are zoomed in, by
+  as much as the zoom: half speed at 2x, a quarter at 4x (the sniper rifle's
+  first step), the same way the game slows a controller's aim. Off keeps the
+  same mouse speed at every zoom. In network matches the mouse keeps the same
+  speed at every zoom either way.
 
 DISPLAY
   Help & Options > Settings has these pages:
@@ -293,8 +300,10 @@ DISPLAY
   starts the game); Show Version (On or Off)
   is the version number in the film's corner. Game Info Screen, Rare Logo,
   Microsoft Logo, 4J Studios Logo, Perfect Dark Logo and Intro Film (each On
-  or Off) leave out that screen when the game starts. Every row starts as the
-  game shipped.
+  or Off) leave out that screen when the game starts. After Intro Film: Loop
+  plays the logos and the film again when the film ends and nobody has pressed
+  a button, as the Xbox 360 did; Main Menu goes to the main menu instead.
+  Every row starts as the game shipped.
 
   Bodies Stay (Settings > Display Interface, Off or On, starts Off) keeps the
   bodies of the guards you defeat in the solo missions and co-op, instead of

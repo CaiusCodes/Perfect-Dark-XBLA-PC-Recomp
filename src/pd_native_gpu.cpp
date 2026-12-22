@@ -139,7 +139,8 @@ REXCVAR_DEFINE_INT32(gpu_native_trace_uv_id, 0, "GPU",
 REXCVAR_DEFINE_BOOL(gpu_native_debug_layer, false, "GPU",
                     "Native renderer test: enable the D3D12 debug layer and log its messages");
 REXCVAR_DEFINE_INT32(gpu_native_trace_frame, 0, "GPU",
-                     "Native renderer test: log every draw, clear, resolve and target change of this frame (0 = off)");
+                     "Native renderer test: log every draw, clear, resolve and target change of this frame (0 = off; "
+                     "-n = n frames from when it is set)");
 REXCVAR_DEFINE_INT32(gpu_native_trace_count, 1, "GPU",
                      "Native renderer test: how many frames gpu_native_trace_frame traces, from that frame on");
 REXCVAR_DEFINE_BOOL(gpu_native_dump_textures, false, "GPU",
@@ -294,7 +295,8 @@ REXCVAR_DEFINE_INT32(gpu_native_interp_debug, 0, "GPU",
                      "Frame interpolation test: 1 = show only the in-between frames (screenshots see them), "
                      "2 = log every pairing decision of the next frame, 3 = a line per frame (pairs, cuts), "
                      "4 = 3 and a line per draw that jumped (not blended), every frame, 5 = 3 and a line per draw "
-                     "(with its first vertex), every frame");
+                     "(with its first vertex), every frame, 6 = the sky's vertices as kept each frame and blended in each "
+                     "in-between picture, and why it wasn't");
 REXCVAR_DEFINE_BOOL(gpu_native_interp_clip_planes, true, "GPU",
                     "Frame interpolation: blend the game's user clip planes (a door cut at its wall) in the in-between "
                     "pictures with the draw; off = the newer frame's planes: in a quick turn or strafe, a strip along an "
@@ -308,6 +310,11 @@ REXCVAR_DEFINE_BOOL(gpu_native_interp_each_matrix, true, "GPU",
   "left as the newer frame has it and the rest of the model blends; off = the whole model is drawn as the newer frame has it "
   "(Villa's windmill: the matrices past its own two are an earlier model's, and a turn that changed the drawing order made "
   "them jump, so the windmill slid against the hills in a turn)");
+REXCVAR_DEFINE_BOOL(gpu_native_interp_up_sky, true, "GPU",
+                    "Frame interpolation: the sky (its clouds and the fill under the horizon, drawn with vertices given "
+                    "with the draw, in both looks) blends its vertices, positions and texture coordinates, in the "
+                    "in-between pictures; off = drawn as the newer frame has it, so its clouds step at 60 in a turn "
+                    "(most seen with the N64 textures)");
 REXCVAR_DEFINE_BOOL(gpu_native_interp_keep_verts, true, "GPU",
                     "Frame interpolation: keep each vertex-cache entry's decoded vertices, so a draw whose vertices "
                     "were cached still blends when no copy came from the last frame (after a frame that made no "
@@ -510,6 +517,7 @@ struct HostShader {
   std::unordered_map<uint16_t, uint32_t> strides;  // fetch slot -> stride in bytes
   uint64_t hash = 0;
   bool missing = false;
+  uint8_t vtex = 0;  // vertex shaders: the texture samplers it declares (bit n = fetch constant 16 + n)
 };
 
 struct TextureJob;
@@ -1077,6 +1085,9 @@ struct InterpDraw {
   // by the pairing only when the last frame's partner can't pass its copy on.
   std::shared_ptr<const std::vector<uint8_t>> kept;
   uint32_t vstride = 0, vpos = 0, vpos_n = 0;  // bytes a vertex, the position's offset in it, its floats (3-4)
+  // The sky (UP draws, gpu_native_interp_up_sky): every float of its vertices blends, bit n = the
+  // vertex's dword n (positions and texture coordinates: the clouds move by theirs); 0 = the position only.
+  uint32_t vfmask = 0;
   uint32_t vb_op = UINT32_MAX;  // index in g_rec.ops of its setVertexBuffers
   bool vblend = false;          // (pairing) its positions are blended with its partner's
   // Its scissor as the game set it (the window scissor: the box of the doorway a room is seen through)
@@ -1477,6 +1488,10 @@ inline bool recording_trace() { return REXCVAR_GET(gpu_native_trace_new_resolves
 inline bool tracing() {
   if (recording_trace()) return true;
   const int32_t f = REXCVAR_GET(gpu_native_trace_frame);
+  if (f < 0) {  // -n: n frames from now (set through the test pipe mid-run)
+    rex::cvar::SetFlagByName("gpu_native_trace_frame", std::to_string(int64_t(g.frames) + 1 - f));
+    return false;
+  }
   return f > 0 && g.frames + 1 >= uint64_t(f) && g.frames + 1 < uint64_t(f) + uint64_t(std::max(1, REXCVAR_GET(gpu_native_trace_count)));
 }
 void trace_line(std::string s) {
@@ -1502,6 +1517,7 @@ uint32_t g_spec_bits = 2;
 // (<id>-reflect, HANDOVER 4dw), and those decisions by part (vertex layout, texture, pack).
 bool g_draw_matte = false;
 std::unordered_map<uint64_t, bool> g_reflect_parts;
+uint8_t g_vs_vtex = 0;  // the current draw's vertex shader's texture samplers (HostShader::vtex)
 uint32_t g_vs_cb_bytes = 4096, g_ps_cb_bytes = 3584;  // what the current draw's shaders read  // shared c17.y: bit 0 R11G11B10 normals, bit 1 alpha test
 
 std::wstring exe_dir() {
@@ -2547,6 +2563,28 @@ bool declared_float_regs(const std::vector<uint8_t>& blob, uint64_t (&mask)[4], 
   return true;
 }
 
+// A vertex shader's texture samplers, from its constant table (register set 3): bit n =
+// sampler n, which D3D binds as fetch constant 16 + n (D3DVERTEXTEXTURESAMPLER0 + n). The
+// remaster's damage shader (a destroyed object's crumple) samples a noise texture there
+// (issue #45).
+uint8_t vertex_texture_samplers(const std::vector<uint8_t>& blob) {
+  auto be32 = [&](size_t o) { return __builtin_bswap32(*reinterpret_cast<const uint32_t*>(&blob[o])); };
+  auto be16 = [&](size_t o) { return uint16_t(blob[o] << 8 | blob[o + 1]); };
+  if (blob.size() < 36) return 0;
+  const size_t table = size_t(be32(16)) + 4;
+  if (table + 28 > blob.size()) return 0;
+  const uint32_t count = be32(table + 12), info = be32(table + 16);
+  if (count > 1024 || table + size_t(info) + size_t(count) * 20 > blob.size()) return 0;
+  uint8_t mask = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const size_t c = table + info + size_t(i) * 20;
+    if (be16(c + 4) != 3) continue;  // RegisterSet::Sampler
+    const uint32_t reg = be16(c + 6), n = std::max<uint32_t>(1, be16(c + 8));
+    for (uint32_t r = reg; r < reg + n && r < 4; ++r) mask |= uint8_t(1u << r);
+  }
+  return mask;
+}
+
 // Vertex shaders registered with XGRegisterVertexShader carry their own vertex
 // fetch: each vertex element (usage, index, microcode address) points at a
 // vfetch instruction giving the fetch constant slot, offset, stride and format
@@ -2672,6 +2710,8 @@ RenderShader* host_shader(uint32_t object, bool vertex) {
   if (vertex) {
     parse_vertex_inputs(blob, hs);
     hs.container = blob;
+    hs.vtex = vertex_texture_samplers(blob);
+    if (hs.vtex) REXKRNL_INFO("PDNATIVE vs {:016X} samples textures (vertex samplers {:X})", hs.hash, hs.vtex);
     std::string names;
     if (!declared_float_regs(blob, hs.regs, &names, &hs.arrays))
       REXKRNL_WARN("PDNATIVE vs {:016X}: no constant table read (Frame Smoothing looks at every register)", hs.hash);
@@ -5344,6 +5384,16 @@ void set_common_state(uint32_t dev) {
     sh[32 + s] = cube && sh[s] ? sh[s] : g.white_cube_slot;
     sh[48 + s] = sampler_slot(dev, s, g_textures[s]);  // sampler descriptor index
   }
+  // A vertex shader's samplers (fetch constants 16-19): their own slots, 2D at 104 + n, cube at
+  // 112 + n, sampler at 116 + n (pd_native_shaders.cpp move_vertex_samplers; issue #45).
+  for (uint32_t n = 0; n < 4; ++n) {
+    if (!(g_vs_vtex >> n & 1)) continue;
+    const uint32_t t = g_textures[16 + n];
+    sh[104 + n] = texture_slot(t);
+    const bool cube = t && !g.resolved.count(t) && ((g32(t + 48) >> 9) & 3) == 3;
+    sh[112 + n] = cube && sh[104 + n] ? sh[104 + n] : g.white_cube_slot;
+    sh[116 + n] = sampler_slot(dev, 16 + n, t);
+  }
   // Alpha test: the translated pixel shaders clip(alpha - threshold); only
   // GREATER / GREATER_EQUAL tests map onto that, others draw untested.
   const DrawState st = read_state(dev);
@@ -5941,9 +5991,13 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
   }
   // Textures first (their uploads may flush the ring), then room for this
   // draw's vertices, indices and constants in one go.
-  for (uint32_t s = 0; s < 16; ++s) texture_slot(g_textures[s], true);
-  for (uint32_t s = 0; s < 16; ++s)
-    if (texture_pending(g_textures[s])) { ++g.skipped; ++g.skip_reason[6]; return; }
+  // (and a vertex shader's own samplers, 16-19, only when it declares them: those slots keep
+  // whatever the last such draw set)
+  const uint8_t vtex = g.shaders[vs_obj].vtex;
+  for (uint32_t s = 0; s < 20; ++s)
+    if (s < 16 || (vtex >> (s - 16) & 1)) texture_slot(g_textures[s], true);
+  for (uint32_t s = 0; s < 20; ++s)
+    if ((s < 16 || (vtex >> (s - 16) & 1)) && texture_pending(g_textures[s])) { ++g.skipped; ++g.skip_reason[6]; return; }
   ensure_room(uint64_t(host_stride) * vcount + uint64_t(icount) * 4 + 16384);
   // Static geometry is decoded once and kept in a GPU buffer, found again by
   // the draw's layout and source range and checked against an xxHash of the
@@ -6151,6 +6205,7 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
                                       ps, els, topo);
   if (!pipe) { ++g.skipped; ++g.skip_reason[5]; return; }
   g_vs_cb_bytes = g.shaders[vs_obj].cb_bytes;
+  g_vs_vtex = g.shaders[vs_obj].vtex;
   g_ps_cb_bytes = g.shaders[g32(dev + kDevPixelShader)].cb_bytes;
   if (g_interp.on) {  // frame interpolation: what pairs this draw with the last frame's
     g_interp.next = {};
@@ -6193,6 +6248,59 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
         }
         break;
       }
+    // The sky (sky_render's, kept by the remaster, both looks; most seen with the N64 textures):
+    // UP quads whose positions and texture coordinates the CPU works out from the camera each
+    // frame - pixel shader 72FDA177FAA21303 the clouds (corners at the screen's top and at the
+    // horizon, w 6600 and 209000; their texture coordinates move thousands a frame at the horizon
+    // in a turn, and drift a step a frame), 584DF41CC4FD5B09 screen-space fills (the part under the
+    // horizon; the title's background). UP draws kept no vertices, so in the in-between pictures the
+    // sky was drawn as the newer frame has it and its clouds stepped at 60 in a turn (HANDOVER 4ev,
+    // 4fa). Their vertices are kept now (decoded into the ring like any UP draw's) with a hash of them
+    // for the pairing, and every float in them blends (InterpDraw::vfmask). Only these two shaders:
+    // the HUD's look-alike UP quads (about 20 a frame) stay as they are.
+    if (up_data && !rects && vcount && host_stride <= 128 && REXCVAR_GET(gpu_native_interp_up_sky) &&
+        (g_interp.next.ps == 0x72FDA177FAA21303ull || g_interp.next.ps == 0x584DF41CC4FD5B09ull)) {
+      uint32_t mask = 0;
+      size_t pos = els.size();
+      for (size_t e = 0; e < els.size(); ++e) {
+        if (hfmts[e].kind != HostKind::kF32 && hfmts[e].kind != HostKind::kRecord) continue;
+        for (uint32_t w = 0; w < hfmts[e].size / 4; ++w) mask |= 1u << (hoffsets[e] / 4 + w);
+        if (pos == els.size() && els[e].usage == 0 && els[e].index == 0 &&
+            (hfmts[e].kind == HostKind::kRecord || hfmts[e].size == 12))
+          pos = e;
+      }
+      if (pos < els.size()) {
+        g_interp.next.verts.assign(g.upload_ptr + voff, g.upload_ptr + voff + vbytes);
+        g_interp.next.vdata = XXH3_64bits(g_interp.next.verts.data(), g_interp.next.verts.size()) | 1;
+        g_interp.next.vstride = host_stride;
+        g_interp.next.vpos = hoffsets[pos];
+        g_interp.next.vpos_n = hfmts[pos].size / 4;
+        g_interp.next.vfmask = mask;
+        if (REXCVAR_GET(gpu_native_interp_debug) == 6) {  // (each frame's sky vertices as kept)
+          std::string fs;
+          for (uint32_t v = 0; v < vcount && v < 6; ++v) {
+            fs += " |";
+            for (uint32_t w = 0; w * 4 < host_stride; ++w) {
+              if (!(mask >> w & 1)) continue;
+              float f;
+              std::memcpy(&f, &g_interp.next.verts[v * host_stride + w * 4], 4);
+              fs += fmt::format(" {:.4f}", f);
+            }
+          }
+          REXKRNL_INFO("PDNATIVE sky capture frame {} ps {:016X} n {}:{}", g.frames, g_interp.next.ps, vcount, fs);
+        }
+        static bool logged = false;
+        if (!logged) {
+          logged = true;
+          std::string lay;
+          for (size_t e = 0; e < els.size(); ++e)
+            lay += fmt::format(" [usage {} index {} at {} size {} kind {}]", els[e].usage, els[e].index, hoffsets[e],
+                               hfmts[e].size, int(hfmts[e].kind));
+          REXKRNL_INFO("PDNATIVE frame rate: the sky's vertices blend (ps {:016X}, {} vertices, stride {}:{})",
+                       g_interp.next.ps, vcount, host_stride, lay);
+        }
+      }
+    }
     uint32_t vph = 0x811C9DC5u;  // (FNV-1a over the viewport's x, y, width, height as the game set them)
     for (uint32_t i = 0; i < 4; ++i) vph = (vph ^ g32(dev + kDevViewport + i * 4)) * 0x01000193u;
     g_interp.next.vp = vph;
@@ -6220,6 +6328,10 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
         if (c.detail >= 0) tex += fmt::format("+detail:{}", c.detail);
       }
     }
+    for (uint32_t n = 0; n < 4; ++n)  // the vertex shader's own samplers (16-19)
+      if (g_vs_vtex >> n & 1)
+        tex += fmt::format(" vs s{}={:08X}->{} sampler {}", 16 + n, g_textures[16 + n], texture_slot(g_textures[16 + n]),
+                           sampler_slot(dev, 16 + n, g_textures[16 + n]));
     NTRACE("draw#{} prim {} n {} verts {} vs {:016X} ps {:016X} z {}{} f{} cull {} blend {} {}/{}/{} mask {:X} at {} {}{}",
            g.draws, prim, count, vcount, g.shaders[vs_obj].hash, g.shaders[g32(dev + kDevPixelShader)].hash,
            st.z_enable, st.z_write ? "w" : "", st.z_func, st.cull, st.blend, st.src, st.dst, st.op, st.write_mask,
@@ -6957,7 +7069,7 @@ bool interp_pair_frame() {
   uint32_t vblend_n = 0, vstuck_n = 0;  // pairs with their vertices blended, with new ones that can't be
   float max_turn = 0, max_move = 0;  // (the largest row change and translation step, for debug 3)
   const int32_t debug = REXCVAR_GET(gpu_native_interp_debug);
-  const bool dbg = debug == 2 || debug == 4 || debug == 5;  // a line per draw (4: jumped ones only, every frame)
+  const bool dbg = debug == 2 || debug == 4 || debug == 5 || debug == 6;  // a line per draw (4: jumped ones only, every frame)
   if (debug == 2) rex::cvar::SetFlagByName("gpu_native_interp_debug", "0");  // (one frame)
   I.dump_replay = debug == 2;
   // Debug 3 and 4 also count what the rule before 2026-12-08 would have said (any step over 300 units).
@@ -7104,6 +7216,18 @@ bool interp_pair_frame() {
     float vrms = 0;
     const VertChange vc = jump ? VertChange::None : interp_vertex_change(a, b, &vrms);
     if (vc == VertChange::Blend) I.cur[i].vmoved = vrms;
+    if (b.vfmask && debug == 6 && (jump || (vc != VertChange::Blend && vc != VertChange::None))) {  // (the sky not blended)
+      std::string vs;
+      for (size_t v = 0; v * b.vstride < b.verts.size() && v * b.vstride < a.verts.size(); ++v) {
+        float pa[4], pb[4];
+        std::memcpy(pa, &a.verts[v * b.vstride + b.vpos], 16);
+        std::memcpy(pb, &b.verts[v * b.vstride + b.vpos], 16);
+        vs += fmt::format(" ({:.0f} {:.0f} {:.0f} {:.0f})>({:.0f} {:.0f} {:.0f} {:.0f})", pa[0], pa[1], pa[2], pa[3], pb[0],
+                          pb[1], pb[2], pb[3]);
+      }
+      REXKRNL_INFO("PDNATIVE interp sky ps {:016X} not blended: {} (moved {:.3f}; constants: {}):{}", b.ps,
+                   vc == VertChange::Jump ? "vertices jumped" : vc == VertChange::Stuck ? "stuck" : "-", vrms, why_jump, vs);
+    }
     // The same, when the look-alike's vertices weren't kept (a vertex-cache hit): a flat draw (a menu's)
     // standing still in the last frame and over a tenth of its size away in this one was swapped, not
     // moved (a dialog's opening grows it a little each frame). Both only in the menus (the game's clock
@@ -7326,6 +7450,35 @@ bool interp_replay(uint32_t sub, float alpha, uint32_t k, uint32_t* k_out = null
         uint8_t* vout = I.verts_ptr + vpart + vat;
         std::memcpy(vout, b.verts.data(), b.verts.size());
         const size_t n = b.verts.size() / b.vstride;
+        // The sky's texture coordinates: the game keeps them small by moving them a whole 4096
+        // (the texture's repeat) now and then, all of a quad's vertices together (the clouds' drift
+        // does it about every 68 s). Measured at the vertex nearest the camera (the smallest w: those
+        // at the horizon, w hundreds of times larger, move thousands a frame in a turn), and every
+        // vertex blended as if it hadn't (the in-between picture then shows the texture where the
+        // older frame has it, 4096 on).
+        float wrap[32] = {};
+        if (b.vfmask) {
+          size_t near_v = 0;
+          if (b.vpos_n == 4) {
+            float best = INFINITY;
+            for (size_t v = 0; v < n; ++v) {
+              float w;
+              std::memcpy(&w, &b.verts[v * b.vstride + b.vpos + 12], 4);
+              if (std::fabs(w) < best) best = std::fabs(w), near_v = v;
+            }
+          }
+          for (uint32_t w = 0; w < 32 && w * 4 < b.vstride; ++w) {
+            if (!(b.vfmask >> w & 1)) continue;
+            float fa, fb;
+            std::memcpy(&fa, &a.verts[near_v * b.vstride + w * 4], 4);
+            std::memcpy(&fb, &b.verts[near_v * b.vstride + w * 4], 4);
+            const float k = std::round((fb - fa) / 4096.0f);
+            if (k != 0 && std::fabs(fb - fa - k * 4096.0f) < 512.0f) wrap[w] = k * 4096.0f;
+            if (k != 0 && REXCVAR_GET(gpu_native_interp_debug) == 6)
+              REXKRNL_INFO("PDNATIVE interp sky ps {:016X} dword {}: {:.4f} > {:.4f} at vertex {}: {}", b.ps, w, fa, fb,
+                           near_v, wrap[w] != 0 ? fmt::format("wrapped by {:.0f}", wrap[w]) : std::string("a jump"));
+          }
+        }
         for (size_t v = 0; v < n; ++v) {
           const size_t o = v * b.vstride + b.vpos;
           float pa[4], pb[4];
@@ -7341,6 +7494,29 @@ bool interp_replay(uint32_t sub, float alpha, uint32_t k, uint32_t* k_out = null
           float po[4];
           for (uint32_t k = 0; k < b.vpos_n; ++k) po[k] = pa[k] + (pb[k] - pa[k]) * alpha;
           std::memcpy(vout + o, po, b.vpos_n * 4);
+          if (b.vfmask) {  // (the sky: its texture coordinates too)
+            const size_t ov = v * b.vstride;
+            for (uint32_t w = 0; w < 32 && w * 4 < b.vstride; ++w) {
+              if (!(b.vfmask >> w & 1) || (w * 4 >= b.vpos && w * 4 < b.vpos + b.vpos_n * 4)) continue;
+              float fa, fb;
+              std::memcpy(&fa, &a.verts[ov + w * 4], 4);
+              std::memcpy(&fb, &b.verts[ov + w * 4], 4);
+              const float fo = fa + (fb - wrap[w] - fa) * alpha;  // (a whole 4096 off the newer's: the same picture)
+              if (std::isfinite(fo)) std::memcpy(vout + ov + w * 4, &fo, 4);
+            }
+            if (v == 0 && REXCVAR_GET(gpu_native_interp_debug) == 6) {  // (the sky's first vertex, both frames)
+              std::string fs;
+              for (uint32_t w = 0; w * 4 < b.vstride; ++w) {
+                if (!(b.vfmask >> w & 1)) continue;
+                float fa, fb;
+                std::memcpy(&fa, &a.verts[ov + w * 4], 4);
+                std::memcpy(&fb, &b.verts[ov + w * 4], 4);
+                fs += fmt::format(" {:.4f}>{:.4f}", fa, fb);
+              }
+              REXKRNL_INFO("PDNATIVE interp sky ps {:016X} frame {} sub {} n {} alpha {:.3f}:{}", b.ps, g.frames, sub, n,
+                           alpha, fs);
+            }
+          }
           if (I.dump_replay && v == 0)
             REXKRNL_INFO("PDNATIVE interp replay draw {} (op {}, {} vertices, stride {}, position at {}): vertex 0 "
                          "{:.3f} {:.3f} {:.3f} {:.3f} -> {:.3f} {:.3f} {:.3f} {:.3f}, drawn at {:.3f} {:.3f} {:.3f} {:.3f} (alpha {:.4f})",

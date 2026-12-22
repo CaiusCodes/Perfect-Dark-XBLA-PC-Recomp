@@ -300,6 +300,16 @@ REXCVAR_DEFINE_INT32(pd_mp_facing_delay_ms, 50, "PerfectDark",
                      "it turns in steps. 100 can look smoother on a jittery internet link")
     .range(0, 200);
 
+// Scale with Zoom (issue #37): mouse look turns the view by a fixed angle per count, so a 4x
+// sniper scope turned as fast as no zoom. The game slows a controller's aim by the field of view
+// over 60 (bondmove.c, vi_get_fov_y() / 60: 2x zoom half speed, 4x a quarter); this does the
+// same for the mouse, from the player's zoom field of view (perfect_dark_app.h OnMouseLookDelta).
+// Offline play only (solo, co-op, local Combat Simulator): network matches send the mouse's turn
+// as it was, unchanged. Settings > Keyboard & Mouse.
+REXCVAR_DEFINE_BOOL(pd_zoom_look_scale, true, "PerfectDark",
+                    "Mouse look slows down while zoomed (sniper rifle, scopes, Farsight) by the same "
+                    "amount the game slows a controller: 2x zoom half speed, 4x a quarter");
+
 // Controller stick dead zones (issue #23): the game ignores each stick axis
 // up to 10000 of 32767, about 30%, which makes precise aiming hard. These
 // replace that for controllers, in percent of the stick's travel; 30 is the
@@ -1343,6 +1353,16 @@ REXCVAR_DEFINE_BOOL(pd_show_4j_logo, true, "PerfectDark",
 REXCVAR_DEFINE_BOOL(pd_show_pd_logo, true, "PerfectDark", "Start-up: the Perfect Dark logo");
 REXCVAR_DEFINE_BOOL(pd_show_intro_film, true, "PerfectDark",
                     "Start-up: the intro film with Press START (off: straight to the menus)");
+// After Intro Film (issue #46): what follows the film when nobody presses a button. The film is
+// the title demo (the N64's g_IsTitleDemo, the film word 0x8264982C: Defection's opening
+// cut-scene, stage 48); when it ends the game returns to the title (stage 90) and applies the
+// next mode the skip mode queued, 5, so the Rare logo, the other logos and the film come round
+// again (seen, `scen\i46\film-end.txt`: every 84 s, the film word counting 1, 2, 3...). A press
+// during the film queues the skip mode and clears the word (N64 lv.c), and the skip mode then
+// loads the Carrington Institute: Main Menu takes that path when the film ends.
+REXCVAR_DEFINE_BOOL(pd_intro_to_menu, false, "PerfectDark",
+                    "Start-up: when the intro film ends with no button pressed, go to the main menu "
+                    "(off: the logos and the film loop, as on the Xbox 360)");
 
 // Game Info off: the screen still waits for the game to finish loading (the legal tick's
 // other test), only not 180 ticks, and draws nothing.
@@ -1384,6 +1404,14 @@ void PdRareLogoTick(uint8_t* base) {
 // finished logo), which goes to mode 6 instead; without a press PdFourJLogoTick ends it.
 uint32_t PdTitleNextMode(uint8_t* base, uint32_t mode) {
   const uint32_t asked = mode;
+  // The film ended (the Rare logo next with the film word still set: at start-up the Rare
+  // logo's own start-up sets it, after this point).
+  auto* film = reinterpret_cast<uint32_t*>(base + 0x8264982C);
+  if (mode == 5 && *film != 0 && REXCVAR_GET(pd_intro_to_menu)) {
+    *film = 0;
+    REXLOG_INFO("[title] intro film over: to the main menu (After Intro Film)");
+    return 6;
+  }
   if (mode == 3 && !REXCVAR_GET(pd_show_mgs_logo)) mode = 4;
   if (mode == 4 && REXCVAR_GET(pd_show_4j_logo) && !REXCVAR_GET(pd_show_pd_logo) &&
       _byteswap_ulong(*reinterpret_cast<uint32_t*>(base + 0x82649830)) != 0) {

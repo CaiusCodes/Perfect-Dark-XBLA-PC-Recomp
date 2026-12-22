@@ -106,6 +106,7 @@ REXCVAR_DECLARE(bool, pd_menu_mouse);
 REXCVAR_DECLARE(bool, pd_show_version);
 REXCVAR_DECLARE(int32_t, pd_mp_facing_delay_ms);
 REXCVAR_DECLARE(int32_t, pd_deadzone_right);
+REXCVAR_DECLARE(bool, pd_zoom_look_scale);
 REXCVAR_DECLARE(int32_t, pd_deadzone_left);
 REXCVAR_DECLARE(int32_t, pd_stick_response_right);
 REXCVAR_DECLARE(int32_t, pd_stick_response_left);
@@ -4254,6 +4255,13 @@ class PerfectDarkApp : public rex::ReXApp {
     PdTwoStateHandler(ctx, kStrOff, kStrOn, &GetPcInvertLook, &SetPcInvertLook);
   }
 
+  // Scale with Zoom (issue #37): Keyboard & Mouse, under Invert Look.
+  static bool GetZoomLookScale() { return CvarOn("pd_zoom_look_scale"); }
+  static void SetZoomLookScale(bool on) { SetCvarOn("pd_zoom_look_scale", on, "Scale with Zoom"); }
+  static void PdZoomLookScaleHandler(PPCContext& ctx, uint8_t*) {
+    PdTwoStateHandler(ctx, kStrOff, kStrOn, &GetZoomLookScale, &SetZoomLookScale);
+  }
+
   static void PdGameDisplayMenuHandler(PPCContext& ctx, uint8_t*) {
     PdTwoStateHandler(ctx, kStrWindowed, kStrFullscreen, &GetPcFullscreen, &SetPcFullscreen);
   }
@@ -5041,6 +5049,18 @@ class PerfectDarkApp : public rex::ReXApp {
   static constexpr float kMouseLookDegreesPerCount = 0.08f;
   static constexpr float kMaxPitchDegrees = 85.0f;
 
+  // Scale with Zoom (issue #37, pd_zoom_look_scale): player + 0x1870 is zoominfovy, the zoom's
+  // field of view (the N64 decomp's +0x1848; this part of the XBLA's player struct sits 0x28
+  // further on): 60 unzoomed, 15 with the sniper rifle aimed at its first zoom (seen,
+  // `scen\i37\find-fov.txt`), tweened in and out by player_update_zoom. The game turns a
+  // controller's aim by the field of view over 60 (bondmove.c), so the mouse gets the same.
+  static constexpr uint32_t kZoomFovOffset = 0x1870;
+  static float ZoomLookScale(rex::memory::Memory* mem, uint32_t player) {
+    const float fov = ReadGuestF32(mem, player + kZoomFovOffset);
+    if (!std::isfinite(fov) || !(fov > 0.0f) || fov >= 60.0f) return 1.0f;
+    return std::max(fov, 1.0f) / 60.0f;
+  }
+
   // Returns the guest address of vv_theta for the live player, or 0 when there
   // is no plausible player right now (menus, loading, cutscenes).
   static uint32_t GetLivePlayerThetaAddr(rex::memory::Memory* mem) {
@@ -5137,6 +5157,8 @@ class PerfectDarkApp : public rex::ReXApp {
 
     float theta = ReadGuestF32(mem, a);
     float verta = ReadGuestF32(mem, a + 0x10);
+    // Offline only (the networked turn above is sent as it was): slower while zoomed.
+    const float look_step = REXCVAR_GET(pd_zoom_look_scale) ? step * ZoomLookScale(mem, a - kThetaOffset) : step;
 
     // TEMP_LOOK_SCAN: measure instead of guessing.
     //  - rate: how often we are actually invoked. Should track the frame rate;
@@ -5183,14 +5205,14 @@ class PerfectDarkApp : public rex::ReXApp {
     // Observed in game: increasing vv_theta turns RIGHT on screen, so mouse-right
     // (dx > 0) must add. The opposite guess made her look left when the mouse
     // went right.
-    theta += float(dx) * step;
+    theta += float(dx) * look_step;
     while (theta < 0.0f) theta += 360.0f;
     while (theta >= 360.0f) theta -= 360.0f;
 
     // Observed in game: increasing vv_verta looks UP, and screen dy is positive
     // downward, so mouse-down must subtract to look down.
     const float y_sign = GetPcInvertLook() ? 1.0f : -1.0f;
-    verta += y_sign * float(dy) * step;
+    verta += y_sign * float(dy) * look_step;
     if (verta > kMaxPitchDegrees) verta = kMaxPitchDegrees;
     if (verta < -kMaxPitchDegrees) verta = -kMaxPitchDegrees;
 
@@ -7010,6 +7032,9 @@ class PerfectDarkApp : public rex::ReXApp {
           for (uint32_t w = 0; w < 32 && off + w < bytes; w += 4) line += fmt::format(" {:08X}", ReadGuestU32(mem, addr + off + w));
           REXLOG_INFO("[test] peek {} {:08X}:{}", arg(2), addr + off, line);
         }
+      } else if (c.verb == "mlook") {  // mlook <dx> <dy>: mouse look counts, as the MnK driver passes them
+        OnMouseLookDelta(num(0, 0), num(1, 0));
+        REXLOG_INFO("[test] mlook {} {}", num(0, 0), num(1, 0));
       } else if (c.verb == "updcheck") {  // what Check for Updates would do now (HANDOVER 4dy), logged
         StartUpdateCheck();
         REXLOG_INFO("[test] updcheck: state {}", static_cast<int>(CurrentUpdateStatus().state));
@@ -8185,6 +8210,16 @@ class PerfectDarkApp : public rex::ReXApp {
       uint32_t pc_items = scratch;
       struct SpinRow { uint32_t label; uint32_t handler; };
       std::vector<SpinRow> pc_rows = {{lbl_sens, h_sens}, {lbl_invert, h_invert}};
+      // Scale with Zoom (issue #37): with the other mouse look rows.
+      {
+        const uint32_t lbl_zoom = fd->AllocateThunk(&PdOtherLabel<kOtherZoomScale>, 0);
+        const uint32_t h_zoom = fd->AllocateThunk(&PdZoomLookScaleHandler, 0);
+        if (lbl_zoom && h_zoom) {
+          pc_rows.push_back({lbl_zoom, h_zoom});
+        } else {
+          REXLOG_WARN("[menu_patch] Keyboard & Mouse: no Scale with Zoom row");
+        }
+      }
       // Crouch Keys (issue #44): Hold / Toggle / One Key, under the Crouch and Full Crouch keys it
       // sets the behaviour of (the user, 2026-12-20; it was above the bindings).
       SpinRow crouch_row{};
@@ -10872,7 +10907,8 @@ class PerfectDarkApp : public rex::ReXApp {
   // main.cpp; #40, Off asked by the user 2026-12-20), Show
   // Version (the version number in the film's corner, pd_show_version; #40), the start-up
   // screens, each On / Off (pd_show_game_info ... pd_show_intro_film and their hooks, main.cpp;
-  // #38). Display Interface > Subtitles (BuildDisplayPages): Cutscene Position (Original /
+  // #38), After Intro Film (Loop / Main Menu: the logos and the film again, as shipped, or the
+  // main menu when the film ends with no button pressed; pd_intro_to_menu, main.cpp; #46). Display Interface > Subtitles (BuildDisplayPages): Cutscene Position (Original /
   // Bottom Bar: cut-scene subtitles centred in the lower black bar, pd_subtitle_bar) and
   // Cutscene Colours (Original / Matched: the blue and the yellow at the grey's brightness,
   // pd_subtitle_colours; both main.cpp, #39). Display Interface: Crosshair (Original / Square:
@@ -10898,6 +10934,8 @@ class PerfectDarkApp : public rex::ReXApp {
     kOtherColourTitle,     // "Colour & Effects": the Graphics row and its page's title
     kOtherSubtitlesTitle,  // "Subtitles": the Display Interface row and its pages' title
     kOtherCrouchKeys,      // "Crouch Keys": Keyboard & Mouse (issue #44)
+    kOtherAfterIntro,      // "After Intro Film": Start-Up (issue #46)
+    kOtherZoomScale,       // "Scale with Zoom": Keyboard & Mouse (issue #37)
     kOtherLabelCount
   };
   enum OtherValue {
@@ -10908,6 +10946,8 @@ class PerfectDarkApp : public rex::ReXApp {
     kOtherValHold,  // Crouch Keys, in CrouchKeysMode order
     kOtherValToggle,
     kOtherValOneKey,
+    kOtherValLoop,  // After Intro Film
+    kOtherValMainMenu,
     kOtherValueCount
   };
   static inline uint32_t other_strings_ = 0;  // guest: labels, then values, 32 bytes each
@@ -10979,6 +11019,12 @@ class PerfectDarkApp : public rex::ReXApp {
   static void PdSubtitleColoursHandler(PPCContext& ctx, uint8_t*) {
     PdTwoStateHandler(ctx, OtherValue(kOtherValOriginal), OtherValue(kOtherValMatched), &GetSubtitleColours,
                       &SetSubtitleColours);
+  }
+  static bool GetIntroToMenu() { return CvarOn("pd_intro_to_menu"); }
+  static void SetIntroToMenu(bool on) { SetCvarOn("pd_intro_to_menu", on, "After Intro Film Main Menu"); }
+  static void PdAfterIntroHandler(PPCContext& ctx, uint8_t*) {
+    PdTwoStateHandler(ctx, OtherValue(kOtherValLoop), OtherValue(kOtherValMainMenu), &GetIntroToMenu,
+                      &SetIntroToMenu);
   }
   static bool GetSquareCrosshair() { return CvarOn("pd_square_crosshair"); }
   static void SetSquareCrosshair(bool on) { SetCvarOn("pd_square_crosshair", on, "Crosshair Square"); }
@@ -11168,7 +11214,7 @@ class PerfectDarkApp : public rex::ReXApp {
       "4J Studios Logo\n",   "Perfect Dark Logo\n", "Intro Film\n",
       "Cutscene Position\n", "Cutscene Colours\n",  "Crosshair\n",
       "Shield Shimmer\n",    "Colour & Effects\n",  "Subtitles\n",
-      "Crouch Keys\n"};
+      "Crouch Keys\n",       "After Intro Film\n",  "Scale with Zoom\n"};
   template <int N>
   static bool GetOtherSwitch() { return CvarOn(kOtherSwitches[N].cvar); }
   template <int N>
@@ -11190,8 +11236,8 @@ class PerfectDarkApp : public rex::ReXApp {
     if (!other_strings_) return;
     for (int i = 0; i < kOtherLabelCount; ++i)
       WriteGuestBytes(mem, other_strings_ + uint32_t(i) * 32, kOtherLabels[i], strlen(kOtherLabels[i]) + 1);
-    static const char* const kValues[] = {"Original", "Bottom Bar", "Matched", "Square",
-                                          "Hold",     "Toggle",     "One Key"};
+    static const char* const kValues[] = {"Original", "Bottom Bar", "Matched", "Square",   "Hold",
+                                          "Toggle",   "One Key",    "Loop",    "Main Menu"};
     static_assert(std::size(kValues) == kOtherValueCount);
     for (int i = 0; i < kOtherValueCount; ++i) WriteGuestBytes(mem, OtherValue(i), kValues[i], strlen(kValues[i]) + 1);
     const ExpRow rows[] = {
@@ -11203,6 +11249,7 @@ class PerfectDarkApp : public rex::ReXApp {
         {0x0C000000, 0, &PdOtherLabel<kOtherFourJLogo>, &PdOtherSwitchHandler<4>},
         {0x0C000000, 0, &PdOtherLabel<kOtherPdLogo>, &PdOtherSwitchHandler<5>},
         {0x0C000000, 0, &PdOtherLabel<kOtherIntroFilm>, &PdOtherSwitchHandler<6>},
+        {0x0C000000, 0, &PdOtherLabel<kOtherAfterIntro>, &PdAfterIntroHandler},
     };
     other_dialog_ = BuildRowsPage(mem, fd, &PdOtherLabel<kOtherTitle>, rows, uint32_t(std::size(rows)), "Start-Up");
     // Graphics > Colour & Effects: how the picture looks, after the rows that set its size and
