@@ -124,7 +124,7 @@ void CountUse(Index& index) {
     if (!top && !xbla && !own) continue;
     const bool n64 = id < pd::n64tex::kTextureCount || pd::n64tex::IsModelTexture(id);
     if (n64 && (top || xbla)) ++index.used_n64;
-    const bool top_over_remastered = top && !index.N64Only(id) && !(index.pc_port && RemasterReusedId(id));
+    const bool top_over_remastered = top && !index.N64Only(id) && !(index.pc_port && PcPortTopSkipped(id));
     if (own || xbla || top_over_remastered) {
       ++index.used_remastered;
       if (!n64 || xbla || own) ++remastered_only;
@@ -677,6 +677,16 @@ bool RemasterReusedId(int id) {
   return std::binary_search(std::begin(kIds), std::end(kIds), int16_t(id));
 }
 
+bool PcPortTopSkipped(int id) {
+  // 2190: the underside of Area 51 Infiltration's hangar lift (an N64 model the remaster
+  // didn't remake). The remaster drew a dark red panel (768x256); Forever, Ultimate and
+  // XBLA Plus all have the N64 static at 384x128, so it showed as a bright pink pattern.
+  // The other 11 candidates from 4dj stay: their Ultimate / XBLA Plus pictures are the
+  // remaster's own at twice the size (HANDOVER 4fc, sheets in tools/test/shots/texskip).
+  static constexpr int16_t kPackOnly[] = {2190};
+  return RemasterReusedId(id) || std::binary_search(std::begin(kPackOnly), std::end(kPackOnly), int16_t(id));
+}
+
 std::string Slot(int slot) { return slot == 2 ? REXCVAR_GET(pd_texture_slot2) : REXCVAR_GET(pd_texture_slot1); }
 
 void SetSlot(int slot, const std::string& value) {
@@ -760,7 +770,7 @@ void MeasureLook(const std::string& name, bool with_rom) {
       // The remastered look: xbla\'s first, the top folder's but a reused number / an N64 redraw.
       uint32_t rw = 0, rh = 0;
       if (rem_size && rem_size(id, &rw, &rh)) {
-        const bool top_here = top_ok && !index->N64Only(id) && !(index->pc_port && RemasterReusedId(id));
+        const bool top_here = top_ok && !index->N64Only(id) && !(index->pc_port && PcPortTopSkipped(id));
         if ((own_ok && SameShape(ow, oh, rw, rh)) || (xbla_ok && SameShape(xw, xh, rw, rh)) ||
             (top_here && SameShape(tw, th, rw, rh)))
           ++used_rem;

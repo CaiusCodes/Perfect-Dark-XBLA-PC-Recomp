@@ -198,7 +198,8 @@ CHANGING KEYS
   Scale with Zoom (On by default) slows mouse look while you are zoomed in, by
   as much as the zoom: half speed at 2x, a quarter at 4x (the sniper rifle's
   first step), the same way the game slows a controller's aim. Off keeps the
-  same mouse speed at every zoom. In network matches the mouse keeps the same
+  same mouse speed at every zoom. It works in network Combat Simulator matches
+  too; in network Co-Operative and Counter-Operative the mouse keeps the same
   speed at every zoom either way.
 
 DISPLAY

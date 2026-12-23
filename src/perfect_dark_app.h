@@ -5157,7 +5157,8 @@ class PerfectDarkApp : public rex::ReXApp {
 
     float theta = ReadGuestF32(mem, a);
     float verta = ReadGuestF32(mem, a + 0x10);
-    // Offline only (the networked turn above is sent as it was): slower while zoomed.
+    // Slower while zoomed (network matches above: Combat Simulator scales in NetLookApply,
+    // co-op / counter-op's lockstep turn is sent as it was).
     const float look_step = REXCVAR_GET(pd_zoom_look_scale) ? step * ZoomLookScale(mem, a - kThetaOffset) : step;
 
     // TEMP_LOOK_SCAN: measure instead of guessing.
@@ -5565,6 +5566,7 @@ class PerfectDarkApp : public rex::ReXApp {
     auto* mem = app->runtime()->memory();
 
     float turn = 0.0f, pitch = 0.0f;
+    bool own_turn = false;  // this PC's own turn, applied to its own player only (Combat Simulator)
     if (NetInputActive(mem)) {
       // Lockstep: an input frame's turn is spread over the game ticks that use
       // it - half on the first, the rest on the next - so the view moves every
@@ -5600,10 +5602,19 @@ class PerfectDarkApp : public rex::ReXApp {
       local_look_theta_ = 0.0f;
       local_look_verta_ = 0.0f;
       if (turn == 0.0f && pitch == 0.0f) return;
+      own_turn = true;
     }
 
     uint32_t player = ReadGuestU32(mem, kCurrentPlayerPtr);
     if (player < 0x40000000 || player >= 0x50000000) return;
+    // Scale with Zoom (pd_zoom_look_scale) in a network Combat Simulator match: this PC turns only
+    // its own player here, so its own setting and zoom apply, as offline (no other PC computes this
+    // turn). The lockstep turn above (co-op / counter-op) is applied by every PC alike and stays as sent.
+    if (own_turn && REXCVAR_GET(pd_zoom_look_scale)) {
+      const float k = ZoomLookScale(mem, player);
+      turn *= k;
+      pitch *= k;
+    }
     const uint32_t a = player + kThetaOffset;
     float theta = ReadGuestF32(mem, a);
     float verta = ReadGuestF32(mem, a + 0x10);

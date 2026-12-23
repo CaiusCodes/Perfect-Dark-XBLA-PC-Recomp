@@ -4150,7 +4150,8 @@ constexpr const char* pack_source_name(int source) { return source == 1 ? "xbla:
 // - an N64 emulator pack's picture (a redraw of the N64 texture) over a remastered
 //   one (the remastered textures of these ids are other pictures, 44 ids reused);
 // - a PC-port pack's top-folder picture (made for the N64 texture) over a remastered
-//   picture the remaster made a different surface (remaster_reused_id);
+//   picture the remaster made a different surface (pd_texture_packs.h PcPortTopSkipped:
+//   remaster_reused_id's 44, plus 2190);
 // - a picture already found unusable (damaged, or of another shape than the texture
 //   it would replace: pack_slot), so the other folder's gets its turn.
 // (For `index` in the look n64_on / rooms, the pictures found unusable looked up in `map`:
@@ -4171,7 +4172,7 @@ bool pack_choice_in(const std::shared_ptr<const pd::texpack::Index>& index, bool
     const int source = order[k];
     if (!index->Picture(source, id)) continue;
     if (source == 0 && !n64_base && index->N64Only(id)) continue;
-    if (source == 0 && !n64_base && index->pc_port && remaster_reused_id(id)) continue;
+    if (source == 0 && !n64_base && index->pc_port && pd::texpack::PcPortTopSkipped(id)) continue;
     // A PC-port picture over the remastered look for a surface the N64 drew with a detail
     // texture: the pack's detail picture drawn into it (pd_texture_packs.h DetailLayer).
     int detail = -1;
@@ -4351,7 +4352,7 @@ void coverage_note(uint32_t tex, const uint32_t* f) {
       r += pack_source_name(source);
       if (source == 2 && n64_base) r += " not over N64";
       else if (source == 0 && !n64_base && index->N64Only(id)) r += " N64-only";
-      else if (source == 0 && !n64_base && index->pc_port && remaster_reused_id(id)) r += " reused id";
+      else if (source == 0 && !n64_base && index->pc_port && pd::texpack::PcPortTopSkipped(id)) r += " reused id";
       else r += " unusable (shape or damaged)";
     }
     why = "picture not used: " + r;

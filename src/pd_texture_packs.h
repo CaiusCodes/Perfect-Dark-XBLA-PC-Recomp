@@ -179,6 +179,11 @@ constexpr bool FontAtlas(int id) { return id == 3515 || id == 3516; }
 // The 44 N64 texture numbers the remaster reused for other surfaces (pd_native_gpu.cpp
 // remaster_reused_id has why).
 bool RemasterReusedId(int id);
+// A PC-port pack's top-folder picture for this number is not drawn over the remastered look:
+// the 44 above, plus numbers whose pack picture is the N64 one in every pack while the
+// remaster's own is larger and another surface (2190, HANDOVER 4fc). Packs only: the N64
+// look keeps its picture for these extra numbers (classic_id_for uses RemasterReusedId).
+bool PcPortTopSkipped(int id);
 // Builds the index for the saved choice (once, at start).
 void Init();
 
