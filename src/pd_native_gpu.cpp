@@ -66,6 +66,7 @@
 #include "pd_native_shaders.h"
 #include "pd_texture_packs.h"
 #include "pd_native_vk_out.h"
+#include "pd_ultrawide.h"
 #include <rex/cvar.h>
 #include <rex/hook.h>
 #include <rex/logging/api.h>
@@ -153,8 +154,9 @@ REXCVAR_DEFINE_BOOL(gpu_native_prefer_decl, true, "GPU",
 REXCVAR_DEFINE_BOOL(gpu_native_half_pixel, true, "GPU",
                     "Native renderer: shift geometry half a pixel to match the 360's pixel centres");
 REXCVAR_DEFINE_BOOL(gpu_native_fill_half_pixel, true, "GPU",
-                    "Native renderer: at a Render Scale above 1x, fill the columns and rows the half-pixel shift "
-                    "leaves uncovered at the left and top of each resolve (as the classic renderer does)");
+                    "Native renderer: at a Render Scale above 1x (or across at 21:9 / 32:9), fill the columns and "
+                    "rows the half-pixel shift leaves uncovered at the left and top of each resolve (as the classic "
+                    "renderer does)");
 REXCVAR_DEFINE_BOOL(gpu_native_all_mips, false, "GPU",
                     "Native renderer test: build a full mip chain for every texture");
 // 4 by default: the game draws its scene 4x multisampled, and the Xenos path
@@ -440,6 +442,25 @@ uint32_t kGuestW = 1280, kGuestH = 720;
 // (gpu_native_api = vulkan makes OnPreSetup start it on Vulkan).
 bool g_vulkan = false;
 uint32_t g_scene_scale = 1, g_scene_w = kGuestW, g_scene_h = kGuestH;
+// Ultrawide (pd_ultrawide.h; ULTRAWIDE-NOTES.md "Plume and the presenter"): the game still draws
+// its 1280x720 (or 1920x1080) frame, with the whole wide picture squeezed into it across, and
+// the scene is that many times wider: pd::uw::ScaleX16() / 16 (21/16 at 21:9, 2 at 32:9; 16 = no
+// widening). Every draw is widened the same way, 2D and 3D alike. Set at device start.
+uint32_t g_scale_x16 = 16;
+// Guest pixels -> scene pixels, the one conversion for edges and sizes in whole pixels: down,
+// times the Render Scale; across, times the Render Scale and the widening. An x edge is rounded
+// to the nearest scene pixel, half a pixel down: the rasteriser's own rule for an edge through a
+// pixel centre (top-left rule), so rectangles that share an edge in the guest share it here too
+// (no gaps, no overlaps) and match what a draw filling them covers. A width from 0 is that edge.
+// Unwidened (16) this is exactly x times the Render Scale, as before.
+inline uint32_t scene_x(uint32_t gx) {
+  return uint32_t(std::min<uint64_t>((uint64_t(gx) * g_scene_scale * g_scale_x16 + 7) / 16, UINT32_MAX));
+}
+inline uint32_t scene_y(uint32_t gy) { return gy * g_scene_scale; }
+// The same as factors, for the viewport (floats: a fraction of a pixel is fine there). Unwidened,
+// the x factor is the Render Scale exactly (16 s / 16).
+inline float scene_fx() { return float(g_scene_scale * g_scale_x16) / 16.0f; }
+inline float scene_fy() { return float(g_scene_scale); }
 // Set while a draw's scissor from the game's own window scissor is being set (the recorder keeps it with the
 // draw's record for the in-between pictures: gpu_native_interp_room_boxes).
 bool g_scissor_from_game = false;
@@ -2297,6 +2318,7 @@ bool ensure_device() {
   auto fail = [](const char* what) {
     g.failed = true;
     REXKRNL_ERROR("PDNATIVE {}: staying on the Xenos renderer", what);
+    pd::uw::PlumeFailed();  // (an ultrawide run is 16:9 on the Xenos renderer)
     return false;
   };
   // The API is the presenter's (OnPreSetup started it on the one
@@ -2339,10 +2361,32 @@ bool ensure_device() {
     kGuestW = hd1080 ? 1920 : 1280;
     kGuestH = hd1080 ? 1080 : 720;
   }
-  g_scene_w = kGuestW * g_scene_scale;
-  g_scene_h = kGuestH * g_scene_scale;
+  // The widening (fixed for the run before the device starts: pd::uw::InitAtStart). 21 and 32 give
+  // whole scene widths for both game frames (1280 or 1920 x 21/16 = 1680 or 2520, x 2 = 2560 or 3840).
+  const int x16 = pd::uw::ScaleX16();
+  g_scale_x16 = x16 >= 16 && x16 <= 32 ? uint32_t(x16) : 16u;
+  if (int(g_scale_x16) != x16) REXKRNL_WARN("PDNATIVE ultrawide: widening {}/16 not supported, drawing 16:9", x16);
+  // A wide scene at Render Scale 3 from the 1080 game frame would need far more GPU memory than any
+  // 16:9 setting can (32:9: 11520x3240, twice the 16:9 maximum, with 4x MSAA over a gigabyte for colour
+  // and depth alone): the scale steps down until the scene has no more pixels than the largest 16:9
+  // one, 5760x3240 (Render Scale 3 from the 1080 frame). Unwidened, nothing changes (3 is the limit).
+  {
+    const uint32_t asked = g_scene_scale;
+    while (g_scene_scale > 1 && uint64_t(scene_x(kGuestW)) * scene_y(kGuestH) > uint64_t(5760) * 3240) --g_scene_scale;
+    if (g_scene_scale != asked)
+      REXKRNL_WARN("PDNATIVE ultrawide: render scale {}x would draw {}x{}; {}x instead (no more pixels than the "
+                   "largest 16:9 scene)",
+                   asked, (uint64_t(kGuestW) * asked * g_scale_x16 + 7) / 16, kGuestH * asked, g_scene_scale);
+  }
+  g_scene_w = scene_x(kGuestW);  // (unwidened: kGuestW x the Render Scale, as before)
+  g_scene_h = scene_y(kGuestH);
   REXKRNL_INFO("PDNATIVE scene {}x{} (game frame {}x{}, render scale {}x)", g_scene_w, g_scene_h, kGuestW,
                kGuestH, g_scene_scale);
+  if (g_scale_x16 != 16)
+    REXKRNL_INFO("PDNATIVE ultrawide {}:9: scene {}x{} from the game's {}x{} frame, x {:.4f} across (render scale {} x "
+                 "widening {}/16), x {} down",
+                 g_scale_x16, g_scene_w, g_scene_h, kGuestW, kGuestH, scene_fx(), g_scene_scale, g_scale_x16,
+                 g_scene_scale);
   if (g_vulkan ? !setup_presenter_output_vk() : !setup_presenter_output()) {
     g.out = {};
     g.queue.reset();
@@ -5284,7 +5328,10 @@ void set_common_state(uint32_t dev) {
     f[0] = f[1] = 0; f[2] = float(kGuestW); f[3] = float(kGuestH); f[4] = 0; f[5] = 1;
   }
   const float vp_w = f[2], vp_h = f[3];  // in guest pixels (the half-pixel offset below)
-  for (int i = 0; i < 4; ++i) f[i] *= float(g_scene_scale);  // guest pixels -> scene pixels
+  // Guest pixels -> scene pixels: x and width by scene_fx (Render Scale x the ultrawide widening),
+  // y and height by scene_fy (the Render Scale). Unwidened both are the Render Scale, as before.
+  const float fx = scene_fx(), fy = scene_fy();
+  f[0] *= fx; f[1] *= fy; f[2] *= fx; f[3] *= fy;
   // Perfect Dark sets an inverted depth range (MinZ 1, MaxZ 0: reversed depth,
   // cleared to 0 and tested GREATER_EQUAL); GoldenEye's "MaxZ 1 if not above
   // MinZ" flattened all its depth to 1. Kept as given, within [0, 1].
@@ -5307,9 +5354,10 @@ void set_common_state(uint32_t dev) {
     RenderRect scissor(0, 0, g_scene_w, g_scene_h);
     const uint32_t tl = g32(dev + kDevWindowScissorTL), br = g32(dev + kDevWindowScissorBR);
     const int32_t l = tl & 0x7FFF, t = (tl >> 16) & 0x7FFF, r = br & 0x7FFF, b = (br >> 16) & 0x7FFF;
-    if (r > l && b > t) {
-      const int32_t k = int32_t(g_scene_scale), w = int32_t(g_scene_w), h = int32_t(g_scene_h);
-      scissor = RenderRect(std::min(l * k, w), std::min(t * k, h), std::min(r * k, w), std::min(b * k, h));
+    if (r > l && b > t) {  // (each edge by scene_x / scene_y: neighbouring boxes still meet exactly)
+      const uint32_t w = g_scene_w, h = g_scene_h;
+      scissor = RenderRect(int32_t(std::min(scene_x(uint32_t(l)), w)), int32_t(std::min(scene_y(uint32_t(t)), h)),
+                           int32_t(std::min(scene_x(uint32_t(r)), w)), int32_t(std::min(scene_y(uint32_t(b)), h)));
     }
     g_scissor_from_game = true;
     g_scissor_op = UINT32_MAX;
@@ -5454,6 +5502,9 @@ void set_common_state(uint32_t dev) {
   // draw into 256x256 and 128x128 viewports, and half a pixel of the game frame
   // there (1/1280 or 1/1920) left each pass sampling half a texel off, so the
   // blurred backdrop crept up and left and faded to black at its bottom edge.
+  // All of c18 is in the guest viewport's own terms (NDC, guest pixels), so it needs nothing for the
+  // Render Scale or the ultrawide widening: half a guest pixel stays 1 / vp_w across and 1 / vp_h down
+  // however many scene pixels each axis gives a guest pixel (fill_half_pixel_gap covers the rest).
   const bool half = REXCVAR_GET(gpu_native_half_pixel) && (g32(dev + kDevVtxCntl) & 1) == 0;
   g.last_draw_half_pixel = half;
   float pos[4] = {1.0f, 1.0f, half ? 1.0f / vp_w : 0.0f, half ? -1.0f / vp_h : 0.0f};
@@ -6306,6 +6357,7 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
     for (uint32_t i = 0; i < 4; ++i) vph = (vph ^ g32(dev + kDevViewport + i * 4)) * 0x01000193u;
     g_interp.next.vp = vph;
     const float vw = std::bit_cast<float>(g32(dev + kDevViewport + 8)), vh = std::bit_cast<float>(g32(dev + kDevViewport + 12));
+    // (A share of the game's frame, in guest pixels: the same whatever the scene's scale or widening.)
     g_interp.next.vp_area = vw > 0 && vh > 0 ? std::min(1.0f, vw * vh / float(kGuestW * kGuestH)) : 1.0f;
     g_interp.next_pending = true;
   }
@@ -8990,9 +9042,16 @@ void depth_will_change() {
 // backdrop at 3x: the blur chain resolves and re-samples a 128x128 target six
 // times, and the gap grows each pass. `dst` holds the resolve (w x h) and is in
 // COPY_DEST or RESOLVE_DEST; it comes back in COPY_DEST.
+// Per axis since ultrawide: across, half a guest pixel is half the x factor
+// (scene_fx = kx / 16: the Render Scale x the widening), so at 21:9 / 32:9 even 1x
+// leaves a column (half of 21/16 or of 2 is past the first pixel's centre); down it
+// is s / 2 as before. The gap is floor(f / 2 + 0.5) columns or rows for a factor f
+// above 1 ((s + 1) / 2 for a whole s, as before), none at a factor of 1 (the first
+// pixel's centre is on the edge, and drawn).
 void fill_half_pixel_gap(RenderTexture* dst, uint32_t w, uint32_t h) {
-  const uint32_t c = (g_scene_scale + 1) / 2;
-  if (g_scene_scale < 2 || !g.last_draw_half_pixel || !REXCVAR_GET(gpu_native_fill_half_pixel) || w <= c || h <= c)
+  const uint32_t kx = g_scene_scale * g_scale_x16;  // the x factor in 16ths
+  const uint32_t cx = kx > 16 ? (kx + 16) / 32 : 0, cy = g_scene_scale > 1 ? (g_scene_scale + 1) / 2 : 0;
+  if ((!cx && !cy) || !g.last_draw_half_pixel || !REXCVAR_GET(gpu_native_fill_half_pixel) || w <= cx || h <= cy)
     return;
   if (!g.gap_column || g.gap_w != g_scene_w || g.gap_h != g_scene_h) {
     if (g.gap_column) {
@@ -9014,23 +9073,25 @@ void fill_half_pixel_gap(RenderTexture* dst, uint32_t w, uint32_t h) {
     g.cmd->copyTextureRegion(RenderTextureCopyLocation::Subresource(to), RenderTextureCopyLocation::Subresource(from), x, y,
                              0, &b);
   };
-  // Column c and row c of the resolve, out to the scratch strips.
+  // Column cx and row cy of the resolve, out to the scratch strips (only the ones with a gap).
   g.cmd->barriers(RenderBarrierStage::COPY, {RenderTextureBarrier(dst, RenderTextureLayout::COPY_SOURCE),
                                              RenderTextureBarrier(g.gap_column.get(), RenderTextureLayout::COPY_DEST),
                                              RenderTextureBarrier(g.gap_row.get(), RenderTextureLayout::COPY_DEST)});
-  const RenderBox col = box(c, 0, c + 1, h), row = box(0, c, w, c + 1);
-  copy(g.gap_column.get(), 0, 0, dst, col);
-  copy(g.gap_row.get(), 0, 0, dst, row);
-  // ... and back over the gap: columns 0..c-1 below row c, rows 0..c-1 right of
-  // column c, and the corner from the pixel (c, c).
+  const RenderBox col = box(cx, 0, cx + 1, h), row = box(0, cy, w, cy + 1);
+  if (cx) copy(g.gap_column.get(), 0, 0, dst, col);
+  if (cy) copy(g.gap_row.get(), 0, 0, dst, row);
+  // ... and back over the gap: columns 0..cx-1 below row cy, rows 0..cy-1 right of
+  // column cx, and the corner from the pixel (cx, cy). (cx = cy: the same copies in
+  // the same order as when both were c.)
   g.cmd->barriers(RenderBarrierStage::COPY, {RenderTextureBarrier(dst, RenderTextureLayout::COPY_DEST),
                                              RenderTextureBarrier(g.gap_column.get(), RenderTextureLayout::COPY_SOURCE),
                                              RenderTextureBarrier(g.gap_row.get(), RenderTextureLayout::COPY_SOURCE)});
-  const RenderBox col_rest = box(0, c, 1, h), row_rest = box(c, 0, w, 1), corner = box(0, c, 1, c + 1);
-  for (uint32_t k = 0; k < c; ++k) {
-    copy(dst, k, c, g.gap_column.get(), col_rest);
-    copy(dst, c, k, g.gap_row.get(), row_rest);
-    for (uint32_t j = 0; j < c; ++j) copy(dst, k, j, g.gap_column.get(), corner);
+  const RenderBox col_rest = box(0, cy, 1, h), row_rest = box(cx, 0, w, 1), corner = box(0, cy, 1, cy + 1);
+  for (uint32_t k = 0; k < std::max(cx, cy); ++k) {
+    if (k < cx) copy(dst, k, cy, g.gap_column.get(), col_rest);
+    if (k < cy) copy(dst, cx, k, g.gap_row.get(), row_rest);
+    if (k < cx)
+      for (uint32_t j = 0; j < cy; ++j) copy(dst, k, j, g.gap_column.get(), corner);
   }
 }
 
@@ -9058,13 +9119,17 @@ void native_resolve_copy(uint32_t dest, uint32_t flags, uint32_t src_rect) {
   // the source rectangle's corner: the Perfect Menu's blur passes draw into the
   // top-left 256x256 and 128x128 of a target and resolve just that. A full-size
   // destination is the whole target (predicated tiles: the first resolve).
+  // Guest pixels to scene pixels by scene_x / scene_y (ultrawide: x 21/16 or 2 across). The width
+  // comes from the destination's size alone, so a destination keeps one texture size (a new size
+  // makes a new texture); it is the source's own span, scene_x(x + width) - scene_x(x), whenever
+  // the corner's x is 0 (the blur passes) and always unwidened, else it can be a pixel off that.
   const uint32_t d2 = g32(dest + 36);
-  const uint32_t dw = std::min(g_scene_w, ((d2 & 0x1FFF) + 1) * g_scene_scale);
-  const uint32_t dh = std::min(g_scene_h, (((d2 >> 13) & 0x1FFF) + 1) * g_scene_scale);
+  const uint32_t dw = std::min(g_scene_w, scene_x((d2 & 0x1FFF) + 1));
+  const uint32_t dh = std::min(g_scene_h, scene_y(((d2 >> 13) & 0x1FFF) + 1));
   uint32_t sx = 0, sy = 0;
   if (src_rect && (dw < g_scene_w || dh < g_scene_h)) {
-    sx = std::min(uint32_t(std::max(0, int32_t(g32(src_rect)))) * g_scene_scale, g_scene_w - dw);
-    sy = std::min(uint32_t(std::max(0, int32_t(g32(src_rect + 4)))) * g_scene_scale, g_scene_h - dh);
+    sx = std::min(scene_x(uint32_t(std::max(0, int32_t(g32(src_rect))))), g_scene_w - dw);
+    sy = std::min(scene_y(uint32_t(std::max(0, int32_t(g32(src_rect + 4))))), g_scene_h - dh);
   }
   ResolvedTexture& r = g.resolved[dest];
   r.written_frame = g.frames + 1;

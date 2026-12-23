@@ -78,10 +78,12 @@ REXCVAR_DEFINE_STRING(pd_render_scale, "1", "PerfectDark",
 // returns. For 4:3 the hook answers "normal", so the 3D view gets the N64's
 // 4:3 field of view, and the SDK presenter shows the 16:9 frame squeezed to a
 // 4:3 box with bars at the sides (present_aspect_ratio). Both apply at once.
+// 21:9 and 32:9 (issue #47, pd_ultrawide.cpp): the game's screen is made wider and Plume renders
+// the frame at that width; fixed when the game starts (Plume only).
 REXCVAR_DEFINE_STRING(pd_aspect_ratio, "16:9", "PerfectDark",
-                      "Picture shape: 16:9 (the Xbox version) or 4:3 (the N64's field of view, "
-                      "with bars at the sides)")
-    .allowed({"16:9", "4:3"});
+                      "Picture shape: 16:9 (the Xbox version), 4:3 (the N64's field of view, "
+                      "with bars at the sides), or 21:9 / 32:9 (ultrawide; Plume only, applied when the game starts)")
+    .allowed({"16:9", "4:3", "21:9", "32:9"});
 
 // The game's text lookup (sub_8226C9F0), as it returns: button icons in the
 // string become the bound keys while no gamepad is connected (PerfectDarkApp::
@@ -90,8 +92,16 @@ uint32_t PdTextForDisplay(uint32_t text) {
   return PerfectDarkApp::KeyboardTextFor(text);
 }
 
+// This run's picture is 4:3: Aspect Ratio 4:3, read live as before. Never in an ultrawide run (its
+// views keep the game's 16:9 answer and get their width from the wider screen, pd_ultrawide.h); a
+// 21:9 / 32:9 choice waiting for the next start (or refused under Classic) leaves the run's shape as
+// it was (PerfectDarkApp::SyncPresentAspect).
 bool PdAspect43() {
-  return REXCVAR_GET(pd_aspect_ratio) == "4:3";
+  if (pd::uw::Active()) return false;
+  const auto& value = REXCVAR_GET(pd_aspect_ratio);
+  if (value == "4:3") return true;
+  if (value == "16:9") return false;
+  return PerfectDarkApp::LastLive43();
 }
 
 // Which one-time updates of an older release's perfect_dark.toml this file
@@ -1049,14 +1059,21 @@ int32_t g_cross_x = 0, g_cross_y = 0;
 int g_aim_rects = 0;  // the aiming box's rectangles still to come
 int32_t g_aim_x = 0, g_aim_y = 0, g_aim_radius = 0;
 
-float PdHudUnitRatio() {  // k: HUD x-units per y-unit, in pixels
-  return 640.0f / (220.0f * (PdAspect43() ? 4.0f / 3.0f : 16.0f / 9.0f));
+// k: HUD x-units per y-unit, in pixels = the HUD space's width / (its height x the picture's
+// shape). An ultrawide run's space is wider in the same proportion as its picture (840 units on
+// 21:9, 1280 on 32:9; pd_ultrawide.h), so k there is 16:9's.
+float PdHudUnitRatio() {
+  const float aspect = pd::uw::Active() ? pd::uw::FrameAspect() : PdAspect43() ? 4.0f / 3.0f : 16.0f / 9.0f;
+  return float(pd::uw::UnitsWidth()) / (220.0f * aspect);
 }
 
 void PdWriteHudRect(uint8_t* base, uint32_t gdl, float x1, float y1, float x2, float y2) {
   auto q = [](float v) { return uint32_t(std::clamp(std::lround(v * 4.0f), 0L, 4095L)); };
-  const uint32_t w0 = 0xF6000000u | (q(x2) << 12) | q(y2);
-  const uint32_t w1 = (q(x1) << 12) | q(y1);
+  // x as the rectangle commands hold it: quarter units, half units at 32:9 (pd_ultrawide.h).
+  const float xs = float(pd::uw::RectXPerUnit());
+  auto qx = [xs](float v) { return uint32_t(std::clamp(std::lround(v * xs), 0L, 4095L)); };
+  const uint32_t w0 = 0xF6000000u | (qx(x2) << 12) | q(y2);
+  const uint32_t w1 = (qx(x1) << 12) | q(y1);
   *reinterpret_cast<uint32_t*>(base + gdl) = _byteswap_ulong(w0);
   *reinterpret_cast<uint32_t*>(base + gdl + 4) = _byteswap_ulong(w1);
 }

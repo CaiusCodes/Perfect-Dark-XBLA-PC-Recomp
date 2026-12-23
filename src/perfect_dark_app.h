@@ -65,6 +65,7 @@
 #include "pd_n64_textures.h"   // N64 textures from the player's N64 ROM
 #include "pd_texture_packs.h"  // texture packs (Settings > Graphics > Texture Packs)
 #include "pd_texture_dump.h"   // Dump Game Textures (same page, Texture Tools)
+#include "pd_ultrawide.h"       // ultrawide 21:9 / 32:9 (issue #47)
 #include "pd_pack_download.h"  // Download Texture Packs (pinned, HANDOVER 4ec)
 #include "pd_assets_import.h"  // importing the N64 ROM and texture packs
 #include <rex/input/sdl/sdl_input_driver.h>
@@ -92,6 +93,8 @@ void PdInstallCrashReport();
 void PdPreferPerformanceCores();
 // The game's frame rate in use now with pd_high_fps, 0 = the normal 60 (main.cpp).
 int PdHighFpsRate();
+// This run's picture is 4:3: Aspect Ratio 4:3, live; never in an ultrawide run (main.cpp).
+bool PdAspect43();
 // Frame script for the same-state checks (main.cpp; test pipe farm / fin / fpeek / fend).
 void PdFrameScriptArm(bool next_stage, uint32_t stage_now);
 void PdFrameScriptInput(int64_t at, int64_t frames, int16_t lx, int16_t ly, int16_t rx, int16_t ry, uint16_t buttons);
@@ -935,6 +938,8 @@ class PerfectDarkApp : public rex::ReXApp {
   // that patch hid is fixed properly by the FL threshold patch below.
   void OnPostLoadXexImage() override {
     if (auto* mem = runtime() ? runtime()->memory() : nullptr) {
+      // Ultrawide 21:9 / 32:9 (pd_ultrawide.cpp): the game's screen made wider, once the image is in.
+      pd::uw::ApplyGameSide(mem->virtual_membase());
       const uint8_t* fog_register = mem->TranslateVirtual<uint8_t*>(0x82014B7B);
       REXLOG_INFO("[shaderfix] FogNearFar register digit is '{}' (c1 expected)",
                   fog_register ? static_cast<char>(*fog_register) : '?');
@@ -1343,12 +1348,18 @@ class PerfectDarkApp : public rex::ReXApp {
   // TEMP_MENU_SCAN: shared region-walker, factored out of
   // DebugScanForMenuStrings so DebugDumpStringTable's reverse-pointer search
   // can reuse it without duplicating the heap-info plumbing.
+  //
+  // Reading what it reports is only safe for memory nobody frees: the game
+  // thread can decommit a block between QueryRegionInfo and the read. That
+  // crashed the start-up menu clean-up once in about 60 test runs (0.9.3b
+  // RC3, HANDOVER 4fd), so whatever runs while the game does (the menu
+  // patches, the lobby wording) walks ForEachImageRegion / the text blocks
+  // instead; the whole-memory walk is left to developer tools.
   template <typename Visit>
-  static void ForEachCommittedRegion(rex::memory::Memory* mem, Visit&& visit) {
-    const uint32_t kScanStart = 0x00010000;
-    const uint32_t kScanEnd = 0xC0000000u;
-    uint32_t addr = kScanStart;
-    while (addr < kScanEnd) {
+  static void ForEachCommittedRegionIn(rex::memory::Memory* mem, uint32_t start, uint32_t end,
+                                       Visit&& visit) {
+    uint32_t addr = start;
+    while (addr < end) {
       auto* heap = mem->LookupHeap(addr);
       if (!heap) {
         addr += 0x10000;
@@ -1359,13 +1370,31 @@ class PerfectDarkApp : public rex::ReXApp {
         addr += 0x10000;
         continue;
       }
+      const uint32_t size = uint32_t(std::min<uint64_t>(info.region_size, uint64_t(end) - addr));
       bool committed = (info.state & rex::memory::kMemoryAllocationCommit) != 0;
       bool readable = (info.protect & rex::memory::kMemoryProtectRead) != 0;
       if (committed && readable) {
-        visit(addr, info.region_size);
+        visit(addr, size);
       }
+      if (uint64_t(addr) + info.region_size >= end) break;
       addr += info.region_size;
     }
+  }
+  template <typename Visit>
+  static void ForEachCommittedRegion(rex::memory::Memory* mem, Visit&& visit) {
+    ForEachCommittedRegionIn(mem, 0x00010000, 0xC0000000u, visit);
+  }
+
+  // The game's own image (0x82000000 + REX_IMAGE_SIZE: code, data and bss) is
+  // mapped once and never freed, so it can be read while the game runs. Every
+  // dialog, item array and menu row the menu patches look for is in it (their
+  // log lines are the same as with the whole-memory walk); the dialogs and
+  // arrays the port builds in the system heap are not looked for.
+  static constexpr uint32_t kGuestImageStart = 0x82000000;
+  static constexpr uint32_t kGuestImageEnd = 0x826E0000;
+  template <typename Visit>
+  static void ForEachImageRegion(rex::memory::Memory* mem, Visit&& visit) {
+    ForEachCommittedRegionIn(mem, kGuestImageStart, kGuestImageEnd, visit);
   }
 
   // Finds `hex` (a byte pattern, 4-byte aligned) in the game's memory and
@@ -1477,8 +1506,8 @@ class PerfectDarkApp : public rex::ReXApp {
   // A dialog carries the menu it was opened from at +0x00 (its item list is at
   // +0x08 of that, twenty bytes per item), the item the highlight is on at
   // +0x08, and its box at +0x14: x, y, width, height, then the width and
-  // height of its contents. The numbers are in the menu's own 640 x 240 space,
-  // which is stretched over the window.
+  // height of its contents. The numbers are in the menu's own 640 x 240 space
+  // (wider in an ultrawide run: MenuSpaceWidth), which is stretched over the picture.
   //
   // Rows are laid out for every open dialog in one table, innermost last, so
   // the rows of the dialog on top are the last run - it starts where the row's
@@ -1548,8 +1577,10 @@ class PerfectDarkApp : public rex::ReXApp {
   // A dialog's rows start under its title strip (LINEHEIGHT + 1).
   static constexpr float kMenuTitleStrip = 12.0f;
   // The menus are drawn in a 640-wide space, and down the screen in the N64's
-  // 220 lines: the whole picture, top to bottom, with no offset.
-  static constexpr float kMenuSpaceWidth = 640.0f;
+  // 220 lines: the whole picture, top to bottom, with no offset. In an
+  // ultrawide run (pd::uw, 21:9 / 32:9) the game's screen is wider - 840 or
+  // 1280 units, a unit keeping its 16:9 shape - and the menus are centred in it.
+  static float MenuSpaceWidth() { return float(pd::uw::UnitsWidth()); }
   static constexpr float kMenuSpaceHeight = 220.0f;
   // A dialog box is believed only if it fits this (some sit a little lower).
   static constexpr float kMenuSaneHeight = 240.0f;
@@ -1586,8 +1617,8 @@ class PerfectDarkApp : public rex::ReXApp {
     const int32_t w = int32_t(ReadGuestU32(mem, dialog + 0x1C));
     const int32_t h = int32_t(ReadGuestU32(mem, dialog + 0x20));
     if (x < 0 || y < 0 || w <= 8 || h <= 8) return false;
-    return x <= int32_t(kMenuSpaceWidth) && y <= int32_t(kMenuSaneHeight) &&
-           w <= int32_t(kMenuSpaceWidth) && h <= int32_t(kMenuSaneHeight);
+    const int32_t space = int32_t(MenuSpaceWidth());
+    return x <= space && y <= int32_t(kMenuSaneHeight) && w <= space && h <= int32_t(kMenuSaneHeight);
   }
 
   // The dialog on top, or 0 when no menu is open. The depth and the row count
@@ -1969,12 +2000,14 @@ class PerfectDarkApp : public rex::ReXApp {
   }
 
   // The picture's place in the window: the presenter fits it whole, with bars
-  // where the shapes differ (Aspect Ratio 4:3, or 16:9 on an ultrawide screen).
+  // where the shapes differ (Aspect Ratio 4:3, 16:9 on an ultrawide screen, or
+  // a 21:9 / 32:9 picture in a narrower window). Its shape is this run's: an
+  // ultrawide one is fixed for the run (pd::uw), 4:3 / 16:9 follow the row live.
   struct PictureRect {
     float x, y, w, h;
   };
   static PictureRect PicturePixels(const ImGuiIO& io) {
-    const float aspect = AspectRatioIndex() == 1 ? 4.0f / 3.0f : 16.0f / 9.0f;
+    const float aspect = pd::uw::Active() ? pd::uw::FrameAspect() : PdAspect43() ? 4.0f / 3.0f : 16.0f / 9.0f;
     const float win_w = io.DisplaySize.x, win_h = io.DisplaySize.y;
     if (win_w <= 0.0f || win_h <= 0.0f) return {0.0f, 0.0f, win_w, win_h};
     if (win_w / win_h > aspect) {
@@ -1986,7 +2019,7 @@ class PerfectDarkApp : public rex::ReXApp {
   }
 
   // Menu space to window pixels, for drawing the pointer: the menus span the
-  // picture, 640 across and 220 down.
+  // picture, 640 across (840 / 1280 in an ultrawide run) and 220 down.
   static float MenuPixelsY(const ImGuiIO& io, float menu_y) {
     const PictureRect pic = PicturePixels(io);
     return pic.y + pic.h * menu_y / kMenuSpaceHeight;
@@ -1994,7 +2027,7 @@ class PerfectDarkApp : public rex::ReXApp {
 
   static ImVec2 MenuCursorPixels(const ImGuiIO& io) {
     const PictureRect pic = PicturePixels(io);
-    return ImVec2(pic.x + menu_cursor_x_ * pic.w / kMenuSpaceWidth,
+    return ImVec2(pic.x + menu_cursor_x_ * pic.w / MenuSpaceWidth(),
                   MenuPixelsY(io, menu_cursor_y_));
   }
 
@@ -2008,7 +2041,7 @@ class PerfectDarkApp : public rex::ReXApp {
     {
       const PictureRect pic = PicturePixels(io);
       if (pic.w > 0.0f && pic.h > 0.0f) {
-        menu_dy_scale_.store((pic.w / kMenuSpaceWidth) / (pic.h / kMenuSpaceHeight));
+        menu_dy_scale_.store((pic.w / MenuSpaceWidth()) / (pic.h / kMenuSpaceHeight));
       }
     }
     if (!menu_mouse_active_) return;
@@ -2028,7 +2061,7 @@ class PerfectDarkApp : public rex::ReXApp {
     // row the pointer can use, the one under it in green, to check the maths
     // against what the game drew.
     if (REXCVAR_GET(pd_dev_hotkeys) && menu_layout_.dialog) {
-      const float sx = io.DisplaySize.x / kMenuSpaceWidth;
+      const float sx = io.DisplaySize.x / MenuSpaceWidth();
       draw->AddRect(ImVec2(menu_layout_.x * sx, MenuPixelsY(io, menu_layout_.y)),
                     ImVec2((menu_layout_.x + menu_layout_.width) * sx,
                            MenuPixelsY(io, menu_layout_.y + menu_layout_.height)),
@@ -2233,7 +2266,7 @@ class PerfectDarkApp : public rex::ReXApp {
       menu_cursor_dy_ = 0.0f;
     }
     // The pointer goes anywhere on screen, like a pointer should.
-    menu_cursor_x_ = std::clamp(menu_cursor_x_, 0.0f, kMenuSpaceWidth - 1.0f);
+    menu_cursor_x_ = std::clamp(menu_cursor_x_, 0.0f, MenuSpaceWidth() - 1.0f);
     menu_cursor_y_ = std::clamp(menu_cursor_y_, 0.0f, kMenuSpaceHeight - 1.0f);
 
     // The row the highlight is on, and whether it keeps a list of its own that
@@ -2913,10 +2946,26 @@ class PerfectDarkApp : public rex::ReXApp {
   // so the native menu row and the overlay stay in lockstep. Scale rises with
   // resolution, which is what makes the internal render target sharpen as you
   // go up - applied live, no restart.
+  static constexpr int kResCount = 4;
+  static constexpr int32_t kResWidths[kResCount] = {1280, 1920, 2560, 3840};
+  static constexpr int32_t kResHeights[kResCount] = {720, 1080, 1440, 2160};
+
+  // The window's width for a Resolution of width x height: the same at 16:9 and
+  // 4:3 (4:3 has its bars inside the window). In an ultrawide run (pd::uw) the
+  // window takes the picture's own shape at that height, so it shows the whole
+  // picture with no bars: 21:9 at 1080 is 2520 x 1080, 32:9 3840 x 1080. The game's
+  // video mode stays the 16:9 one (video_mode_width / height), so its frame (1080
+  // only at exactly 1920 x 1080, HANDOVER 4ce) and the picture's height are as at 16:9.
+  static int32_t WindowWidthFor(int32_t width, int32_t height) {
+    if (!pd::uw::Active() || height <= 0) return width;
+    const int32_t wide = int32_t(std::lround(double(height) * double(pd::uw::ScaleX16()) / 9.0));
+    return (wide + 1) & ~1;  // (even)
+  }
+
   static void ApplyPcResolutionIndex(int32_t index) {
-    static const int32_t kW[] = {1280, 1920, 2560, 3840};
-    static const int32_t kH[] = {720, 1080, 1440, 2160};
-    if (index < 0 || index > 3) return;
+    const int32_t* kW = kResWidths;
+    const int32_t* kH = kResHeights;
+    if (index < 0 || index >= kResCount) return;
 
     // Deliberately does NOT drive resolution_scale off the resolution.
     //
@@ -2961,7 +3010,8 @@ class PerfectDarkApp : public rex::ReXApp {
   // Upscaling row (HANDOVER 4an): its label and three values.
   static constexpr uint32_t kLblUpscaling = 0x82675290;
   static constexpr uint32_t kUpscalingStrings = 0x826752A0;  // 3 x 16
-  // Aspect Ratio row (HANDOVER 4ay): its label and two values.
+  // Aspect Ratio row (HANDOVER 4ay): its label and two values (16:9, 4:3; the row's
+  // four values with 21:9 / 32:9 are in aspect_strings_, these are its fallback).
   static constexpr uint32_t kLblAspectRatio = 0x82675350;
   static constexpr uint32_t kAspectStrings = 0x82675360;  // 2 x 16
   // Keyboard binding rows: label and value strings, 32-byte slots so a long
@@ -4748,6 +4798,9 @@ class PerfectDarkApp : public rex::ReXApp {
   // At a given offset the swaps are tried in table order, which is what keeps
   // "Xbox LIVE Quick Match: Competitive..." ahead of "Xbox LIVE Quick Match":
   // a sentence that quotes a menu name starts at or before the name itself.
+  //
+  // It walks the image and the blocks that hold the game's text (see
+  // ForEachCommittedRegion for why not all of memory).
   static void ReplaceGuestStrings(rex::memory::Memory* mem, GuestSwap* swaps, size_t count) {
     std::vector<uint8_t> buckets[256];
     std::vector<size_t> lengths(count);
@@ -4756,7 +4809,7 @@ class PerfectDarkApp : public rex::ReXApp {
       if (lengths[i] == 0 || strlen(swaps[i].to) > lengths[i]) continue;
       buckets[uint8_t(swaps[i].from[0])].push_back(uint8_t(i));
     }
-    ForEachCommittedRegion(mem, [&](uint32_t region_addr, uint32_t region_size) {
+    auto scan = [&](uint32_t region_addr, uint32_t region_size) {
       uint8_t* host = mem->TranslateVirtual<uint8_t*>(region_addr);
       if (!host || region_size < 2) return;
       for (size_t off = 0; off + 1 < region_size; ++off) {
@@ -4774,7 +4827,45 @@ class PerfectDarkApp : public rex::ReXApp {
           break;
         }
       }
-    });
+    };
+    ForEachImageRegion(mem, scan);
+    for (const auto& [begin, end] : GuestTextBlocks(mem)) ForEachCommittedRegionIn(mem, begin, end, scan);
+  }
+
+  // The allocations that hold the game's text: the block behind every string
+  // the text table points at (GuestTextSlot), skipping the image. The game
+  // keeps them for the run - the table would dangle otherwise - so they are
+  // safe to read while it runs. Our own OverrideText strings are among them
+  // (system heap, never freed).
+  static std::vector<std::pair<uint32_t, uint32_t>> GuestTextBlocks(rex::memory::Memory* mem) {
+    std::vector<std::pair<uint32_t, uint32_t>> blocks;
+    constexpr uint32_t kBankStarts = 0x825F76A8;
+    constexpr uint32_t kTablePtr = 0x825F77D0;
+    auto block_of = [&](uint32_t addr, std::pair<uint32_t, uint32_t>* out) {
+      auto* heap = mem->LookupHeap(addr);
+      rex::memory::HeapAllocationInfo info{};
+      if (!heap || !heap->QueryRegionInfo(addr, &info) || !info.allocation_size) return false;
+      if (!(info.state & rex::memory::kMemoryAllocationCommit)) return false;
+      *out = {info.allocation_base, uint32_t(std::min<uint64_t>(uint64_t(info.allocation_base) +
+                                                                  info.allocation_size, 0xC0000000u))};
+      return true;
+    };
+    const uint32_t table = ReadGuestU32(mem, kTablePtr);
+    std::pair<uint32_t, uint32_t> table_block;
+    if (table < 0x40000000 || table >= 0xA0000000 || !block_of(table, &table_block)) return blocks;
+    // Banks past 70 share bank 70's start + 512, so no slot is past this.
+    const uint64_t last = uint64_t(table) + (uint64_t(ReadGuestU32(mem, kBankStarts + 69 * 4)) + 1024) * 4;
+    const uint32_t end = uint32_t(std::min<uint64_t>(last, table_block.second));
+    for (uint32_t slot = table; slot + 4 <= end; slot += 4) {
+      const uint32_t ptr = ReadGuestU32(mem, slot);
+      if (ptr < 0x30000000 || ptr >= 0xA0000000) continue;
+      if (ptr >= kGuestImageStart && ptr < kGuestImageEnd) continue;
+      bool known = false;
+      for (const auto& b : blocks) known = known || (ptr >= b.first && ptr < b.second);
+      std::pair<uint32_t, uint32_t> b;
+      if (!known && block_of(ptr, &b)) blocks.push_back(b);
+    }
+    return blocks;
   }
 
   // A single phrase, for callers with only one.
@@ -5662,7 +5753,7 @@ class PerfectDarkApp : public rex::ReXApp {
   static inline uint32_t net_look_frame_ = 0;
   static inline bool net_look_have_frame_ = false;
   static inline NetLookPending net_look_pending_[4];
-  // Mouse in menus: the pointer lives in the menu's own 640 x 240 space.
+  // Mouse in menus: the pointer lives in the menu's own 640 x 240 space (MenuSpaceWidth across).
   static inline bool menu_mouse_active_ = false;
   static inline float menu_cursor_x_ = 0.0f;
   static inline float menu_cursor_y_ = 0.0f;
@@ -6244,6 +6335,27 @@ class PerfectDarkApp : public rex::ReXApp {
     if (line == logged) return;
     logged = line;
     REXLOG_INFO("[display] {}", line);
+  }
+
+  // Ultrawide (pd::uw): the window opens at the Resolution row's 16:9 size; once
+  // it is up, an ultrawide run widens it to the picture's shape at that height
+  // (WindowWidthFor), once. The SDK fits it to the desktop as for any size; in
+  // fullscreen it is the size the window returns to on leaving fullscreen. Only
+  // once Plume has shown a frame: if it cannot start, the run is 16:9.
+  static void TickWindowShape() {
+    static bool done = false;
+    if (done || !pd::uw::Active() || pd::NativeFramesShown() == 0) return;
+    PerfectDarkApp* app = current_instance_;
+    if (!app || !app->window()) return;
+    done = true;
+    const int32_t height = int32_t(app->window()->GetDesiredLogicalHeight());
+    const int32_t width = int32_t(app->window()->GetDesiredLogicalWidth());
+    const int32_t wide = WindowWidthFor(width, height);
+    if (height <= 0 || wide == width) return;
+    REXLOG_INFO("[aspect] window {}x{} -> {}x{}, the picture's shape", width, height, wide, height);
+    app->app_context().CallInUIThreadDeferred([app, wide, height]() {
+      if (app->window()) static_cast<rex::ui::WindowSDL*>(app->window())->SetLogicalSize(wide, height);
+    });
   }
 
   // Developer aid (pd_frame_stats, or the bug-report switch diagnostics): every five seconds, logs how many frames
@@ -7734,6 +7846,29 @@ class PerfectDarkApp : public rex::ReXApp {
       for (const StrDef& d : kStrings) {
         WriteGuestBytes(mem, d.addr, d.text, strlen(d.text) + 1);
       }
+      // An ultrawide run's Resolution entries name the window it opens: the picture's
+      // own shape at the entry's height (WindowWidthFor; the shape is fixed for the run).
+      if (pd::uw::Active()) {
+        for (int i = 0; i < kResCount; ++i) {
+          const std::string s = fmt::format("{} x {}\n", WindowWidthFor(kResWidths[i], kResHeights[i]), kResHeights[i]);
+          if (s.size() < 16) WriteGuestBytes(mem, kResOptionStrings + uint32_t(i) * 16, s.c_str(), s.size() + 1);
+        }
+      }
+      if (!aspect_strings_) aspect_strings_ = mem->SystemHeapAlloc(kAspectStringsSize);
+      if (aspect_strings_) {
+        for (int i = 0; i < kAspectCount; ++i) {
+          const std::string plain = std::string(kAspectNames[i]) + "\n";
+          const std::string restart = std::string(kAspectNames[i]) + " (requires restart)\n";
+          WriteGuestBytes(mem, aspect_strings_ + uint32_t(i) * 16, plain.c_str(), plain.size() + 1);
+          WriteGuestBytes(mem, aspect_strings_ + kAspectCount * 16 + uint32_t(i) * 32, restart.c_str(),
+                          restart.size() + 1);
+          if (i >= 2) {
+            const std::string plume = std::string(kAspectNames[i]) + " (needs Plume)\n";
+            WriteGuestBytes(mem, aspect_strings_ + kAspectCount * 48 + uint32_t(i - 2) * 32, plume.c_str(),
+                            plume.size() + 1);
+          }
+        }
+      }
       if (!color_strings_) color_strings_ = mem->SystemHeapAlloc(64 + kColorLevels * 16);
       if (color_strings_) {
         WriteGuestBytes(mem, color_strings_, "Vivid Colours\n", 15);
@@ -7968,7 +8103,7 @@ class PerfectDarkApp : public rex::ReXApp {
         // dialog instead.
         constexpr uint32_t kSelectable = 0x04;
         int patched = 0;
-        ForEachCommittedRegion(mem, [&](uint32_t region_addr, uint32_t region_size) {
+        ForEachImageRegion(mem, [&](uint32_t region_addr, uint32_t region_size) {
           for (uint32_t a = region_addr; a + 20 <= region_addr + region_size; a += 4) {
             const uint32_t tid = ReadGuestU32(mem, a + 8);
             if (tid != 0x8C15 && tid != 0x8CDF) continue;
@@ -8314,7 +8449,7 @@ class PerfectDarkApp : public rex::ReXApp {
       // item labelled with the Control tid.
       std::map<uint32_t, uint32_t> relocated;  // old items -> new items
       int dialogs_patched = 0;
-      ForEachCommittedRegion(mem, [&](uint32_t region_addr, uint32_t region_size) {
+      ForEachImageRegion(mem, [&](uint32_t region_addr, uint32_t region_size) {
         for (uint32_t a = region_addr; a + 24 <= region_addr + region_size; a += 4) {
           if (ReadGuestU32(mem, a) != 0x01000000) continue;
           uint32_t items = ReadGuestU32(mem, a + 8);
@@ -8602,7 +8737,7 @@ class PerfectDarkApp : public rex::ReXApp {
     const uint32_t vib_handler = fd ? fd->AllocateThunk(&PdAdvancedCheckbox<8>, 0) : 0;
     int help = 0, layout = 0;
     std::map<uint32_t, uint32_t> relocated;
-    ForEachCommittedRegion(mem, [&](uint32_t region_addr, uint32_t region_size) {
+    ForEachImageRegion(mem, [&](uint32_t region_addr, uint32_t region_size) {
       for (uint32_t a = region_addr; a + 24 <= region_addr + region_size; a += 4) {
         if (ReadGuestU32(mem, a) != 0x01000000) continue;
         const uint32_t items = ReadGuestU32(mem, a + 8);
@@ -8702,7 +8837,7 @@ class PerfectDarkApp : public rex::ReXApp {
 
     // The Reinstall Extras dialogdef: {0x01000000, title tid, items, 0, 0, 0}.
     uint32_t reinstall_dialog = 0;
-    ForEachCommittedRegion(mem, [&](uint32_t region_addr, uint32_t region_size) {
+    ForEachImageRegion(mem, [&](uint32_t region_addr, uint32_t region_size) {
       for (uint32_t a = region_addr; a + 24 <= region_addr + region_size; a += 4) {
         if (ReadGuestU32(mem, a) == 0x01000000 && ReadGuestU32(mem, a + 4) == kReinstallTid) {
           reinstall_dialog = a;
@@ -8716,7 +8851,7 @@ class PerfectDarkApp : public rex::ReXApp {
     REXLOG_INFO("[menu_patch] Reinstall Extras dialog at 0x{:08X}", reinstall_dialog);
     int removed = 0;
     std::map<uint32_t, bool> seen;  // one pass per item array, however many dialogs share it
-    ForEachCommittedRegion(mem, [&](uint32_t region_addr, uint32_t region_size) {
+    ForEachImageRegion(mem, [&](uint32_t region_addr, uint32_t region_size) {
       for (uint32_t a = region_addr; a + 24 <= region_addr + region_size; a += 4) {
         if (ReadGuestU32(mem, a) != 0x01000000) continue;
         const uint32_t items = ReadGuestU32(mem, a + 8);
@@ -9463,6 +9598,7 @@ class PerfectDarkApp : public rex::ReXApp {
     } else {
       REXLOG_INFO("[native] renderer Classic: gpu = {}", config_gpu_);
     }
+    pd::uw::InitAtStart();  // ultrawide 21:9 / 32:9: fixed for the run, before Plume starts
     SyncPresentAspect();
     for (int i = 0; i < 3; ++i) config_scale_values_[i] = ReadConfigNumber(config_path(), kSdkScaleKeys[i]);
     running_language_ = ConfiguredLanguage();
@@ -11726,7 +11862,7 @@ class PerfectDarkApp : public rex::ReXApp {
     };
     std::map<uint32_t, uint32_t> relocated;  // old items -> new items
     std::vector<uint32_t> pages_found;
-    ForEachCommittedRegion(mem, [&](uint32_t region_addr, uint32_t region_size) {
+    ForEachImageRegion(mem, [&](uint32_t region_addr, uint32_t region_size) {
       for (uint32_t a = region_addr; a + 24 <= region_addr + region_size; a += 4) {
         if (ReadGuestU32(mem, a) != 0x01000000 || ReadGuestU32(mem, a + 4) != kDisplayOptionsTid) continue;
         const uint32_t items = ReadGuestU32(mem, a + 8);
@@ -11977,21 +12113,84 @@ class PerfectDarkApp : public rex::ReXApp {
   // the views the 4:3 field of view (PdHookScreenRatio), and the SDK presenter
   // shows the frame in a 4:3 box with bars at the sides (present_aspect_ratio).
   // Both take effect at once; nothing restarts.
+  //
+  // 21:9 and 32:9 (issue #47, pd_ultrawide.h): the game's screen is made wider and
+  // Plume renders the frame at that width, so the shape is fixed for the run (read
+  // once at start, like Render Scale). Choosing one, or leaving one for 16:9 / 4:3,
+  // restarts the game from the front end, or during a mission waits for the next
+  // start; the entries that would wait read "(requires restart)". 16:9 <-> 4:3 stay
+  // live in a run that is not ultrawide. Plume only: with the Classic renderer
+  // (gpu_native = false) they read "(needs Plume)" and are refused with a notice,
+  // as the texture packs are. Row order: 0 and 1 kept their meaning.
+  static constexpr int kAspectCount = 4;
+  static constexpr const char* kAspectNames[kAspectCount] = {"16:9", "4:3", "21:9", "32:9"};  // pd_aspect_ratio
+  // Guest: the four values (16 bytes each), the same "(requires restart)" (32 each), then
+  // 21:9 / 32:9 "(needs Plume)" (32 each). Without it the row offers 16:9 / 4:3 from
+  // kAspectStrings, as before.
+  static inline uint32_t aspect_strings_ = 0;
+  static constexpr uint32_t kAspectStringsSize = kAspectCount * 16 + kAspectCount * 32 + 2 * 32;
+  // The last 16:9 / 4:3 setting this run showed (SyncPresentAspect). Whether the
+  // picture is 4:3 is PdAspect43 (main.cpp): the setting, read live as before; never
+  // in an ultrawide run; and while a 21:9 / 32:9 choice waits for the next start (or
+  // is refused under Classic) this, so the run keeps the shape it has until then.
+  static inline std::atomic<bool> last_live_43_{false};
+  static bool LastLive43() { return last_live_43_.load(std::memory_order_relaxed); }
+
+  // The setting (the choice, also one waiting for the next start), as a row index.
   static int AspectRatioIndex() {
-    return rex::cvar::GetFlagByName("pd_aspect_ratio") == "4:3" ? 1 : 0;
+    const std::string value = rex::cvar::GetFlagByName("pd_aspect_ratio");
+    for (int i = 1; i < kAspectCount; ++i) {
+      if (value == kAspectNames[i]) return i;
+    }
+    return 0;
   }
 
-  // present_aspect_ratio follows pd_aspect_ratio (startup and every change).
+  // Whether choosing row `index` changes this run's picture now: the running ultrawide
+  // shape only, in an ultrawide run; otherwise 16:9 and 4:3.
+  static bool AspectIsLive(int index) {
+    const int k = pd::uw::ScaleX16();
+    if (k == 21) return index == 2;
+    if (k == 32) return index == 3;
+    return index == 0 || index == 1;
+  }
+
+  // present_aspect_ratio follows pd_aspect_ratio (startup and every change): 4:3
+  // gets the presenter's 4:3 box; 16:9 and ultrawide are "auto" (Plume passes its
+  // own frame size, which is wide in an ultrawide run).
   static void SyncPresentAspect() {
-    rex::cvar::SetFlagByName("present_aspect_ratio", AspectRatioIndex() == 1 ? "4:3" : "auto");
+    const std::string value = rex::cvar::GetFlagByName("pd_aspect_ratio");
+    if (value == "4:3" || value == "16:9") last_live_43_ = value == "4:3";
+    rex::cvar::SetFlagByName("present_aspect_ratio", PdAspect43() ? "4:3" : "auto");
   }
 
   static void ApplyAspectRatioIndex(int index) {
-    if (index < 0 || index > 1 || index == AspectRatioIndex()) return;
-    rex::cvar::SetFlagByName("pd_aspect_ratio", index == 1 ? "4:3" : "16:9");
+    if (index < 0 || index >= kAspectCount) return;
+    if (index >= 2 && running_renderer_ != 0) {
+      REXLOG_INFO("[aspect] picture shape {} refused: it needs the Plume renderer", kAspectNames[index]);
+      rex::kernel::xam::netplay::ShowNotice("21:9 and 32:9 need the Plume renderer.");
+      return;
+    }
+    if (index == AspectRatioIndex()) return;
+    rex::cvar::SetFlagByName("pd_aspect_ratio", kAspectNames[index]);
     SyncPresentAspect();
     SavePcSettings();
-    REXLOG_INFO("[aspect] picture shape {}", index == 1 ? "4:3" : "16:9");
+    if (AspectIsLive(index)) {
+      REXLOG_INFO("[aspect] picture shape {}", kAspectNames[index]);
+      return;
+    }
+    REXLOG_INFO("[aspect] picture shape {} chosen: it applies when the game starts", kAspectNames[index]);
+    if (RestartIsSafe()) {
+      RestartGame("Aspect Ratio");
+    }
+    rex::kernel::xam::netplay::ShowNotice("Aspect Ratio changes the next time the game starts.");
+  }
+
+  // Row `index`'s text (a guest char*).
+  static uint32_t AspectLabel(uint32_t index) {
+    if (!aspect_strings_) return kAspectStrings + index * 16;  // (16:9 / 4:3 only)
+    if (index >= 2 && running_renderer_ != 0) return aspect_strings_ + kAspectCount * 48 + (index - 2) * 32;
+    if (!AspectIsLive(int(index))) return aspect_strings_ + kAspectCount * 16 + index * 32;
+    return aspect_strings_ + index * 16;
   }
 
   // Same op protocol as PdResolutionMenuHandler.
@@ -12000,25 +12199,30 @@ class PerfectDarkApp : public rex::ReXApp {
     auto* mem = (app && app->runtime()) ? app->runtime()->memory() : nullptr;
     const uint32_t op = ctx.r3.u32;
     const uint32_t data = ctx.r5.u32;
+    const uint32_t count = aspect_strings_ ? uint32_t(kAspectCount) : 2;
     uint32_t ret = 0;
     switch (op) {
       case 1:
-        if (mem) WriteGuestU32(mem, data, 2);
+        if (mem) WriteGuestU32(mem, data, count);
         break;
       case 3: {
         uint32_t i = mem ? ReadGuestU32(mem, data) : 0;
-        if (i > 1) i = 0;
-        ret = kAspectStrings + i * 16;
+        if (i >= count) i = 0;
+        ret = AspectLabel(i);
         break;
       }
       case 6: {
         uint32_t i = mem ? ReadGuestU32(mem, data) : 0;
-        if (i > 1) i = 0;
+        if (i >= count) i = 0;
         ApplyAspectRatioIndex(int(i));
         break;
       }
       case 7:
-        if (mem) WriteGuestU32(mem, data, uint32_t(AspectRatioIndex()));
+        if (mem) {
+          uint32_t i = uint32_t(AspectRatioIndex());
+          if (i >= count) i = 0;
+          WriteGuestU32(mem, data, i);
+        }
         break;
       default:
         break;
@@ -12422,11 +12626,13 @@ class PerfectDarkApp : public rex::ReXApp {
       app->runtime()->graphics_system()->ReinitializeContext();
     }
 
-    // Apply the output/window resolution immediately.
-    app->app_context().CallInUIThreadDeferred([app, width, height]() {
+    // Apply the output/window resolution immediately (an ultrawide run's window at
+    // the picture's shape: WindowWidthFor).
+    const int32_t window_width = WindowWidthFor(width, height);
+    app->app_context().CallInUIThreadDeferred([app, window_width, height]() {
       if (app->window()) {
         auto* sdl_window = static_cast<rex::ui::WindowSDL*>(app->window());
-        sdl_window->SetLogicalSize(width, height);
+        sdl_window->SetLogicalSize(window_width, height);
       }
     });
   }
@@ -12556,6 +12762,7 @@ inline void PerfectDarkInputTracker::OnDraw(ImGuiIO& /*io*/) {
   PerfectDarkApp::TickStoryComplete();
   PerfectDarkApp::TickFrameStats();
   PerfectDarkApp::TickDisplayInfo();
+  PerfectDarkApp::TickWindowShape();
   PerfectDarkApp::TickMenuMouse();
   PerfectDarkApp::TickCutsceneSkip();
   PerfectDarkApp::DrawMenuCursor();

@@ -222,6 +222,15 @@ DISPLAY
   Game Display (Windowed / Fullscreen), Vsync, Frame Rate and Show FPS.
   Changes apply immediately.
 
+  Aspect Ratio (Settings > Graphics) sets the picture's shape: 16:9 (the
+  Xbox version, the default), 4:3 (the N64's view, with bars at the sides),
+  or 21:9 and 32:9 for ultrawide screens. At 21:9 and 32:9 you see more at
+  the sides with the same view up and down; the HUD sits at the edges of the
+  screen, and the menus, start-up screens and credits stay in the middle.
+  Cut-scenes play wide too. They need Plume, and the game restarts to switch
+  to or from them (during a mission or a match, the change waits for the next
+  start). In a window, the window takes the new shape.
+
   The game is drawn by Plume, a renderer that draws it natively with
   DirectX 12, or with Vulkan: Settings > Graphics > Graphics API (the game
   restarts to switch). DirectX 12 is the default; try Vulkan if DirectX 12

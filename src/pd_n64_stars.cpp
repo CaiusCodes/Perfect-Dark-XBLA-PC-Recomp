@@ -35,6 +35,7 @@
 
 #include "generated/default/perfect_dark_init.h"  // PPCContext, generated function declarations
 #include "pd_n64_textures.h"
+#include "pd_ultrawide.h"
 #include <rex/logging/api.h>
 
 namespace {
@@ -148,11 +149,16 @@ uint32_t PdN64DrawStars(uint8_t* base, PPCContext& live, uint32_t gdl) {
       const float sy = midy + (m[0][1] * x + m[1][1] * y + m[2][1] * z) * ry * inv;
       const float sx = midx - (m[0][0] * x + m[1][0] * y + m[2][0] * z) * rx * inv;
       if (!(sy > top && sy < bottom) || !(sx > left && sx < right)) continue;  // off screen
-      const uint32_t ix = uint32_t(int32_t(sx)) & 0x3FF, iy = uint32_t(int32_t(sy)) & 0x3FF;
+      // x as the rectangle command holds it: quarter units (12 bits: whole units up to 1023), half
+      // units at 32:9 (pd_ultrawide.h, its 1280-unit screen); a star past what fits is left out
+      // rather than wrapped to the left edge (never on screen: the screen always fits).
+      const uint32_t xs = uint32_t(pd::uw::RectXPerUnit());
+      if ((sx + float(kStarWidth)) * float(xs) >= 4096.0f) continue;
+      const uint32_t ix = uint32_t(int32_t(sx)), iy = uint32_t(int32_t(sy)) & 0x3FF;
       // gDPFillRectangle(ix, iy, ix + w, iy + 1). The N64 drew 1x1 on its 320x240
       // screen; the XBLA's 2D space is 640 x 220, so one N64 pixel is about 2 x 1 here.
-      wr32(base, gdl, 0xF6000000u | (((ix + kStarWidth) & 0x3FF) << 14) | (((iy + 1) & 0x3FF) << 2));
-      wr32(base, gdl + 4, (ix << 14) | (iy << 2));
+      wr32(base, gdl, 0xF6000000u | ((((ix + kStarWidth) * xs) & 0xFFF) << 12) | (((iy + 1) & 0x3FF) << 2));
+      wr32(base, gdl + 4, (((ix * xs) & 0xFFF) << 12) | (iy << 2));
       gdl += 8;
     }
   }
