@@ -657,10 +657,69 @@ class PerfectDarkApp : public rex::ReXApp {
 
   static std::unique_ptr<rex::ui::WindowedApp> Create(
       rex::ui::WindowedAppContext& ctx) {
+    WaitForRestartingGame();
     auto app = std::unique_ptr<PerfectDarkApp>(new PerfectDarkApp(ctx, "perfect_dark",
         PPCImageConfig));
     current_instance_ = app.get();
     return app;
+  }
+
+  // A settings restart (RestartGame) starts this game first and then ends the one before it, and
+  // that one can take a few seconds to close (its GPU work ends first). Until it has, it still
+  // holds its files: once (2026-12-24) the new game could not open the Classic renderer's pipeline
+  // storage for writing and ran that session without it. So the game that restarts names itself in
+  // PD_RESTART_FROM, and the new one waits for it to be gone (10 s at most) before it opens
+  // anything. Logged in OnPreSetup. Linux needs none of this: there the old game ends with _exit
+  // straight after starting the new one, and files have no sharing locks.
+  static inline uint32_t restart_from_ = 0;  // the old game's process id (0: not a restart)
+  // 1 closed while waiting, 2 already closed, 3 still closing after 10 s, 4 that id belongs to a
+  // newer process (the old game long gone).
+  static inline int restart_result_ = 0;
+  static inline int64_t restart_waited_ms_ = 0;
+  static void WaitForRestartingGame() {
+#if defined(_WIN32)
+    wchar_t text[32] = {};
+    const DWORD length = GetEnvironmentVariableW(L"PD_RESTART_FROM", text, 32);
+    if (length == 0 || length >= 32) return;
+    SetEnvironmentVariableW(L"PD_RESTART_FROM", nullptr);  // not passed on to anything this game starts
+    const DWORD pid = wcstoul(text, nullptr, 10);
+    if (pid == 0 || pid == GetCurrentProcessId()) return;
+    restart_from_ = pid;
+    HANDLE old_game = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!old_game) {
+      restart_result_ = 2;
+      return;
+    }
+    // A process id is reused once its process is gone: the old game started before this one did.
+    FILETIME old_start, own_start, exit_time, kernel_time, user_time;
+    if (GetProcessTimes(old_game, &old_start, &exit_time, &kernel_time, &user_time) &&
+        GetProcessTimes(GetCurrentProcess(), &own_start, &exit_time, &kernel_time, &user_time) &&
+        CompareFileTime(&old_start, &own_start) > 0) {
+      CloseHandle(old_game);
+      restart_result_ = 4;
+      return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const DWORD wait = WaitForSingleObject(old_game, 10000);
+    restart_waited_ms_ =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    restart_result_ = wait == WAIT_TIMEOUT ? 3 : 1;
+    CloseHandle(old_game);
+#endif
+  }
+  static void LogRestartWait() {
+    if (restart_from_ == 0) return;
+    if (restart_result_ == 1)
+      REXLOG_INFO("[system] restarted: waited {} ms for the game before (process {}) to close", restart_waited_ms_,
+                  restart_from_);
+    else if (restart_result_ == 2)
+      REXLOG_INFO("[system] restarted: the game before (process {}) had already closed", restart_from_);
+    else if (restart_result_ == 3)
+      REXLOG_WARN("[system] restarted: the game before (process {}) was still closing after {} ms; starting anyway",
+                  restart_from_, restart_waited_ms_);
+    else if (restart_result_ == 4)
+      REXLOG_INFO("[system] restarted: the game before (process {}) had already closed (its id is in use again)",
+                  restart_from_);
   }
 
   // Keep the game fully portable: game data, saves and cache all live beside
@@ -9595,6 +9654,7 @@ class PerfectDarkApp : public rex::ReXApp {
 
   void OnPreSetup(rex::RuntimeConfig& config) override {
     PdInstallCrashReport();
+    LogRestartWait();
     ReportSettingsFile();
     EnsurePortSettings(config);
     MigrateFrameSmoothing();
@@ -9695,6 +9755,8 @@ class PerfectDarkApp : public rex::ReXApp {
     const std::filesystem::path folder = std::filesystem::path(exe).parent_path();
     STARTUPINFOW startup = {sizeof(startup)};
     PROCESS_INFORMATION process = {};
+    // The new game waits for this one to have closed before it opens its files (WaitForRestartingGame).
+    SetEnvironmentVariableW(L"PD_RESTART_FROM", std::to_wstring(GetCurrentProcessId()).c_str());
     if (CreateProcessW(exe, command.data(), nullptr, nullptr, FALSE, 0, nullptr,
                        folder.c_str(), &startup, &process)) {
       AllowSetForegroundWindow(process.dwProcessId);
