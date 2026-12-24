@@ -5234,10 +5234,25 @@ class PerfectDarkApp : public rex::ReXApp {
       const bool exchanging = NetInputActive(mem);
       if (exchanging || netplay::IsHostingSession() || netplay::IsJoinedSession()) {
         const float y_sign_net = GetPcInvertLook() ? 1.0f : -1.0f;
+        // Scale with Zoom in lockstep co-op / counter-op: this PC's turn is scaled by its own
+        // player's zoom before it is sent, so every PC applies the same codes (also PCs on
+        // versions without this, which apply what they receive) and this PC's setting decides
+        // only its own player's turn. The own player is the one NetLookApply saw on this PC's
+        // controller slot (NetLocalInput); none known yet: unscaled, as before.
+        float net_step = step;
+        if (exchanging && REXCVAR_GET(pd_zoom_look_scale)) {
+          const uint32_t own = net_own_player_.load(std::memory_order_relaxed);
+          // Only a struct that is still one of this stage's players (not one left from the last stage).
+          bool current = false;
+          for (uint32_t i = 0; i < 4 && own >= 0x40000000 && own < 0x50000000; ++i) {
+            if (ReadGuestU32(mem, kPlayerPtrGlobal + i * 4) == own) current = true;
+          }
+          if (current) net_step = step * ZoomLookScale(mem, own);
+        }
         std::lock_guard<std::mutex> lock(net_look_mutex_);
         if (exchanging) {
-          net_look_theta_ += float(dx) * step;
-          net_look_verta_ += y_sign_net * float(dy) * step;
+          net_look_theta_ += float(dx) * net_step;
+          net_look_verta_ += y_sign_net * float(dy) * net_step;
         } else {
           local_look_theta_ += float(dx) * step;
           local_look_verta_ += y_sign_net * float(dy) * step;
@@ -5249,7 +5264,7 @@ class PerfectDarkApp : public rex::ReXApp {
     float theta = ReadGuestF32(mem, a);
     float verta = ReadGuestF32(mem, a + 0x10);
     // Slower while zoomed (network matches above: Combat Simulator scales in NetLookApply,
-    // co-op / counter-op's lockstep turn is sent as it was).
+    // co-op / counter-op's lockstep turn before it is sent).
     const float look_step = REXCVAR_GET(pd_zoom_look_scale) ? step * ZoomLookScale(mem, a - kThetaOffset) : step;
 
     // TEMP_LOOK_SCAN: measure instead of guessing.
@@ -5626,6 +5641,10 @@ class PerfectDarkApp : public rex::ReXApp {
     const uint32_t record = input - 44;
     if (record < kPadRecords || record >= kPadRecords + 4 * kPadRecordSize) return input;
     const uint32_t slot = (record - kPadRecords) / kPadRecordSize;
+    // The local player's own slot: the game puts this PC's input, once exchanged, back into this
+    // slot's record (sub_8225E600's first receive), so the player input step that reads this
+    // slot is this PC's own player (NetLookApply; Scale with Zoom in co-op / counter-op).
+    net_own_slot_.store(slot, std::memory_order_relaxed);
     auto connected = [&](uint32_t i) {
       const auto* p = mem->TranslateVirtual<const uint8_t*>(kPadRecords + i * kPadRecordSize + 1);
       return p && *p != 0;
@@ -5659,6 +5678,19 @@ class PerfectDarkApp : public rex::ReXApp {
     float turn = 0.0f, pitch = 0.0f;
     bool own_turn = false;  // this PC's own turn, applied to its own player only (Combat Simulator)
     if (NetInputActive(mem)) {
+      // This PC's own player in lockstep: the one whose input step reads this PC's slot
+      // (NetLocalInput). OnMouseLookDelta scales this PC's turn by its zoom before sending.
+      if (pad_index == net_own_slot_.load(std::memory_order_relaxed)) {
+        const uint32_t cur = ReadGuestU32(mem, kCurrentPlayerPtr);
+        if (cur >= 0x40000000 && cur < 0x50000000 &&
+            net_own_player_.exchange(cur, std::memory_order_relaxed) != cur) {
+          int n = -1;
+          for (int i = 0; i < 4; ++i) {
+            if (ReadGuestU32(mem, kPlayerPtrGlobal + uint32_t(i) * 4) == cur) n = i;
+          }
+          REXLOG_INFO("[netlook] own player: slot {}, players[{}] {:08X}", pad_index, n, cur);
+        }
+      }
       // Lockstep: an input frame's turn is spread over the game ticks that use
       // it - half on the first, the rest on the next - so the view moves every
       // tick as in single player. Every PC does the same arithmetic in the
@@ -5683,6 +5715,8 @@ class PerfectDarkApp : public rex::ReXApp {
       spread.theta -= turn;
       spread.verta -= pitch;
     } else {
+      // No lockstep match: forget the last one's own player (its struct goes with its stage).
+      net_own_player_.store(0, std::memory_order_relaxed);
       // Not lockstep (Combat Simulator): each PC runs its own player, so this
       // PC's mouse turns the player whose input step reads the keyboard and
       // mouse controller slot.
@@ -5700,7 +5734,8 @@ class PerfectDarkApp : public rex::ReXApp {
     if (player < 0x40000000 || player >= 0x50000000) return;
     // Scale with Zoom (pd_zoom_look_scale) in a network Combat Simulator match: this PC turns only
     // its own player here, so its own setting and zoom apply, as offline (no other PC computes this
-    // turn). The lockstep turn above (co-op / counter-op) is applied by every PC alike and stays as sent.
+    // turn). The lockstep turn above (co-op / counter-op) is applied by every PC alike, as sent: its
+    // sender scaled it already (OnMouseLookDelta).
     if (own_turn && REXCVAR_GET(pd_zoom_look_scale)) {
       const float k = ZoomLookScale(mem, player);
       turn *= k;
@@ -5745,6 +5780,10 @@ class PerfectDarkApp : public rex::ReXApp {
       {~0u, 0.0f, 0.0f, 0}, {~0u, 0.0f, 0.0f, 0}, {~0u, 0.0f, 0.0f, 0}, {~0u, 0.0f, 0.0f, 0}};
   static inline float local_look_theta_ = 0.0f;
   static inline float local_look_verta_ = 0.0f;
+  // Lockstep co-op / counter-op: this PC's controller slot (NetLocalInput) and its own player
+  // struct (NetLookApply), for Scale with Zoom on the turn this PC sends.
+  static inline std::atomic<uint32_t> net_own_slot_{~0u};
+  static inline std::atomic<uint32_t> net_own_player_{0};
   static inline std::mutex net_look_mutex_;
   static inline float net_look_theta_ = 0.0f;
   static inline float net_look_verta_ = 0.0f;
@@ -12121,7 +12160,8 @@ class PerfectDarkApp : public rex::ReXApp {
   // start; the entries that would wait read "(requires restart)". 16:9 <-> 4:3 stay
   // live in a run that is not ultrawide. Plume only: with the Classic renderer
   // (gpu_native = false) they read "(needs Plume)" and are refused with a notice,
-  // as the texture packs are. Row order: 0 and 1 kept their meaning.
+  // as the texture packs are. Index order: 0 and 1 kept their meaning (the list's
+  // own order is kAspectRow below).
   static constexpr int kAspectCount = 4;
   static constexpr const char* kAspectNames[kAspectCount] = {"16:9", "4:3", "21:9", "32:9"};  // pd_aspect_ratio
   // Guest: the four values (16 bytes each), the same "(requires restart)" (32 each), then
@@ -12129,6 +12169,10 @@ class PerfectDarkApp : public rex::ReXApp {
   // kAspectStrings, as before.
   static inline uint32_t aspect_strings_ = 0;
   static constexpr uint32_t kAspectStringsSize = kAspectCount * 16 + kAspectCount * 32 + 2 * 32;
+  // The list shows them narrowest first (the user, 2026-12-24): row r is kAspectNames[kAspectRow[r]],
+  // so 4:3, 16:9, 21:9, 32:9. The indices above keep their meaning (the setting is saved by name).
+  // A swap of the first two, so the same table maps a value back to its row.
+  static constexpr int kAspectRow[kAspectCount] = {1, 0, 2, 3};
   // The last 16:9 / 4:3 setting this run showed (SyncPresentAspect). Whether the
   // picture is 4:3 is PdAspect43 (main.cpp): the setting, read live as before; never
   // in an ultrawide run; and while a 21:9 / 32:9 choice waits for the next start (or
@@ -12205,23 +12249,24 @@ class PerfectDarkApp : public rex::ReXApp {
       case 1:
         if (mem) WriteGuestU32(mem, data, count);
         break;
+      // Rows are in display order (kAspectRow: 4:3, 16:9, 21:9, 32:9); the values keep theirs.
       case 3: {
-        uint32_t i = mem ? ReadGuestU32(mem, data) : 0;
-        if (i >= count) i = 0;
-        ret = AspectLabel(i);
+        uint32_t r = mem ? ReadGuestU32(mem, data) : 0;
+        if (r >= count) r = uint32_t(kAspectRow[0]);  // (the 16:9 row)
+        ret = AspectLabel(uint32_t(kAspectRow[r]));
         break;
       }
       case 6: {
-        uint32_t i = mem ? ReadGuestU32(mem, data) : 0;
-        if (i >= count) i = 0;
-        ApplyAspectRatioIndex(int(i));
+        uint32_t r = mem ? ReadGuestU32(mem, data) : 0;
+        if (r >= count) r = uint32_t(kAspectRow[0]);  // (the 16:9 row)
+        ApplyAspectRatioIndex(kAspectRow[r]);
         break;
       }
       case 7:
         if (mem) {
-          uint32_t i = uint32_t(AspectRatioIndex());
-          if (i >= count) i = 0;
-          WriteGuestU32(mem, data, i);
+          uint32_t r = uint32_t(kAspectRow[AspectRatioIndex()]);
+          if (r >= count) r = uint32_t(kAspectRow[0]);  // (the 16:9 row)
+          WriteGuestU32(mem, data, r);
         }
         break;
       default:

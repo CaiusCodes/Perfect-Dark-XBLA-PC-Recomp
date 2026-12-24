@@ -198,9 +198,8 @@ CHANGING KEYS
   Scale with Zoom (On by default) slows mouse look while you are zoomed in, by
   as much as the zoom: half speed at 2x, a quarter at 4x (the sniper rifle's
   first step), the same way the game slows a controller's aim. Off keeps the
-  same mouse speed at every zoom. It works in network Combat Simulator matches
-  too; in network Co-Operative and Counter-Operative the mouse keeps the same
-  speed at every zoom either way.
+  same mouse speed at every zoom. It works in network matches too, where each
+  player's own setting decides their own mouse.
 
 DISPLAY
   Help & Options > Settings has these pages:
@@ -222,8 +221,8 @@ DISPLAY
   Game Display (Windowed / Fullscreen), Vsync, Frame Rate and Show FPS.
   Changes apply immediately.
 
-  Aspect Ratio (Settings > Graphics) sets the picture's shape: 16:9 (the
-  Xbox version, the default), 4:3 (the N64's view, with bars at the sides),
+  Aspect Ratio (Settings > Graphics) sets the picture's shape: 4:3 (the
+  N64's view, with bars at the sides), 16:9 (the Xbox version, the default),
   or 21:9 and 32:9 for ultrawide screens. At 21:9 and 32:9 you see more at
   the sides with the same view up and down; the HUD sits at the edges of the
   screen, and the menus, start-up screens and credits stay in the middle.
